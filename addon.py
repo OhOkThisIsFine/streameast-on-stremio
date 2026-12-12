@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import secrets
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from html import escape
@@ -197,7 +198,11 @@ def make_server(port: int, preferred: str = "") -> ThreadingHTTPServer:
                 except ConnectionError:
                     pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    class Server(ThreadingHTTPServer):
+        # On Windows SO_REUSEADDR permits a second launcher to take live requests.
+        allow_reuse_address = sys.platform != "win32"
+
+    server = Server(("127.0.0.1", port), Handler)
     base = f"http://127.0.0.1:{server.server_port}"
     return server
 

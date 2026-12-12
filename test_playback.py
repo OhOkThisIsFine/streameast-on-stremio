@@ -37,6 +37,21 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(rewritten.decode(), tags + SEGMENT + a + "\n" + SEGMENT + b + "\n")
         self.assertEqual(playlist(data, BASE), (rewritten, links))
 
+    def test_wix_host_is_exact_and_only_serves_https_segments(self):
+        host = "images-wixmp-7ef3383b5fd80a9f5a5cc686.wixmp.com"
+        url = f"https://{host}/image"
+        rewritten, links = playlist((HEADER + SEGMENT + url).encode(), BASE)
+        name, = links
+        self.assertEqual(links[name], url)
+        self.assertTrue(name.endswith(".ts"))
+        self.assertEqual(rewritten.decode(), HEADER + SEGMENT + name + "\n")
+        for line in (
+            VARIANT + url, SEGMENT + f"http://{host}/image", SEGMENT + f"https://{host}:8443/image",
+            SEGMENT + f"https://other.{host}/image", SEGMENT + "https://images-wixmp-other.wixmp.com/image",
+        ):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                playlist((HEADER + line).encode(), BASE)
+
     def test_master_playlist_resolves_relative_variant(self):
         data = (HEADER + VARIANT + "low/main.m3u8?sport=live\n").encode()
         rewritten, links = playlist(data, BASE)

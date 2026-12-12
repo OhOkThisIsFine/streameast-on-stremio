@@ -2,16 +2,20 @@
 
 Browse live games and upcoming events from [StreamEast](https://gostreameast.link/) in Stremio Desktop. Pick a game and then a free broadcast. Stremio plays the video itself. The add-on runs on the same computer and needs no browser, account cookies, FFmpeg installation or API key.
 
-## Run
+## Run on Windows
 
-Use Python 3.13 and Node.js 26 on your PATH. The only Python package is Pillow. From this folder, run
+Use Python 3.13 and Node.js 26 on your PATH. In PowerShell, run these commands from this folder once.
 
-```sh
+```powershell
 python -m pip install -r requirements.txt
-python addon.py
+.\Install-Stremio.ps1
 ```
 
-On Windows, double-click **Start StreamEast.cmd** after setup. Keep the process running while watching. Close its window or press Ctrl+C to stop it. Start it again after restarting the computer. It listens on the loopback interface only.
+Use your normal **Stremio** shortcut. The installer updates existing per-user Start menu, taskbar and desktop shortcuts for `stremio-shell-ng.exe` with no custom arguments. The launcher starts a windowless, loopback-only helper before opening Stremio. It exits when Stremio quits. If closing the window leaves Stremio in the tray, use **Quit** from the tray to stop both. Opening the executable directly or via a protocol link bypasses the shortcuts.
+
+The installer copies the add-on and backs up the original shortcuts under `%LOCALAPPDATA%\StreamEast-on-Stremio`. Run it again after updating this project or if a Stremio update replaces a shortcut. Run `.\Install-Stremio.ps1 -Restore` to put the original shortcuts back. This leaves the local files and Stremio add-on entry in place.
+
+For manual startup, run `python addon.py` or double-click **Start StreamEast.cmd**. A manually started helper stays open until you stop it with Ctrl+C. The launcher leaves an existing listener on port 7000 alone.
 
 ## Install once
 

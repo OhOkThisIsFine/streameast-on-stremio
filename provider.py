@@ -111,6 +111,7 @@ def _native_url(origin: str, html: str) -> str | None:
         ["node", "--permission", "--allow-net", "--disallow-code-generation-from-strings",
          str(Path(__file__).with_name("native.cjs"))],
         input=json.dumps(message), text=True, capture_output=True, check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         env={k: os.environ[k] for k in ("SystemRoot", "PATH") if k in os.environ},
     )
     if process.returncode:

@@ -10,7 +10,9 @@ from urllib.parse import urljoin, urlsplit
 from PIL import Image
 
 _MEDIA_HOST = re.compile(
-    r"(?:[a-z0-9-]+\.)*(?:tiktokcdn(?:-us|-eu)?|embedse)\.com(?::443)?", re.IGNORECASE | re.ASCII
+    r"(?:(?:[a-z0-9-]+\.)*(?:tiktokcdn(?:-us|-eu)?|embedse)\.com"
+    r"|images-wixmp-7ef3383b5fd80a9f5a5cc686\.wixmp\.com)(?::443)?",
+    re.IGNORECASE | re.ASCII,
 )
 _TAGS = {
     "#EXT-X-VERSION", "#EXT-X-INDEPENDENT-SEGMENTS", "#EXT-X-TARGETDURATION",
