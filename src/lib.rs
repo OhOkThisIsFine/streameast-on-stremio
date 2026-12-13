@@ -1,5 +1,7 @@
 //! Local Stremio add-on. Platform-specific process management lives in the binary.
 pub mod alignment;
+#[cfg(all(target_os = "android", feature = "desktop"))]
+mod android;
 pub mod buffer;
 pub mod catalog;
 pub mod diagnostics;

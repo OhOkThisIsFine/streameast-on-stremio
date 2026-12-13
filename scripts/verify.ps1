@@ -1,5 +1,7 @@
 #requires -Version 7.0
 # Windows prerequisites are in docs/development.md.
+param([switch]$Android)
+
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 
@@ -15,4 +17,5 @@ cargo fmt --all --check &&
     & "$PWD/target/setup-deps/node.exe" --check src/native.cjs &&
     & "$PWD/tests/installer.ps1" &&
     & "$PSScriptRoot/build-setup.ps1"
+if (!$LASTEXITCODE -and $Android) { pwsh -File "$PSScriptRoot/build-android.ps1" }
 exit $LASTEXITCODE

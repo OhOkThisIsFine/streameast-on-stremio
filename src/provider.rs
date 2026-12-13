@@ -21,19 +21,20 @@ pub use desktop::{broadcasts, broadcasts_progressive, resolve};
 #[cfg(feature = "desktop")]
 mod desktop {
     use super::{Backup, Broadcast};
-    use crate::catalog::{AGENT, Visit};
+    #[cfg(target_os = "android")]
+    use crate::android::run_player;
+    use crate::catalog::Visit;
     use crate::diagnostics;
     use crate::schedule::{Event, class, is_mirror, label};
     use anyhow::{Result, ensure};
     use rayon::prelude::*;
     use regex::Regex;
     use scraper::{Html, Selector};
-    use serde_json::{Value, json};
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
     use std::collections::{HashMap, HashSet};
-    use std::io::Write;
     #[cfg(windows)]
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
     use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock};
     use url::Url;
 
@@ -48,7 +49,13 @@ mod desktop {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn run_player(library: &str, config: &Value, origin: &str) -> Result<Option<String>> {
+        use crate::catalog::AGENT;
+        use serde_json::json;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
         #[cfg(windows)]
         let mut command = Command::new(node_executable(&std::env::current_exe()?));
         #[cfg(not(windows))]
@@ -154,6 +161,16 @@ mod desktop {
     }
 
     impl Player {
+        // Both runtimes execute only the reviewed native-HLS callback.
+        fn checked_library(library: String) -> Result<Arc<String>> {
+            ensure!(
+                format!("{:x}", Sha256::digest(library.as_bytes()))
+                    == "1c52ab3fe939bfd0b61ff688acdc61904301b31647dee2bd376880e3316702bb",
+                "StreamEast player changed"
+            );
+            Ok(Arc::new(library))
+        }
+
         fn script(&self, url: &str) -> Result<Arc<String>> {
             let slot = self
                 .scripts
@@ -167,7 +184,7 @@ mod desktop {
                 return Ok(script.clone());
             }
             let (_, library) = Visit::new(&[])?.page(url)?;
-            let library = Arc::new(library);
+            let library = Self::checked_library(library)?;
             *cached = Some(library.clone());
             Ok(library)
         }
@@ -191,11 +208,16 @@ mod desktop {
                 &fresh
             };
             let (script, config) = player_config(&option.origin, page)?;
-            let library = self.script(&script).ok()?;
+            let library = self
+                .script(&script)
+                .inspect_err(|_| {
+                    diagnostics::report("Player download or version error", &option.origin);
+                })
+                .ok()?;
             let url = match run_player(&library, &config, &option.origin) {
                 Ok(url) => url?,
                 Err(_) => {
-                    diagnostics::report("Player version or Node error", &option.origin);
+                    diagnostics::report("Player runtime error", &option.origin);
                     return None;
                 }
             };
@@ -695,6 +717,11 @@ mod desktop {
                 )
                 .is_empty()
             );
+        }
+
+        #[test]
+        fn unrecognized_player_never_enters_the_script_cache() {
+            assert!(Player::checked_library("window.seEsMain = () => {};".into()).is_err());
         }
 
         #[test]

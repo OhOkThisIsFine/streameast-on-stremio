@@ -14,7 +14,11 @@ Watch StreamEast in Stremio. The local helper finds streams and switches servers
 If the prompt doesn’t appear, open **StreamEast for Stremio** from the Start menu. 
 In **Add-ons → Add add-on**, paste `http://127.0.0.1:7000/manifest.json` and choose **Install**.
 
-## Updates and removal
+## Android phones and Android TV
+
+[Build and install the development APK](docs/android.md). Open StreamEast on the viewing device before opening Stremio. The helper runs locally, so your PC can stay off.
+
+## Windows updates and removal
 
 Run the latest installer to update. To remove it: uninstall the add-on in Stremio, quit Stremio from the tray, then uninstall **StreamEast for Stremio** from Windows via normal Windows uninstall.
 

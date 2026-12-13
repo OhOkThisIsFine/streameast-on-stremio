@@ -1,0 +1,83 @@
+package local.streameast;
+
+import android.app.*;
+import android.content.Intent;
+import android.os.*;
+import java.io.IOException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+
+public final class HelperService extends Service {
+    static { System.loadLibrary("streameast"); }
+
+    private static final String CHANNEL = "helper";
+    private static final String STOP = "local.streameast.STOP";
+    private static final Executor WORKER = Executors.newSingleThreadExecutor();
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private volatile boolean destroyed;
+    private boolean started;
+
+    enum State { STOPPED, STARTING, READY, FAILED }
+    static State state = State.STOPPED;
+    static Runnable listener;
+
+    private native void runServer(Player player) throws IOException;
+    private native void stopServer();
+
+    private static void publish(State next) {
+        state = next;
+        if (listener != null) listener.run();
+    }
+
+    // Called from Rust after binding, before the blocking HTTP loop.
+    private boolean ready() {
+        main.post(() -> {
+            if (!destroyed) publish(State.READY);
+        });
+        return !destroyed;
+    }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && STOP.equals(intent.getAction())) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (started) return START_NOT_STICKY;
+        started = true;
+        getSystemService(NotificationManager.class).createNotificationChannel(
+            new NotificationChannel(CHANNEL, "Local helper", NotificationManager.IMPORTANCE_LOW));
+        PendingIntent open = PendingIntent.getActivity(this, 0,
+            new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent stop = PendingIntent.getService(this, 0,
+            new Intent(this, HelperService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
+        startForeground(1, new Notification.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.icon).setContentTitle("StreamEast")
+            .setContentText("Local Stremio helper is running").setContentIntent(open)
+            .setOngoing(true).addAction(new Notification.Action.Builder(null, "Stop", stop).build())
+            .build());
+        publish(State.STARTING);
+        WORKER.execute(() -> {
+            try {
+                runServer(new Player(getApplicationContext()));
+            } catch (IOException e) {
+                android.util.Log.e("StreamEast", "Local server failed", e);
+            }
+            main.post(() -> {
+                if (!destroyed) {
+                    publish(State.FAILED);
+                    stopSelf();
+                }
+            });
+        });
+        return START_NOT_STICKY;
+    }
+
+    @Override public void onDestroy() {
+        destroyed = true;
+        stopServer();
+        if (state != State.FAILED) publish(State.STOPPED);
+        super.onDestroy();
+    }
+
+    @Override public IBinder onBind(Intent intent) { return null; }
+}
