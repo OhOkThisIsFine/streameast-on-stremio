@@ -31,9 +31,19 @@ Each catalog refresh reads the [current directory](https://gostreameast.link/). 
 
 When you open a game, the add-on compares its free server menus across the distinct working sites. It groups matching event paths, server numbers and labels. Different choices that produce an identical playlist URL also appear once. Server numbers do not guarantee a particular quality or commentary track.
 
-If a server fails to supply a playable link, the add-on tries another mirror offering that choice. It keeps the remaining mirrors as backups for playlist and media failures. During playback it checks for a matching variant and segment before switching. Expired segments, different playlists or an outage across all mirrors can still interrupt playback. Reopen the game for fresh links or choose a different broadcast.
+If a server fails to supply a playable link, the add-on tries another mirror offering that choice. It keeps the remaining mirrors as backups for playlist and media failures. During playback it checks for a matching variant and segment before switching.
 
-Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helper is running to see unsupported players, hostnames and occurrence counts. Counts cover this process only and may include multiple attempts for one choice. The report omits paths and private links. New player versions, hosts and packaging may require review.
+## Automatic playback recovery
+
+Choose the broadcast you prefer. The helper fetches one segment ahead when available and checks other free broadcasts of the same game as you watch. No server labels or manual tuning are needed. The buffer expires after a full playlist window without segment requests.
+
+- The helper compares occasional samples by hash, then uses local FFmpeg and FFprobe when available to compare sound, motion, encoding and timing. It checks your PATH and the Windows Stremio installation. Without those tools, identical segments can still establish a match.
+- If a download stalls, a verified, time-aligned source can supply the segment. The helper estimates when to start a backup from recent download times and the amount of video already served. It can favor a faster, lower-bitrate match when the original falls behind.
+- If the broadcast fails, the helper can change feeds on a playlist reload. It uses a measured offset for a delayed copy when possible and signals a playback discontinuity for the cut. A different broadcast can change commentary, skip or repeat action, or pause. If Stremio stops requesting the playlist or all feeds fail, reopen the game.
+
+The helper budgets four bytes of optional comparison downloads per 188 bytes of unique MPEG-TS media served, about **2.13%**. That is one equal-size sample per 47 segments, shared across the alternatives. This design uses the [MPEG-TS header size](https://www.itu.int/epublications/publication/itu-t-j-1-2024-01-terms-definitions-and-acronyms-for-television-and-sound-transmission-and-integrated-broadband-cable-networks) as a yardstick. Matching can take several minutes. Playlist checks, recovery transfers, protocol overhead and an unused prefetched segment can add traffic beyond that budget.
+
+Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helper is running to see the current classifications, byte counts and recovery totals under `playback`. The `issues` list shows unsupported players and hostnames. Counts cover this process only. The report omits paths and private links.
 
 ## Options and availability
 

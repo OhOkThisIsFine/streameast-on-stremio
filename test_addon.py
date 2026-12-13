@@ -9,6 +9,7 @@ from urllib.parse import quote, urljoin
 from urllib.request import urlopen
 
 import addon
+import continuity
 import provider
 from schedule import Event
 
@@ -16,6 +17,33 @@ BACKUP = provider.Option("https://v2.streameast.fi", "/nba/finals-1/1", "Main")
 PRIMARY = "https://hs.embedse.com/first.m3u8"
 SECONDARY = "https://hs.embedse.com/second.m3u8"
 PACKET = b"\x47" + bytes(187)
+
+
+class MediaReadTests(unittest.TestCase):
+    def test_sample_budget_rejects_known_length_and_limits_unknown_length(self):
+        with patch.object(addon, "build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.length = len(PACKET) * 2
+            with self.assertRaises(continuity.OverBudget) as error:
+                addon.read_media(PRIMARY, budget=len(PACKET))
+            response.read1.assert_not_called()
+            self.assertEqual(error.exception.spent, 0)
+            response.length = None
+            response.read1.return_value = PACKET
+            with self.assertRaises(continuity.OverBudget) as error:
+                addon.read_media(PRIMARY, budget=len(PACKET))
+            response.read1.assert_called_once_with(len(PACKET))
+            self.assertEqual(error.exception.spent, len(PACKET))
+
+    def test_sample_truncation_is_charged_and_never_delivered(self):
+        with patch.object(addon, "build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.length = len(PACKET) * 2
+            for failure in (b"", TimeoutError()):
+                response.read1.side_effect = [PACKET, failure]
+                with self.assertRaises(continuity.SampleInterrupted) as error:
+                    addon.read_media(PRIMARY, budget=response.length)
+                self.assertEqual(error.exception.spent, len(PACKET))
 
 
 class AddonTests(unittest.TestCase):
@@ -41,10 +69,11 @@ class AddonTests(unittest.TestCase):
         segment = "https://media.tiktokcdn.com/one.image?private=segment"
         self.broadcasts.return_value = [provider.Broadcast("Main", source)]
         packet = b"\x47" + bytes(187)
-        self.media.side_effect = {
+        pages = {
             source: f"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\n{segment}\n".encode(),
             segment: packet,
-        }.__getitem__
+        }
+        self.media.side_effect = lambda url, *args: pages[url]
         manifest = self.get_json("manifest.json")
         self.assertEqual(set(manifest["resources"]), {"catalog", "meta", "stream"})
         catalog = manifest["catalogs"][0]
@@ -82,11 +111,12 @@ class AddonTests(unittest.TestCase):
 
     def test_http_recovers_from_unknown_host_and_reports_no_private_urls(self):
         self.broadcasts.return_value = [provider.Broadcast("Main", PRIMARY, (BACKUP,))]
-        self.media.side_effect = {
+        pages = {
             PRIMARY: b"#EXTM3U\n#EXTINF:6,\nhttps://new-cdn.example/private?key=secret\n",
             SECONDARY: b"#EXTM3U\n#EXTINF:6,\nhttps://media.tiktokcdn.com/play\n",
             "https://media.tiktokcdn.com/play": PACKET,
-        }.__getitem__
+        }
+        self.media.side_effect = lambda url, *args: pages[url]
         stream, = self.get_json(f"stream/tv/{addon.event_id(self.game)}.json")["streams"]
         with patch.object(provider, "resolve", return_value=SECONDARY) as resolve:
             with urlopen(stream["url"]) as response:
@@ -99,6 +129,33 @@ class AddonTests(unittest.TestCase):
             info = json.load(response)
         self.assertIn("new-cdn.example", [i["host"] for i in info["issues"]])
         self.assertNotIn("secret", str(info))
+
+    def test_emergency_cut_keeps_stremio_url_and_moves_media_sequence_forward(self):
+        self.broadcasts.return_value = [provider.Broadcast("One", PRIMARY), provider.Broadcast("Two", SECONDARY)]
+        primary = b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:30\n#EXTINF:4,\nmain.ts"
+        alternate = b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:400\n#EXTINF:4,\nfallback.ts"
+        pages = {PRIMARY: primary, SECONDARY: alternate, "https://hs.embedse.com/fallback.ts": PACKET}
+
+        def read(url, *args):
+            if url not in pages:
+                raise TimeoutError
+            return pages[url]
+
+        self.media.side_effect = read
+        first, _ = self.get_json(f"stream/tv/{addon.event_id(self.game)}.json")["streams"]
+        with urlopen(first["url"]) as response:
+            self.assertIn(b"SEQUENCE:30", response.read())
+        del pages[PRIMARY]
+        with urlopen(first["url"]) as response:
+            body = response.read()
+        self.assertIn(b"#EXT-X-DISCONTINUITY\n", body)
+        self.assertIn(b"#EXT-X-MEDIA-SEQUENCE:31\n", body)
+        with urlopen(urljoin(first["url"], body.decode().splitlines()[-1])) as response:
+            self.assertEqual(response.read(), PACKET)
+        with urlopen(self.base + "diagnostics.json") as response:
+            report = json.load(response)
+        self.assertEqual(report["playback"][0]["emergencySwitches"], 1)
+        self.assertNotIn("fallback.ts", str(report))
 
 
 class ChannelTests(unittest.TestCase):

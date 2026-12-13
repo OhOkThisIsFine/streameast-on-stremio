@@ -9,11 +9,15 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from html import escape
+from http.client import HTTPException, IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Event as Stop
 from threading import Lock
+from time import monotonic
 from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 
+import continuity
 import diagnostics
 import provider
 from catalog import SOCKET_TIMEOUT
@@ -66,9 +70,34 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def read_media(url: str) -> bytes:
+def read_media(url: str, stop: Stop | None = None, budget: int | None = None) -> bytes:
     with build_opener(NoRedirect).open(url, timeout=SOCKET_TIMEOUT) as response:
-        return response.read()
+        if stop is None and budget is None:
+            return response.read()
+        expected = response.length
+        if budget is not None and expected is not None and expected > budget:
+            raise continuity.OverBudget(expected)
+        body = bytearray()
+        while stop is None or not stop.is_set():
+            if budget is not None and len(body) >= budget:
+                if expected == len(body):
+                    return bytes(body)
+                raise continuity.OverBudget(budget + 1, len(body))
+            try:
+                chunk = response.read1(-1 if budget is None else budget - len(body))
+            except (OSError, HTTPException) as exc:
+                if budget is not None:
+                    partial = len(exc.partial) if isinstance(exc, IncompleteRead) else 0
+                    raise continuity.SampleInterrupted(len(body) + partial) from exc
+                raise
+            if not chunk:
+                if expected is not None and len(body) != expected:
+                    if budget is not None:
+                        raise continuity.SampleInterrupted(len(body))
+                    raise OSError("Incomplete media segment")
+                return bytes(body)
+            body.extend(chunk)
+        raise InterruptedError
 
 
 INDEX = "index.m3u8"
@@ -82,11 +111,15 @@ class Channel:
     # Keep only links advertised by the current upstream playlists.
     windows: dict[str, dict[str, str]] = field(default_factory=dict)
     retry_lock: Lock = field(default_factory=Lock)
+    engine: continuity.Engine | None = None
+    media: tuple[str, bytes] | None = None
 
     def _read(self, name: str, parent: str) -> tuple[str, bytes]:
         # An in-flight old playlist must not overwrite the replacement's links.
         windows = self.windows
         url = self.url if name == INDEX else windows[parent][name]
+        if name.endswith(".ts") and self.engine and self.engine.parent == parent:
+            return "video/mp2t", self.engine.segment(name, url)
         data = read_media(url)
         if name.endswith(".ts"):
             try:
@@ -100,9 +133,36 @@ class Channel:
             diagnostics.report("Unsupported or invalid playlist", url)
             raise
         windows[name] = links
+        if next(iter(links)).endswith(".ts"):
+            self.media = (name, body)
+            if self.engine and windows is self.windows:
+                self.engine.observe(name, body, links)
+        return "application/vnd.apple.mpegurl", body
+
+    def _handoff(self, name: str, *, refresh: bool = False) -> tuple[str, bytes]:
+        engine = self.engine
+        assert engine
+        body, links = engine.replacement(name) if refresh else engine.emergency(name)
+        self.windows = {**self.windows, name: links}
+        self.backups = ()
         return "application/vnd.apple.mpegurl", body
 
     def get(self, name: str) -> tuple[str, bytes]:
+        engine = self.engine
+        if engine and name == engine.parent and (engine.switched or engine.pending):
+            with self.retry_lock:
+                if engine.switched and not engine.pending:
+                    try:
+                        return self._handoff(name, refresh=True)
+                    except provider.FETCH_ERRORS:
+                        engine.pending = True
+                if engine.pending:
+                    try:
+                        return self._handoff(name)
+                    except provider.FETCH_ERRORS:
+                        if engine.switched:
+                            raise
+                        engine.pending = False
         windows = self.windows
         parent = ""
         if name != INDEX:
@@ -132,7 +192,16 @@ class Channel:
                         # A different variant or expired sequence cannot fill this request.
                         continue
                     self.url, self.windows = url, candidate.windows
+                    if engine and candidate.media:
+                        playlist_name, body = candidate.media
+                        engine.observe(playlist_name, body, self.windows[playlist_name])
                     return response
+                if engine and engine.peers:
+                    if name.endswith(".m3u8"):
+                        return self._handoff(name)
+                    # Never return an unrelated video segment under an advertised URI.
+                    # The next playlist reload can signal a discontinuity safely.
+                    engine.pending = True
                 raise
 
 
@@ -156,8 +225,12 @@ class Addon:
         with self.lock:
             channels = self.channels.setdefault(event_id(game), {})
             for source in sources:
+                alternatives = [s.url for s in sources if s.url != source.url]
                 channel = Channel(source.url, source.backups)
+                channel.engine = continuity.Engine(alternatives, read_media, source.url)
                 if previous := channels.get(source.name):
+                    if previous.url == source.url and previous.engine and previous.engine.urls == alternatives:
+                        continue
                     channel.key = previous.key
                     channel.windows = previous.windows.copy()
                 channels[source.name] = channel
@@ -180,7 +253,10 @@ class Addon:
 
         result: dict
         if path == "/diagnostics.json":
-            result = {"issues": diagnostics.snapshot()}
+            with self.lock:
+                sessions = [c.engine for group in self.channels.values() for c in group.values()
+                            if c.engine and c.engine.primary.view]
+            result = {"issues": diagnostics.snapshot(), "playback": [s.status() for s in sessions]}
         elif path == "/manifest.json":
             result = MANIFEST
         elif match := re.fullmatch(r"/catalog/tv/sports(?:/([^/]+))?\.json", path):
@@ -252,6 +328,14 @@ def make_server(port: int, preferred: str = "") -> ThreadingHTTPServer:
     class Server(ThreadingHTTPServer):
         # On Windows SO_REUSEADDR permits a second launcher to take live requests.
         allow_reuse_address = sys.platform != "win32"
+
+        def service_actions(self) -> None:
+            now = monotonic()
+            with addon.lock:
+                for group in addon.channels.values():
+                    for channel in group.values():
+                        if channel.engine and channel.engine.last:
+                            channel.engine.expire(now)
 
     server = Server(("127.0.0.1", port), Handler)
     base = f"http://127.0.0.1:{server.server_port}"
