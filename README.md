@@ -50,7 +50,17 @@ Stremio's bundled player started three segments from live in local tests. If tho
 - If a download stalls, a verified, time-aligned source can supply the segment. The helper refreshes that source alongside the active playlist. Both requests share a deadline, and the losing transfer is cancelled when possible. A complete playlist switch can keep decoder continuity when the content match, expected next segment and transport clock all agree.
 - A playlist that falls behind by 1.5 target durations triggers a check. The add-on defers an independent cut if the current feed has more playable segments or the estimated buffer covers a half-target retry and measured recovery time. If the playlist or its newest segment is temporarily unavailable, the helper can keep the last good playlist. For a missing segment, it reserves the cost of retrying that segment as well as recovering on another feed. A healthy verified alternative can still take over immediately.
 - If the broadcast fails, the helper checks backup playlists in parallel and tries replacement video one feed at a time. It skips windows that are still behind the next expected segment when a measured correspondence or program dates establish that boundary. Unrelated feeds can use different sequence numbers. Without a common timeline the helper estimates where to resume from the video already queued. If playback advances while checking a replacement, it discards the outdated switch.
-- For a different broadcast the helper marks the cut and shifts supported MPEG-TS audio, video and program clock timestamps together in memory. Segments that need no timestamp changes share their cached bytes with the HTTP response. The helper copies video for retiming without transcoding. Commentary or camera angles may change, and playback can still pause, skip or repeat action. If Stremio stops requesting the playlist or all feeds fail, reopen the game.
+- For a different broadcast the helper marks the cut and shifts supported MPEG-TS audio, video and program clock timestamps together in memory. Segments that need no timestamp changes share their cached bytes with the HTTP response. Commentary or camera angles may change, and playback can still pause, skip or repeat action. If Stremio stops requesting the playlist or all feeds fail, reopen the game.
+
+### Removing duplicated footage
+
+On an emergency switch, the desktop helper compares the end of the last video segment with the beginning of the incoming one. It uses those two downloads only. A unique match needs both motion and sound over at least one second, tested in tenths of a second. It rejects ambiguous matches, static scenes and matches that would consume a whole clip.
+
+For a confirmed partial overlap on H.264/AAC, the helper uses local FFmpeg with libx264 and FFprobe. It re-encodes video in the first replacement segment so it can start on a new keyframe, copies the retained AAC packets, and adjusts the playlist duration and program date. This uses extra CPU briefly. Subsequent segments keep their original encoding. If the tools are unavailable, the match is uncertain or the estimated buffer runs out, the helper keeps the ordinary switch. That can still repeat footage. The Android library currently uses the ordinary switch.
+
+In [local diagnostics](http://127.0.0.1:7000/diagnostics.json), `overlapTrims` counts successful edits. `lastAlignment` reports the last decision, including `trimmed`, `seamless`, `unconfirmed`, `noBuffer` and `deadline`. `lastOverlapTrimSeconds` is the amount removed at the latest cut, or null if the helper kept the original segment.
+
+### Bandwidth and diagnostics
 
 The helper budgets four bytes of optional comparison downloads per 188 bytes of unique MPEG-TS media served, about **2.13%**. That is one equal-size sample per 47 segments, shared across the alternatives. This design uses the [MPEG-TS header size](https://www.itu.int/epublications/publication/itu-t-j-1-2024-01-terms-definitions-and-acronyms-for-television-and-sound-transmission-and-integrated-broadband-cable-networks) as a yardstick. Matching can take several minutes. Playlist checks, recovery transfers, protocol overhead and an unused prefetched segment can add traffic beyond that budget.
 
@@ -62,7 +72,7 @@ Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helpe
 - For a different manual port, use `.\streameast.exe --port PORT` and install the URL printed on startup.
 - Games may appear before feeds go live. The add-on omits games marked Premium-only and skips protected or unsupported feeds.
 - `src/catalog.rs` merges schedules and `src/provider.rs` selects the free choices. The embedded `native.cjs` accepts only the verified version of the site's native player. Its Node process runs at link discovery and mirror resolution.
-- `src/media.rs` validates media and restores image-wrapped MPEG-TS packets. `src/engine.rs` manages playback and asks `src/timing.rs` to adjust transport clocks. Video stays in memory without transcoding or recording.
+- `src/media.rs` validates media and restores image-wrapped MPEG-TS packets. `src/engine.rs` manages playback and asks `src/timing.rs` to adjust transport clocks. `src/splice.rs` handles confirmed overlap in memory.
 
 ## Android and verification
 
@@ -80,5 +90,7 @@ node --check native.cjs
 ```
 
 On Windows with Stremio, FFmpeg, and Python 3 installed, `cargo test --locked --test mpv -- --ignored --nocapture` drives the bundled mpv engine through a simulated outage using generated H.264 and AAC. It uses a separate local port with no real broadcast requests.
+
+With FFmpeg, FFprobe and libx264, `cargo test --locked --release --test overlap -- --ignored --nocapture` generates independent feeds with one second of shared action. It checks the first retained picture, AAC packets, transport clocks, reloads and repeat reads.
 
 The previous Python implementation remains available for comparisons and as a fallback. Its tests use `python -m unittest discover -v` with `requirements.txt` installed. The Rust installation needs no Python runtime. Use only streams you have permission to watch.

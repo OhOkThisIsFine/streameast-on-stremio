@@ -148,6 +148,9 @@ fn missing_successor_still_switches_when_buffer_is_depleted() {
         .unwrap();
     let report = e.status();
     assert_eq!(report["lastHandoffReason"], "liveEdge");
+    assert_eq!(report["lastAlignment"], "noBuffer");
+    assert_eq!(report["overlapTrims"], 0);
+    assert!(report["lastOverlapTrimSeconds"].is_null());
     assert!(report["lastHandoffShortfallSeconds"].as_f64().unwrap() >= DURATION);
 }
 
@@ -278,9 +281,16 @@ fn recent_verified_successor_can_rescue_a_failed_playlist_without_another_lookup
     assert_eq!(feeds.backup_pages.load(Ordering::Relaxed), reads);
     assert_eq!(e.status()["seamlessSwitches"], 1);
     assert!(e.status()["lastHandoffShortfallSeconds"].is_null());
+    // The server runs its expiry check between playlist and segment requests.
+    // Only one segment is advertised at this point, but the full feed is live.
+    e.state.lock().unwrap().last_access = Some(Instant::now() - interval(TARGET));
+    e.expire();
+    assert!(e.active());
     e.segment(page.lines().last().unwrap()).unwrap();
     let report = e.status();
     assert_eq!(report["lastHandoffReason"], "playlist");
+    assert_eq!(report["lastAlignment"], "seamless");
+    assert_eq!(report["overlapTrims"], 0);
     assert_eq!(report["lastHandoffShortfallSeconds"], 0.0);
     assert!(report["estimatedBufferSeconds"].as_f64().unwrap() > DURATION);
 }

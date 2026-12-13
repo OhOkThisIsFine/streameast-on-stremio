@@ -32,7 +32,7 @@ pub struct Match {
 }
 
 #[cfg(not(target_os = "android"))]
-mod decoder {
+pub(crate) mod decoder {
     use super::*;
     use serde_json::Value;
     use std::{
@@ -43,6 +43,7 @@ mod decoder {
     };
 
     const RATE: usize = 8000;
+    const HOP: usize = RATE / HZ;
 
     pub(super) fn command(name: &str) -> Option<Command> {
         let exe = format!("{name}{}", env::consts::EXE_SUFFIX);
@@ -71,7 +72,7 @@ mod decoder {
         Some(command)
     }
 
-    fn run(name: &str, args: &[&str], data: &[u8]) -> Option<Output> {
+    pub(crate) fn run(name: &str, args: &[&str], data: &[u8]) -> Option<Output> {
         let mut child = command(name)?
             .args(["-v", "quiet", "-protocol_whitelist", "pipe", "-f", "mpegts"])
             .args(args)
@@ -147,6 +148,35 @@ mod decoder {
         video["height"].as_u64()?;
         audio["sample_rate"].as_str()?;
         audio["channels"].as_u64()?;
+        let Signals { motion, pcm } = signals(data)?;
+        let sound = pcm
+            .as_chunks::<HOP>()
+            .0
+            .iter()
+            .map(|chunk| chunk.iter().map(|s| f64::from(s.unsigned_abs())).sum())
+            .collect();
+        Some(Sample {
+            video_codec: video["codec_name"].as_str()?.into(),
+            audio_codec: audio["codec_name"].as_str()?.into(),
+            bitrate: (data.len() as f64 * 8.0 / duration).round_ties_even() as u64,
+            start,
+            duration,
+            keyframe,
+            video_config: ["profile", "pix_fmt"].map(|k| video[k].clone()),
+            audio_config: ["sample_rate", "channels", "channel_layout", "profile"]
+                .map(|k| audio[k].clone()),
+            audio_timing: (audio_start, audio_duration),
+            sound,
+            motion,
+        })
+    }
+
+    struct Signals {
+        motion: Vec<i16>,
+        pcm: Vec<i16>,
+    }
+
+    fn signals(data: &[u8]) -> Option<Signals> {
         // Logging is disabled. Each time step holds one thumbnail on stdout
         // and one hop of signed, little-endian PCM on stderr.
         let filter = format!("fps={HZ},scale={SIDE}:{SIDE}:flags=area,format=gray");
@@ -176,49 +206,112 @@ mod decoder {
             ],
             data,
         )?;
-        let hop = 2 * (RATE / HZ);
-        let frames = (output.stdout.len() / PIXELS).min(output.stderr.len() / hop);
+        let frames = (output.stdout.len() / PIXELS).min(output.stderr.len() / (2 * HOP));
         let picture = &output.stdout[..frames * PIXELS];
         let motion = picture
             .iter()
             .zip(picture.iter().skip(PIXELS))
             .map(|(&a, &b)| i16::from(b) - i16::from(a))
             .collect();
-        let sound = output
-            .stderr
-            .chunks_exact(hop)
-            .take(frames)
-            .map(|chunk| {
-                chunk
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&s| f64::from(i16::from_le_bytes(s).unsigned_abs()))
-                    .sum()
-            })
+        let pcm = output.stderr[..frames * 2 * HOP]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&s| i16::from_le_bytes(s))
             .collect();
-        Some(Sample {
-            video_codec: video["codec_name"].as_str()?.into(),
-            audio_codec: audio["codec_name"].as_str()?.into(),
-            bitrate: (data.len() as f64 * 8.0 / duration).round_ties_even() as u64,
-            start,
-            duration,
-            keyframe,
-            video_config: ["profile", "pix_fmt"].map(|k| video[k].clone()),
-            audio_config: ["sample_rate", "channels", "channel_layout", "profile"]
-                .map(|k| audio[k].clone()),
-            audio_timing: (audio_start, audio_duration),
-            sound,
-            motion,
+        Some(Signals { motion, pcm })
+    }
+
+    fn repeats(signal: &[i16], step: usize) -> bool {
+        // A repeating pattern has at least two cycles in the matched span.
+        (1..=signal.len() / step / 2).any(|i| {
+            let delay = i * step;
+            correlated(&signal[..signal.len() - delay], &signal[delay..])
         })
+    }
+
+    fn same_waveform(a: &[i16], b: &[i16]) -> bool {
+        // AAC packet boundaries need not coincide with video frames. Check
+        // PCM shifts only within the motion match's half-bin uncertainty.
+        let margin = HOP / 2;
+        let core = &b[margin..b.len() - margin];
+        correlated(a, b) || a.windows(core.len()).any(|part| correlated(part, core))
+    }
+
+    // The one-second boundary fixture measures 0.998 motion and 0.984 PCM
+    // correlation. The ten audio energy bins alone only reached 0.933.
+    fn overlap(a: &Signals, b: &Signals) -> Option<f64> {
+        let limit = a.pcm.len().min(b.pcm.len()) / HOP;
+        let mut found = None;
+        for frames in HZ..=limit {
+            let pixels = (frames - 1) * PIXELS;
+            let x = &a.motion[a.motion.len() - pixels..];
+            let y = &b.motion[..pixels];
+            if !active(x) || !active(y) || !correlated(x, y) {
+                continue;
+            }
+            let samples = frames * HOP;
+            let u = &a.pcm[a.pcm.len() - samples..];
+            let v = &b.pcm[..samples];
+            if !same_waveform(u, v) {
+                continue;
+            }
+            if frames == limit
+                || found.replace(frames).is_some()
+                || repeats(x, PIXELS)
+                || repeats(y, PIXELS)
+                || repeats(u, HOP)
+                || repeats(v, HOP)
+            {
+                return None;
+            }
+        }
+        found.map(|frames| frames as f64 / HZ as f64)
+    }
+
+    pub(super) fn boundary(outgoing: &[u8], incoming: &[u8]) -> Option<f64> {
+        thread::scope(|scope| {
+            let old = thread::Builder::new()
+                .spawn_scoped(scope, || signals(outgoing))
+                .ok()?;
+            let new = signals(incoming);
+            overlap(&old.join().ok()??, &new?)
+        })
+    }
+
+    #[test]
+    fn looping_picture_and_sound_have_no_unique_cut() {
+        let cycle = |width| {
+            (0..HZ)
+                .flat_map(|i| std::iter::repeat_n(i as i16, width))
+                .collect::<Vec<_>>()
+        };
+        let repeated = Signals {
+            pcm: cycle(HOP).repeat(3),
+            motion: cycle(PIXELS).repeat(3),
+        };
+        assert_eq!(overlap(&repeated, &repeated), None);
     }
 }
 
+/// Find a unique repeated suffix and prefix. This cannot authorize replacing
+/// a segment on the original timeline, which requires the full compare path.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn boundary_overlap(outgoing: &[u8], incoming: &[u8]) -> Option<f64> {
+    if !valid_ts(outgoing) || !valid_ts(incoming) {
+        return None;
+    }
+    decoder::boundary(outgoing, incoming)
+}
+
+fn valid_ts(data: &[u8]) -> bool {
+    !data.is_empty()
+        && data.len().is_multiple_of(188)
+        && data.iter().step_by(188).all(|&b| b == 0x47)
+}
+
 pub fn inspect(data: &[u8]) -> Option<Sample> {
-    if data.is_empty()
-        || !data.len().is_multiple_of(188)
-        || data.iter().step_by(188).any(|&b| b != 0x47)
-    {
+    if !valid_ts(data) {
         return None;
     }
     #[cfg(not(target_os = "android"))]
@@ -307,6 +400,8 @@ mod tests {
     fn bad_packets_and_constant_or_transient_signals_do_not_match() {
         assert!(inspect(&[]).is_none());
         assert!(inspect(&[0; 188]).is_none());
+        #[cfg(not(target_os = "android"))]
+        assert!(boundary_overlap(&[], &[0; 188]).is_none());
         assert!(!correlated(&[1.0; MIN_OVERLAP], &[1.0; MIN_OVERLAP]));
         let mut transient = vec![0; PIXELS * MIN_OVERLAP];
         transient[0] = 1;
@@ -364,11 +459,13 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            inspect(&output.stdout).expect("generated MPEG-TS should decode")
+            output.stdout
         };
         let chirp = "aevalsrc=sin(2*PI*(300+20*t)*t)*(0.4+0.2*sin(t*t*5)):s=48000";
-        let base = clip("0", "320", "96k", chirp);
-        let mut lower = clip("0", "160", "48k", chirp);
+        let original = clip("0", "320", "96k", chirp);
+        let base = inspect(&original).unwrap();
+        let lower_rate = clip("0", "160", "48k", chirp);
+        let mut lower = inspect(&lower_rate).unwrap();
         assert!(lower.bitrate < base.bitrate);
         assert!(compare(&base, &lower).compatible);
         lower.keyframe = false;
@@ -380,7 +477,7 @@ mod tests {
                 offset: 0.0
             }
         );
-        let shifted = clip("2", "160", "48k", chirp);
+        let shifted = inspect(&clip("2", "160", "48k", chirp)).unwrap();
         assert_eq!(
             compare(&base, &shifted),
             Match {
@@ -390,7 +487,23 @@ mod tests {
             }
         );
         assert_eq!(compare(&shifted, &base).offset, -2.0);
-        let unrelated = clip("0", "320", "96k", "anoisesrc=r=48000:seed=42");
+        let unrelated = inspect(&clip("0", "320", "96k", "anoisesrc=r=48000:seed=42")).unwrap();
         assert!(!compare(&base, &unrelated).same_content);
+
+        let mut incoming = clip("3", "160", "48k", chirp);
+        assert!(crate::timing::translate(
+            &mut incoming,
+            9 * crate::timing::HZ
+        ));
+        assert!(!compare(&base, &inspect(&incoming).unwrap()).same_content);
+        assert_eq!(boundary_overlap(&original, &incoming), Some(1.0));
+        let delayed = clip("3", "160", "48k", &format!("{chirp},adelay=21:all=1"));
+        assert_eq!(boundary_overlap(&original, &delayed), Some(1.0));
+        assert_eq!(boundary_overlap(&incoming, &original), None);
+        assert_eq!(boundary_overlap(&original, &lower_rate), None);
+        let wrong_audio = clip("3", "160", "48k", "anoisesrc=r=48000:seed=42");
+        assert_eq!(boundary_overlap(&original, &wrong_audio), None);
+        let too_short = clip("3.5", "160", "48k", chirp);
+        assert_eq!(boundary_overlap(&original, &too_short), None);
     }
 }

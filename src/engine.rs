@@ -9,6 +9,7 @@ use crate::{
     handoff::Switch,
     media,
     provider::{self, Broadcast},
+    splice,
     timeline::{Segment, Window},
     timing,
     view::{Loaded, View, interval},
@@ -104,6 +105,9 @@ struct Counters {
     gap: Option<f64>,
     shortfall: Option<f64>,
     cause: Option<&'static str>,
+    overlap_trims: u64,
+    last_trim: Option<f64>,
+    alignment: Option<&'static str>,
 }
 #[derive(Default)]
 struct State {
@@ -115,6 +119,8 @@ struct State {
     retired: HashMap<String, (String, Instant)>,
     availability: HashMap<String, Duration>,
     shifts: HashMap<String, i64>,
+    edits: HashMap<String, Clip>,
+    last_media: Option<Bytes>,
     used: HashSet<String>,
     last: String,
     last_delivery: Option<Instant>,
@@ -160,6 +166,15 @@ fn delta(expected: i64, raw: i64) -> i64 {
 }
 
 impl State {
+    fn window_duration(&self) -> Option<f64> {
+        // At a cut we may expose only one shortened segment. The upstream
+        // window is still the lifetime of the active playback session.
+        self.active
+            .and_then(|i| self.peers[i].raw.as_ref())
+            .or(self.view.as_ref())
+            .map(|v| v.window.duration())
+    }
+
     fn runway(&self) -> f64 {
         self.play_until.map_or(0.0, |t| {
             t.saturating_duration_since(Instant::now()).as_secs_f64()
@@ -257,6 +272,7 @@ impl State {
                 return true;
             }
             self.shifts.remove(name);
+            self.edits.remove(name);
             false
         });
     }
@@ -333,13 +349,15 @@ impl State {
         self.awaiting_cut = false;
         let runway = if continuous { self.runway() } else { 0.0 };
         let duration = self
-            .active
-            .and_then(|i| self.peers[i].raw.as_ref())
-            .map_or_else(|| view.window.duration(), |v| v.window.duration());
+            .window_duration()
+            .unwrap_or_else(|| view.window.duration());
         self.play_until = now.checked_add(interval((runway + item.duration).min(duration)));
         self.last_delivery = Some(now);
         self.last_access = Some(now);
         self.last.clone_from(&item.name);
+        if self.peers.len() > 1 && view.window.live {
+            self.last_media = Some(clip.bytes.clone());
+        }
         self.used.insert(item.name.clone());
         self.counters.delivered += clip.bytes.len() as u64;
         self.preferred = None;
@@ -364,6 +382,7 @@ type ProbeReference = (View, Segment, Option<Bytes>);
 pub struct Engine {
     state: Mutex<State>,
     reload: Mutex<()>,
+    aligning: Arc<Mutex<()>>,
     buffer: Buffer,
     backups: Vec<Mutex<std::vec::IntoIter<provider::Backup>>>,
 }
@@ -382,6 +401,7 @@ impl Engine {
             state: Mutex::new(state),
             buffer: Buffer::new(loader),
             reload: Mutex::new(()),
+            aligning: Arc::default(),
             backups,
         })
     }
@@ -392,10 +412,11 @@ impl Engine {
     pub fn expire(&self) {
         let mut s = self.state.lock().unwrap();
         s.prune();
-        if let (Some(last), Some(view)) = (s.last_access, &s.view)
-            && last.elapsed().as_secs_f64() >= view.window.duration()
+        if let (Some(last), Some(duration)) = (s.last_access, s.window_duration())
+            && last.elapsed().as_secs_f64() >= duration
         {
             s.last.clear();
+            s.last_media = None;
             s.last_access = None;
             s.awaiting_cut = false;
             s.next_pts = None;
@@ -423,6 +444,7 @@ impl Engine {
             "lastDeliverySecondsAgo":s.last_delivery.map(|t|t.elapsed().as_secs_f64()),
             "longestDeliveryGapSeconds":c.longest,"lastHandoffGapSeconds":c.gap,
             "lastHandoffShortfallSeconds":c.shortfall,"lastHandoffReason":c.cause,
+            "overlapTrims":c.overlap_trims,"lastOverlapTrimSeconds":c.last_trim,"lastAlignment":c.alignment,
             "playlistRegressions":c.rollbacks,"liveEdgeErrors":c.errors,"unknownSegments":c.missed,
             "stalledPlaylists":c.stalls,"deferredSwitches":c.deferred,"timestampCorrections":c.resets,
             "estimatedBufferSeconds":s.runway(),
@@ -434,8 +456,8 @@ impl Engine {
         let now = Instant::now();
         let release = s
             .last_access
-            .zip(s.view.as_ref())
-            .map(|(last, v)| interval(v.window.duration()).saturating_sub(last.elapsed()));
+            .zip(s.window_duration())
+            .map(|(last, duration)| interval(duration).saturating_sub(last.elapsed()));
         s.retired
             .values()
             .map(|(_, end)| end.saturating_duration_since(now))
@@ -689,19 +711,20 @@ impl Engine {
         Ok(s.publish(next))
     }
     pub fn segment(self: &Arc<Self>, name: &str) -> Result<Bytes> {
-        let (i, view, item, plan) = {
+        let (i, view, item, plan, edited) = {
             let mut s = self.state.lock().unwrap();
             s.prune();
             let view = s.view.clone().context("no playlist")?;
+            let edited = s.edits.get(name).cloned();
             let Some(item) = view.window.get(name).cloned() else {
                 if let Some((url, _)) = s.retired.get(name).cloned() {
                     let shift = *s.shifts.get(name).unwrap_or(&0);
                     drop(s);
-                    return Ok(shifted(
-                        &self.buffer.fetch(&url, None, SOCKET_TIMEOUT)?.bytes,
-                        shift,
-                    )
-                    .0);
+                    let clip = match edited {
+                        Some(clip) => clip,
+                        None => self.buffer.fetch(&url, None, SOCKET_TIMEOUT)?,
+                    };
+                    return Ok(shifted(&clip.bytes, shift).0);
                 }
                 s.counters.missed += 1;
                 bail!("unknown segment")
@@ -711,9 +734,9 @@ impl Engine {
             if s.peers.len() == 1 || !view.window.live || s.last.is_empty() {
                 plan.timeout = SOCKET_TIMEOUT;
             }
-            (i, view, item, plan)
+            (i, view, item, plan, edited)
         };
-        let clip = match plan.fetch(&self.buffer) {
+        let clip = match edited.map_or_else(|| plan.fetch(&self.buffer), Ok) {
             Ok(clip) => clip,
             Err(err) => {
                 {
@@ -768,8 +791,9 @@ impl Engine {
         if let Some(p) = ahead {
             self.buffer.prefetch(&p.url);
         }
+        let compare = view.window.live && !s.edits.contains_key(name);
         drop(s);
-        if view.window.live {
+        if compare {
             let reference = (clip.url == view.links[name]).then_some(clip.bytes);
             self.probe(Some((view, item, reference)));
         }
@@ -915,6 +939,39 @@ impl Engine {
         });
     }
 
+    // The player must not wait for a match when it has run out of video.
+    // One analysis at a time. A result after the deadline has no path to state.
+    fn align_cut(&self, clip: &Clip, duration: f64) -> (&'static str, Option<splice::Trim>) {
+        let (outgoing, until) = {
+            let s = self.state.lock().unwrap();
+            let (Some(bytes), Some(until)) = (&s.last_media, s.play_until) else {
+                return ("noReference", None);
+            };
+            (bytes.clone(), until)
+        };
+        if Instant::now() >= until {
+            return ("noBuffer", None);
+        }
+        let incoming = clip.bytes.clone();
+        let gate = self.aligning.clone();
+        let (tx, rx) = mpsc::channel();
+        if thread::Builder::new()
+            .spawn(move || {
+                let Ok(_guard) = gate.try_lock() else { return };
+                let _ = tx.send(splice::trim(&outgoing, &incoming, duration, until));
+            })
+            .is_err()
+        {
+            return ("unavailable", None);
+        }
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Some(trim)) if Instant::now() < until => ("trimmed", Some(trim)),
+            Ok(None) => ("unconfirmed", None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => ("unavailable", None),
+            _ => ("deadline", None),
+        }
+    }
+
     fn handoff(&self, from: usize, old: &View, cause: &'static str) -> Result<String> {
         let mut order: Vec<usize>;
         let mut ready = HashMap::new();
@@ -1028,7 +1085,7 @@ impl Engine {
                     start = fresh.window.segments.iter().find(|s| s.sequence > Some(n));
                     seamless = false;
                 }
-                let attempt = || -> Result<(Switch, View, bool)> {
+                let attempt = || -> Result<(Switch, View, Clip)> {
                     let mut switch =
                         Switch::new(Some(&old.window), &fresh.window, start, seamless)?;
                     let mut local = fresh.rewritten(switch.rewrite(&fresh.body)?)?;
@@ -1043,12 +1100,36 @@ impl Engine {
                         switch = Switch::new(Some(&old.window), &fresh.window, start, false)?;
                         local = fresh.rewritten(switch.rewrite(&fresh.body)?)?;
                     }
-                    Ok((switch, local, seamless))
+                    Ok((switch, local, clip))
                 };
-                let Ok((switch, local, seamless)) = attempt() else {
+                let Ok((mut switch, mut local, mut clip)) = attempt() else {
                     self.state.lock().unwrap().peers[j].failures += 1;
                     continue;
                 };
+                let seamless = switch.seamless;
+                let (mut alignment, trim) = if seamless {
+                    ("seamless", None)
+                } else {
+                    self.align_cut(&clip, local.window.segments[0].duration)
+                };
+                let mut removed = None;
+                if let Some(trim) = trim {
+                    // Publish the new bytes and shortened playlist together.
+                    // Any failed transformation leaves the original cut intact.
+                    let mut candidate = switch.clone();
+                    let adjusted = candidate
+                        .trim_start(trim.seconds)
+                        .and_then(|_| candidate.rewrite(&fresh.body))
+                        .and_then(|body| fresh.rewritten(body));
+                    if let Ok(view) = adjusted {
+                        clip.bytes = trim.bytes;
+                        removed = Some(trim.seconds);
+                        local = view;
+                        switch = candidate;
+                    } else {
+                        alignment = "invalidCut";
+                    }
+                }
                 let mut s = self.state.lock().unwrap();
                 // A segment could finish while we validated the replacement.
                 // Its successor and decoder timestamp must be planned again.
@@ -1059,11 +1140,19 @@ impl Engine {
                 s.peers[j].departed = None;
                 s.active = Some(j);
                 s.splice = Some(switch);
+                s.counters.alignment = Some(alignment);
+                s.counters.last_trim = removed;
+                if removed.is_some() {
+                    s.counters.overlap_trims += 1;
+                    s.edits.insert(local.window.segments[0].name.clone(), clip);
+                }
                 s.awaiting_cut = s.last_delivery.is_some();
                 s.counters.cause = Some(cause);
                 s.counters.shortfall = None;
                 s.counters.gap = None;
                 s.last.clear();
+                s.last_media = None;
+                s.last_access = Some(Instant::now());
                 s.pending = false;
                 s.preferred = None;
                 s.generation += 1;

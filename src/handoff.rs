@@ -2,7 +2,7 @@
 
 use crate::timeline::{Segment, Window, parse};
 use anyhow::{Context, Result, ensure};
-use chrono::DateTime;
+use chrono::{DateTime, NaiveDateTime, TimeDelta};
 use std::fmt::Write;
 
 fn initial(window: &Window) -> Option<&Segment> {
@@ -22,6 +22,7 @@ fn initial(window: &Window) -> Option<&Segment> {
 #[derive(Clone, Debug)]
 pub struct Switch {
     start: u64,
+    trim: f64,
     pub(crate) seamless: bool,
     offset: i128,
     discontinuity: i128,
@@ -46,6 +47,7 @@ impl Switch {
         let start = first.sequence.context("Missing replacement sequence")?;
         let mut switch = Self {
             start,
+            trim: 0.0,
             seamless,
             offset: 0,
             discontinuity: 0,
@@ -62,6 +64,25 @@ impl Switch {
             switch.target = switch.target.max(previous.target.ceil());
         }
         Ok(switch)
+    }
+
+    /// The first replacement clip has lost this much duplicated content.
+    /// Keep the upstream window intact for validation on every reload.
+    pub fn trim_start(&mut self, seconds: f64) -> Result<()> {
+        ensure!(!self.seamless, "Cannot trim a seamless handoff");
+        ensure!(self.trim == 0.0, "Replacement was already trimmed");
+        let first = self
+            .latest
+            .segments
+            .iter()
+            .find(|s| s.sequence == Some(self.start))
+            .context("Replacement start has expired")?;
+        ensure!(
+            seconds.is_finite() && seconds > 0.0 && seconds < first.duration,
+            "Invalid replacement trim"
+        );
+        self.trim = seconds;
+        Ok(())
     }
 
     pub fn rewrite(&mut self, body: &str) -> Result<String> {
@@ -92,6 +113,8 @@ impl Switch {
             .context("Replacement has not reached the cut")?;
         let incoming = first.sequence.context("Missing replacement sequence")?;
         let at_cut = incoming == self.start;
+        let trim = if at_cut { self.trim } else { 0.0 };
+        ensure!(trim < first.duration, "Replacement became too short");
         let sequence = u64::try_from(i128::from(incoming) + self.offset)?;
         sequence
             .checked_add((window.segments.len() - skip - 1) as u64)
@@ -140,12 +163,34 @@ impl Switch {
                 .iter()
                 .any(|tag| tag.starts_with("#EXT-X-PROGRAM-DATE-TIME:"))
         {
-            let stamp = DateTime::from_timestamp_micros((clock * 1e6).round() as i64)
+            let stamp = DateTime::from_timestamp_micros(((clock + trim) * 1e6).round() as i64)
                 .context("Invalid replacement date")?;
             writeln!(out, "#EXT-X-PROGRAM-DATE-TIME:{}", stamp.to_rfc3339())?;
         }
         for tag in tags {
-            if tag.starts_with("#EXTINF:") || tag.starts_with("#EXT-X-PROGRAM-DATE-TIME:") {
+            if trim > 0.0
+                && let Some(info) = tag.strip_prefix("#EXTINF:")
+            {
+                let title = info.split_once(',').map_or("", |(_, title)| title);
+                writeln!(out, "#EXTINF:{},{title}", first.duration - trim)?;
+            } else if trim > 0.0
+                && let Some(date) = tag.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:")
+            {
+                let delta = TimeDelta::from_std(std::time::Duration::try_from_secs_f64(trim)?)?;
+                let stamp = if let Ok(time) = DateTime::parse_from_rfc3339(date) {
+                    time.checked_add_signed(delta)
+                        .context("Replacement date overflow")?
+                        .to_rfc3339()
+                } else {
+                    // Keep an upstream date without a zone local, as in timeline::parse.
+                    let time = date.parse::<NaiveDateTime>()?;
+                    time.checked_add_signed(delta)
+                        .context("Replacement date overflow")?
+                        .format("%Y-%m-%dT%H:%M:%S%.f")
+                        .to_string()
+                };
+                writeln!(out, "#EXT-X-PROGRAM-DATE-TIME:{stamp}")?;
+            } else if tag.starts_with("#EXTINF:") || tag.starts_with("#EXT-X-PROGRAM-DATE-TIME:") {
                 writeln!(out, "{tag}")?;
             }
         }
@@ -228,6 +273,82 @@ mod tests {
         let w = window(&cut);
         assert_eq!(w.segments[0].clock, Some(4.0));
         assert_eq!(w.segments[0].sequence, Some(2));
+    }
+
+    #[test]
+    fn overlap_changes_only_the_first_visible_segment() {
+        let old = window(&feed(98, 3, 6, 7));
+        let dated = |start: u64| {
+            feed(start, 4, 4, 2)
+                .replacen(
+                    "#EXTINF:",
+                    &format!(
+                        "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T01:00:{:02}+01:00\n#EXTINF:",
+                        (start - 20) * 4
+                    ),
+                    1,
+                )
+                .replace(
+                    "#EXTINF:4,\nsegment-21.ts",
+                    "#EXTINF:4,round,one\nsegment-21.ts",
+                )
+        };
+        let body = dated(20);
+        let source = window(&body);
+        let mut switch =
+            Switch::new(Some(&old), &source, Some(&source.segments[1]), false).unwrap();
+        let raw = window(&switch.rewrite(&body).unwrap());
+        switch.trim_start(1.25).unwrap();
+        let cut = switch.rewrite(&body).unwrap();
+        assert_eq!(switch.latest, source);
+        assert_eq!(switch.rewrite(&body).unwrap(), cut);
+        assert!(cut.contains("#EXTINF:2.75,round,one\nsegment-21.ts"));
+        let mut expected = raw.clone();
+        expected.segments[0].duration = 2.75;
+        expected.segments[0].clock = Some(5.25);
+        assert_eq!(window(&cut), expected);
+        // The same start is now dated explicitly rather than through its predecessor.
+        let next = window(&switch.rewrite(&dated(21)).unwrap());
+        assert_eq!(&next.segments[..3], &expected.segments);
+        let later = window(&switch.rewrite(&dated(22)).unwrap());
+        assert_eq!(later.segments[..2], raw.segments[1..]);
+        assert_eq!(later.segments[0].sequence, Some(102));
+        assert_eq!(later.segments[0].discontinuity, 8);
+    }
+
+    #[test]
+    fn trim_preserves_program_date_zone_across_midnight() {
+        for zone in ["", "-08:00"] {
+            let body = feed(10, 3, 4, 0).replacen(
+                "#EXTINF:",
+                &format!("#EXT-X-PROGRAM-DATE-TIME:2026-12-12T23:59:59.500{zone}\n#EXTINF:"),
+                1,
+            );
+            let mut switch = Switch::new(None, &window(&body), None, false).unwrap();
+            switch.trim_start(1.0).unwrap();
+            let cut = switch.rewrite(&body).unwrap();
+            assert!(cut.contains(&format!(
+                "#EXT-X-PROGRAM-DATE-TIME:2026-12-13T00:00:00.500{zone}\n"
+            )));
+        }
+    }
+
+    #[test]
+    fn trim_requires_a_single_partial_emergency_cut() {
+        let body = feed(10, 3, 4, 0);
+        let source = window(&body);
+        let mut switch = Switch::new(None, &source, None, true).unwrap();
+        assert!(switch.trim_start(1.0).is_err());
+        let mut switch = Switch::new(None, &source, None, false).unwrap();
+        for seconds in [f64::NAN, f64::INFINITY, -1.0, 0.0, 4.0, 5.0] {
+            assert!(switch.trim_start(seconds).is_err());
+        }
+        switch.trim_start(1.0).unwrap();
+        assert!(switch.trim_start(0.5).is_err());
+        let cut = window(&switch.rewrite(&body).unwrap());
+        assert_eq!(cut.segments[0].duration, 3.0);
+        assert_eq!(cut.segments[0].clock, None);
+        assert_eq!(cut.segments[1].duration, 4.0);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::{
     timeline::{self, Segment, Window},
 };
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -132,6 +133,21 @@ impl View {
             held_back: 0.0,
         };
         result.filter_links();
+        // A shortened cut must never alias a previously advertised full segment.
+        let first = &mut result.window.segments[0];
+        if let Some(original) = self.window.get(&first.name)
+            && original.duration != first.duration
+        {
+            let key = format!("{}:{}", first.name, first.duration.to_bits());
+            let name = format!("{:x}.ts", Sha256::digest(key.as_bytes()));
+            let url = result
+                .links
+                .remove(&first.name)
+                .context("missing cut media")?;
+            result.links.insert(name.clone(), url);
+            result.body = result.body.replace(&first.name, &name);
+            first.name = name;
+        }
         Ok(result)
     }
 }
