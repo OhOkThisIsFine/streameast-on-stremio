@@ -78,7 +78,8 @@ class Buffer:
             if self._ahead is None and url in self._window and url not in self._jobs:
                 self._ahead = self._acquire(url, speculative=True)
 
-    def fetch(self, url: str, backup: str | None = None, delay: float | None = None) -> tuple[bytes, str]:
+    def fetch(self, url: str, backup: str | None = None, delay: float | None = None, *,
+              timeout: float | None = None) -> tuple[bytes, str]:
         """Delay is remaining playback runway, already adjusted for time spent prefetching."""
         with self._changed:
             primary = self._acquire(url)
@@ -86,8 +87,8 @@ class Buffer:
             try:
                 if backup and backup != url and delay is not None:
                     self._changed.wait_for(primary.done, delay)
-                else:
-                    self._changed.wait_for(primary.done)
+                elif not self._changed.wait_for(primary.done, timeout):
+                    raise TimeoutError("Next segment missed its playlist deadline")
                 if primary.result is None and backup and backup != url:
                     alternate = self._acquire(backup)
                     self._changed.wait_for(lambda: primary.result or alternate.result

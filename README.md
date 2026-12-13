@@ -1,6 +1,6 @@
 # StreamEast for Stremio
 
-Browse live games and upcoming events from [StreamEast](https://gostreameast.link/) in Stremio Desktop. Pick a game and then a free broadcast. Stremio plays the video itself. The add-on runs on the same computer and needs no browser, account cookies, FFmpeg installation or API key.
+Browse live games and upcoming events from [StreamEast](https://gostreameast.link/) in Stremio Desktop. Pick a game and choose **StreamEast · Auto**. Stremio plays the video itself. The add-on runs on the same computer and needs no browser, account cookies, FFmpeg installation or API key.
 
 ## Run on Windows
 
@@ -21,7 +21,7 @@ For manual startup, run `python addon.py` or double-click **Start StreamEast.cmd
 
 1. Open **Add-ons** in Stremio Desktop and choose **Add add-on**.
 2. Paste `http://127.0.0.1:7000/manifest.json` and choose **Install**.
-3. Find **StreamEast** on the home screen or in Discover under TV. Search for a team, league or sport. Select a live game and choose a server.
+3. Find **StreamEast** on the home screen or in Discover under TV. Search for a team, league or sport and select a live game.
 
 Stremio may sync the add-on entry to another device. The loopback address always points to the device playing the video. Run the service there, too, if that device supports it.
 
@@ -29,13 +29,15 @@ Stremio may sync the add-on entry to another device. The loopback address always
 
 Each catalog refresh reads the [current directory](https://gostreameast.link/). The add-on checks listed HTTPS StreamEast and TheStreamEast domains, including bare, www and numbered versions and common country suffixes. Multiple addresses that lead to the same site count once. The catalog combines games from the directory and mirror homepages, merges the sport menus and reads each shared sport page once with fallback. A game listed only on a secondary copy of a shared sport page can still be missed.
 
-When you open a game, the add-on compares its free server menus across the distinct working sites. It groups matching event paths, server numbers and labels. Different choices that produce an identical playlist URL also appear once. Server numbers do not guarantee a particular quality or commentary track.
+When you open a game, the add-on compares its free server menus across the distinct working sites. It groups matching event paths, server numbers and labels and deduplicates playlist URLs. All available feeds share one Auto entry.
 
 If a server fails to supply a playable link, the add-on tries another mirror offering that choice. It keeps the remaining mirrors as backups for playlist and media failures. During playback it checks for a matching variant and segment before switching.
 
 ## Automatic playback recovery
 
-Choose the broadcast you prefer. The helper fetches one segment ahead when available and checks other free broadcasts of the same game as you watch. No server labels or manual tuning are needed. The buffer expires after a full playlist window without segment requests.
+With multiple feeds, Auto checks their playlists in parallel when playback starts. It favors more available video beyond the recommended live starting point and faster playlist responses. It tries the expected first segment of the highest-ranked feed and caches it for playback. If the segment fails validation or misses its deadline, the helper tries the next candidate. The initial ranking estimates resilience. It cannot predict outages or guarantee the highest resolution.
+
+Stremio's bundled player started three segments from live in local tests. If those segments cover less than three HLS target durations and the playlist has enough history, the helper starts a little further behind live to absorb delivery gaps. It fetches one segment ahead and checks alternate playlists as you watch. The buffer expires after a full playlist window without segment requests.
 
 - The helper compares occasional samples by hash, then uses local FFmpeg and FFprobe when available to compare sound, motion, encoding and timing. It checks your PATH and the Windows Stremio installation. Without those tools, identical segments can still establish a match.
 - If a download stalls, a verified, time-aligned source can supply the segment. The helper estimates when to start a backup from recent download times and the amount of video already served. It can favor a faster, lower-bitrate match when the original falls behind.
@@ -43,7 +45,7 @@ Choose the broadcast you prefer. The helper fetches one segment ahead when avail
 
 The helper budgets four bytes of optional comparison downloads per 188 bytes of unique MPEG-TS media served, about **2.13%**. That is one equal-size sample per 47 segments, shared across the alternatives. This design uses the [MPEG-TS header size](https://www.itu.int/epublications/publication/itu-t-j-1-2024-01-terms-definitions-and-acronyms-for-television-and-sound-transmission-and-integrated-broadband-cable-networks) as a yardstick. Matching can take several minutes. Playlist checks, recovery transfers, protocol overhead and an unused prefetched segment can add traffic beyond that budget.
 
-Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helper is running to see the current classifications, byte counts and recovery totals under `playback`. The `issues` list shows unsupported players and hostnames. Counts cover this process only. The report omits paths and private links.
+Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helper is running. Under `playback`, `activeSource` is the position in the deduplicated feed list. The report includes delivery gaps, stale or regressing playlists, startup rejections and recovery totals. Gaps measure the helper's deliveries and cannot show the player's buffer directly. The `issues` list shows unsupported players and hostnames. Counts cover this process only. The report omits paths and private links.
 
 ## Options and availability
 

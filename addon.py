@@ -70,8 +70,9 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def read_media(url: str, stop: Stop | None = None, budget: int | None = None) -> bytes:
-    with build_opener(NoRedirect).open(url, timeout=SOCKET_TIMEOUT) as response:
+def read_media(url: str, stop: Stop | None = None, budget: int | None = None,
+               timeout: float = SOCKET_TIMEOUT) -> bytes:
+    with build_opener(NoRedirect).open(url, timeout=timeout) as response:
         if stop is None and budget is None:
             return response.read()
         expected = response.length
@@ -110,9 +111,12 @@ class Channel:
     key: str = field(default_factory=lambda: secrets.token_urlsafe())
     # Keep only links advertised by the current upstream playlists.
     windows: dict[str, dict[str, str]] = field(default_factory=dict)
+    playlist_lock: Lock = field(default_factory=Lock)
     retry_lock: Lock = field(default_factory=Lock)
     engine: continuity.Engine | None = None
     media: tuple[str, bytes] | None = None
+    choices: tuple[provider.Broadcast, ...] = ()
+    primed: dict[str, bytes] = field(default_factory=dict)
 
     def _read(self, name: str, parent: str) -> tuple[str, bytes]:
         # An in-flight old playlist must not overwrite the replacement's links.
@@ -120,7 +124,13 @@ class Channel:
         url = self.url if name == INDEX else windows[parent][name]
         if name.endswith(".ts") and self.engine and self.engine.parent == parent:
             return "video/mp2t", self.engine.segment(name, url)
-        data = read_media(url)
+        data = self.primed.pop(url, None)
+        if (data is None and self.engine and self.engine.last and self.engine.peers
+                and self.engine.parent == name and self.engine.primary.view):
+            target = self.engine.primary.view.window.target
+            data = read_media(url, None, None, min(SOCKET_TIMEOUT, target))
+        if data is None:
+            data = read_media(url)
         if name.endswith(".ts"):
             try:
                 return "video/mp2t", transport_stream(data)
@@ -149,6 +159,31 @@ class Channel:
 
     def get(self, name: str) -> tuple[str, bytes]:
         engine = self.engine
+        if not engine:
+            return self._get(name)
+        if name.endswith(".ts"):
+            try:
+                return self._get(name)
+            except KeyError:
+                return "video/mp2t", engine.late_segment(name)
+        # Publish each playlist and its validated URL map in order. Downloads
+        # remain concurrent with playlist requests and with one another.
+        with self.playlist_lock:
+            if name == INDEX and self.choices:
+                self.url, self.primed = engine.select()
+                self.backups = next(s.backups for s in self.choices if s.url == self.url)
+                self.choices = ()
+            result = self._get(name)
+            if name == engine.parent and engine.pending and engine.peers:
+                with self.retry_lock:
+                    try:
+                        return self._handoff(name)
+                    except provider.FETCH_ERRORS:
+                        engine.pending = False
+            return result
+
+    def _get(self, name: str) -> tuple[str, bytes]:
+        engine = self.engine
         if engine and name == engine.parent and (engine.switched or engine.pending):
             with self.retry_lock:
                 if engine.switched and not engine.pending:
@@ -171,11 +206,22 @@ class Channel:
                 raise KeyError(name)
         try:
             return self._read(name, parent)
-        except provider.FETCH_ERRORS:
+        except provider.FETCH_ERRORS as failure:
             # Only serialize recovery. Normal media downloads can proceed concurrently.
             with self.retry_lock:
                 if self.windows is not windows:
                     return self._read(name, parent)
+                if engine and isinstance(failure, continuity.LiveEdgeFailure) and name.endswith(".ts"):
+                    # A failed media URI cannot legally be replaced by unrelated
+                    # content. Let mpv refresh now instead of blocking on every mirror.
+                    engine.pending = True
+                    raise
+                attempted = bool(engine and engine.peers and engine.last and name == engine.parent)
+                if attempted:
+                    try:
+                        return self._handoff(name)
+                    except provider.FETCH_ERRORS:
+                        pass
                 while self.backups:
                     option, self.backups = self.backups[0], self.backups[1:]
                     url = provider.resolve(option)
@@ -198,6 +244,8 @@ class Channel:
                     return response
                 if engine and engine.peers:
                     if name.endswith(".m3u8"):
+                        if attempted:
+                            raise
                         return self._handoff(name)
                     # Never return an unrelated video segment under an advertised URI.
                     # The next playlist reload can signal a discontinuity safely.
@@ -210,7 +258,7 @@ class Addon:
         self.preferred = preferred
         self.mirrors: list[str] = []
         self.events: dict[str, Event] = {}
-        self.channels: dict[str, dict[str, Channel]] = {}
+        self.channels: dict[str, Channel] = {}
         self.lock = Lock()
 
     def refresh(self) -> None:
@@ -218,28 +266,34 @@ class Addon:
         with self.lock:
             self.mirrors = mirrors
             self.events = {event_id(g): g for g in games}
-            self.channels = {k: v for k, v in self.channels.items() if k in self.events}
+            self.channels = {k: v for k, v in self.channels.items() if k in self.events or (v.engine and v.engine.last)}
 
     def streams(self, game: Event, base: str) -> list[dict]:
-        sources = provider.broadcasts(self.mirrors, game)
+        key = event_id(game)
         with self.lock:
-            channels = self.channels.setdefault(event_id(game), {})
-            for source in sources:
-                alternatives = [s.url for s in sources if s.url != source.url]
-                channel = Channel(source.url, source.backups)
-                channel.engine = continuity.Engine(alternatives, read_media, source.url)
-                if previous := channels.get(source.name):
-                    if previous.url == source.url and previous.engine and previous.engine.urls == alternatives:
-                        continue
-                    channel.key = previous.key
-                    channel.windows = previous.windows.copy()
-                channels[source.name] = channel
-        return [
-            {"name": "StreamEast", "description": source.name,
-             "url": f"{base}/live/{channels[source.name].key}/index.m3u8",
-             "behaviorHints": {"notWebReady": True}}
-            for source in sources
-        ]
+            current = self.channels.get(key)
+        if current and current.engine and current.engine.last:
+            return self._stream(current, base)
+        sources = provider.broadcasts(self.mirrors, game)
+        if not sources:
+            return []
+        with self.lock:
+            previous = self.channels.get(key)
+            if previous and previous.engine and (previous.engine.last or previous is not current):
+                return self._stream(previous, base)
+            first = sources[0]
+            channel = Channel(first.url, first.backups, choices=tuple(sources))
+            channel.engine = continuity.Engine([s.url for s in sources[1:]], read_media, first.url)
+            if previous:
+                channel.key = previous.key
+            self.channels[key] = channel
+        return self._stream(channel, base)
+
+    @staticmethod
+    def _stream(channel: Channel, base: str) -> list[dict]:
+        return [{"name": "StreamEast", "description": "Auto",
+                 "url": f"{base}/live/{channel.key}/index.m3u8",
+                 "behaviorHints": {"notWebReady": True}}]
 
     def route(self, path: str, base: str) -> tuple[str, bytes]:
         def meta(game: Event) -> dict:
@@ -254,8 +308,7 @@ class Addon:
         result: dict
         if path == "/diagnostics.json":
             with self.lock:
-                sessions = [c.engine for group in self.channels.values() for c in group.values()
-                            if c.engine and c.engine.primary.view]
+                sessions = [c.engine for c in self.channels.values() if c.engine and c.engine.primary.view]
             result = {"issues": diagnostics.snapshot(), "playback": [s.status() for s in sessions]}
         elif path == "/manifest.json":
             result = MANIFEST
@@ -276,8 +329,7 @@ class Addon:
             return "image/svg+xml", poster(self.events[match[1]])
         elif match := re.fullmatch(r"/live/([\w-]+)/([\w.-]+)", path):
             with self.lock:
-                channel = next((c for group in self.channels.values()
-                                for c in group.values() if c.key == match[1]), None)
+                channel = next((c for c in self.channels.values() if c.key == match[1]), None)
             if not channel:
                 raise KeyError(path)
             return channel.get(match[2])
@@ -332,10 +384,9 @@ def make_server(port: int, preferred: str = "") -> ThreadingHTTPServer:
         def service_actions(self) -> None:
             now = monotonic()
             with addon.lock:
-                for group in addon.channels.values():
-                    for channel in group.values():
-                        if channel.engine and channel.engine.last:
-                            channel.engine.expire(now)
+                for channel in addon.channels.values():
+                    if channel.engine and (channel.engine.last_access or channel.engine.retired):
+                        channel.engine.expire(now)
 
     server = Server(("127.0.0.1", port), Handler)
     base = f"http://127.0.0.1:{server.server_port}"

@@ -109,6 +109,65 @@ class AddonTests(unittest.TestCase):
         self.broadcasts.assert_not_called()
         self.media.assert_not_called()
 
+    def test_auto_compares_five_playlists_and_only_downloads_from_winner(self):
+        root = "https://hs.embedse.com/"
+        sources = [provider.Broadcast(f"Server {i}", root + str(i) + ".m3u8") for i in range(1, 6)]
+        self.broadcasts.return_value = sources
+        # Live UFC playlist lengths, target durations and typical segment durations.
+        sizes = [(4, 7, 6.006), (7, 5, 4.004), (18, 5, 4.004), (4, 4, 4.004), (12, 3, 2.002)]
+        pages = {}
+        for i, (source, (length, target, duration)) in enumerate(zip(sources, sizes), 1):
+            header = f"#EXTM3U\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:10\n"
+            pages[source.url] = (header + "".join(
+                f"#EXTINF:{duration},\n{i}/{n}.ts\n" for n in range(length))).encode()
+        self.media.side_effect = lambda url, *args: pages.get(url, PACKET)
+        path = f"stream/tv/{addon.event_id(self.game)}.json"
+        stream, = self.get_json(path)["streams"]
+        self.assertEqual(stream["description"], "Auto")
+        self.media.assert_not_called()
+        with urlopen(stream["url"]) as response:
+            segments = [line for line in response.read().decode().splitlines() if line.endswith(".ts")]
+            first = segments[-3]
+        self.assertTrue(first.endswith(".ts"))
+        with urlopen(urljoin(stream["url"], first)) as response:
+            self.assertEqual(response.read(), PACKET)
+        requests = [call.args[0] for call in self.media.call_args_list]
+        self.assertTrue(all(s.url in requests for s in sources))
+        self.assertEqual(requests.count(root + "3/14.ts"), 1)
+        self.assertTrue(all(url.startswith(root + "3/") for url in requests if url.endswith(".ts")))
+        self.assertEqual(self.get_json(path)["streams"], [stream])
+        self.broadcasts.assert_called_once()
+        with urlopen(self.base + "diagnostics.json") as response:
+            status, = json.load(response)["playback"]
+        self.assertEqual((status["sourceCount"], status["activeSource"]), (5, 3))
+        self.assertNotIn("https:", str(status))
+
+    def test_auto_skips_dead_playlist_and_unusable_media_under_one_url(self):
+        dead = "https://hs.embedse.com/dead.m3u8"
+        self.broadcasts.return_value = [provider.Broadcast(n, url) for n, url in
+                                        [("Dead", dead), ("Broken", PRIMARY), ("Working", SECONDARY)]]
+        pages = {
+            PRIMARY: b"#EXTM3U\n#EXTINF:4,\nbroken.ts\n#EXTINF:4,\nbroken2.ts",
+            SECONDARY: b"#EXTM3U\n#EXTINF:4,\nworking.ts",
+            "https://hs.embedse.com/broken.ts": b"invalid",
+            "https://hs.embedse.com/working.ts": PACKET,
+        }
+
+        def read(url, *args):
+            if url == dead:
+                raise TimeoutError
+            return pages[url]
+
+        self.media.side_effect = read
+        stream, = self.get_json(f"stream/tv/{addon.event_id(self.game)}.json")["streams"]
+        with urlopen(stream["url"]) as response:
+            segment = response.read().decode().splitlines()[-1]
+        with urlopen(urljoin(stream["url"], segment)) as response:
+            self.assertEqual(response.read(), PACKET)
+        with urlopen(self.base + "diagnostics.json") as response:
+            status, = json.load(response)["playback"]
+        self.assertEqual((status["activeSource"], status["startupRejections"]), (3, 2))
+
     def test_http_recovers_from_unknown_host_and_reports_no_private_urls(self):
         self.broadcasts.return_value = [provider.Broadcast("Main", PRIMARY, (BACKUP,))]
         pages = {
@@ -133,8 +192,9 @@ class AddonTests(unittest.TestCase):
     def test_emergency_cut_keeps_stremio_url_and_moves_media_sequence_forward(self):
         self.broadcasts.return_value = [provider.Broadcast("One", PRIMARY), provider.Broadcast("Two", SECONDARY)]
         primary = b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:30\n#EXTINF:4,\nmain.ts"
-        alternate = b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:400\n#EXTINF:4,\nfallback.ts"
-        pages = {PRIMARY: primary, SECONDARY: alternate, "https://hs.embedse.com/fallback.ts": PACKET}
+        alternate = b"#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:400\n#EXTINF:4,\nfallback.ts"
+        pages = {PRIMARY: primary, SECONDARY: alternate, "https://hs.embedse.com/fallback.ts": PACKET,
+                 "https://hs.embedse.com/main.ts": PACKET}
 
         def read(url, *args):
             if url not in pages:
@@ -142,7 +202,8 @@ class AddonTests(unittest.TestCase):
             return pages[url]
 
         self.media.side_effect = read
-        first, _ = self.get_json(f"stream/tv/{addon.event_id(self.game)}.json")["streams"]
+        first, = self.get_json(f"stream/tv/{addon.event_id(self.game)}.json")["streams"]
+        self.assertEqual(first["description"], "Auto")
         with urlopen(first["url"]) as response:
             self.assertIn(b"SEQUENCE:30", response.read())
         del pages[PRIMARY]
