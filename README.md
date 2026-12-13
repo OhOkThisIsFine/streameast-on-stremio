@@ -1,6 +1,8 @@
 # StreamEast for Stremio
 
-Watch live sports in Stremio. The local helper finds streams and switches servers automatically.
+Watch StreamEast in Stremio. The local helper finds streams and switches servers automatically.
+
+I am COMPLETELY unaffiliated with StreamEast.
 
 **[Download the Windows x64 installer](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Setup.exe)**
 
