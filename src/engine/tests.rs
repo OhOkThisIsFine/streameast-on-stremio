@@ -246,6 +246,73 @@ fn ufc_unchanged_window_while_buffered_does_not_force_a_replay() {
     assert_eq!(e.status()["activeSource"], 1);
 }
 #[test]
+fn clockless_live_cut_never_rewinds_to_refill_the_buffer() {
+    for remaining in [0.0, DURATION, 4.0 * DURATION] {
+        let (feeds, e) = playing();
+        feeds.backup.store(501, Ordering::Relaxed);
+        late(&e, remaining);
+        let old = e.state.lock().unwrap().view.clone().unwrap();
+        assert!(e.status()["lastHandoffSecondsAgo"].is_null());
+        let body = e.handoff(0, &old, "playlist").unwrap();
+        let name = body.lines().find(|l| l.ends_with(".ts")).unwrap();
+        // Retimed PTS can look perfect while the chosen URL replays old action.
+        let view = e.state.lock().unwrap().view.clone().unwrap();
+        assert_eq!(view.links[name], "https://hs.embedse.com/b/501.ts");
+        assert_eq!(feeds.backup_clips.load(Ordering::Relaxed), 1);
+        let status = e.status();
+        assert!(status["lastHandoffSecondsAgo"].is_number());
+        assert_eq!(status["lastHandoffFromSource"], 1);
+        assert_eq!(status["lastHandoffTailSeconds"], 0.0);
+    }
+}
+
+#[test]
+fn clockless_cut_keeps_undelivered_action_including_startup_holdback() {
+    for hidden in [false, true] {
+        let (feeds, e) = playing();
+        let mut old = e.state.lock().unwrap().view.clone().unwrap();
+        // Two segments remain after the last delivery. The new feed uses
+        // unrelated numbering. Start with its penultimate segment.
+        feeds.backup.store(502, Ordering::Relaxed);
+        if hidden {
+            old.held_back = 2.0 * DURATION;
+        } else {
+            feeds.edge.store(102, Ordering::Relaxed);
+            old = Loaded::load(feeds.as_ref(), PRIMARY, 0).unwrap().view;
+        }
+        late(&e, 0.0);
+        let body = e.handoff(0, &old, "playlist").unwrap();
+        let name = body.lines().find(|l| l.ends_with(".ts")).unwrap();
+        let view = e.state.lock().unwrap().view.clone().unwrap();
+        assert_eq!(view.links[name], "https://hs.embedse.com/b/501.ts");
+        assert_eq!(e.status()["lastHandoffTailSeconds"], DURATION);
+    }
+}
+
+#[test]
+fn clockless_cut_matches_time_across_unequal_segment_lengths() {
+    let (feeds, e) = playing();
+    let next = successor(e.state.lock().unwrap().view.as_ref().unwrap().edge());
+    let mut other = Loaded::load(feeds.as_ref(), SECONDARY, 1)
+        .unwrap()
+        .view
+        .window;
+    // The two newest segments together span one outgoing segment.
+    let end = other.segments.len();
+    other.segments[end - 1].duration = DURATION / 4.0;
+    other.segments[end - 2].duration = DURATION * 3.0 / 4.0;
+    let position = |unseen| cut_position(&next, None, &other, unseen).unwrap().sequence;
+    assert_eq!(position(0.0), Some(100));
+    assert_eq!(position(DURATION / 2.0), Some(99));
+    assert_eq!(position(DURATION), Some(99));
+    assert_eq!(position(2.0 * DURATION), Some(98));
+    assert_eq!(
+        position(other.duration() + DURATION),
+        other.segments[0].sequence
+    );
+}
+
+#[test]
 fn depleted_buffer_switches_and_does_not_recycle_the_previous_window() {
     let (feeds, e) = playing();
     late(&e, 0.0);

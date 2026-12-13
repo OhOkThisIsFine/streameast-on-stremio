@@ -105,6 +105,9 @@ struct Counters {
     gap: Option<f64>,
     shortfall: Option<f64>,
     cause: Option<&'static str>,
+    switched_at: Option<Instant>,
+    switched_from: Option<usize>,
+    tail_seconds: Option<f64>,
     overlap_trims: u64,
     last_trim: Option<f64>,
     alignment: Option<&'static str>,
@@ -444,6 +447,8 @@ impl Engine {
             "lastDeliverySecondsAgo":s.last_delivery.map(|t|t.elapsed().as_secs_f64()),
             "longestDeliveryGapSeconds":c.longest,"lastHandoffGapSeconds":c.gap,
             "lastHandoffShortfallSeconds":c.shortfall,"lastHandoffReason":c.cause,
+            "lastHandoffSecondsAgo":c.switched_at.map(|t|t.elapsed().as_secs_f64()),
+            "lastHandoffFromSource":c.switched_from,"lastHandoffTailSeconds":c.tail_seconds,
             "overlapTrims":c.overlap_trims,"lastOverlapTrimSeconds":c.last_trim,"lastAlignment":c.alignment,
             "playlistRegressions":c.rollbacks,"liveEdgeErrors":c.errors,"unknownSegments":c.missed,
             "stalledPlaylists":c.stalls,"deferredSwitches":c.deferred,"timestampCorrections":c.resets,
@@ -1022,7 +1027,7 @@ impl Engine {
                 let Some(result) = ready.remove(&j) else {
                     continue;
                 };
-                let (fresh, proof, last, next_pts, shift, floor, runway, revision) = {
+                let (fresh, proof, last, next_pts, shift, floor, revision) = {
                     let mut s = self.state.lock().unwrap();
                     if let Some(result) = result {
                         let Ok(loaded) = result else {
@@ -1058,7 +1063,6 @@ impl Engine {
                         s.next_pts,
                         s.shift,
                         s.peers[j].departed,
-                        s.runway(),
                         (s.generation, s.counters.delivered),
                     )
                 };
@@ -1070,8 +1074,21 @@ impl Engine {
                 let mut seamless =
                     start.is_some() && last.as_ref() == Some(old.edge()) && next_pts.is_some();
                 start = start.or_else(|| proof.as_ref()?.locate(&after, &fresh.window, true));
-                if start.is_none() && last.is_some() {
-                    start = cut_position(&after, proof.as_ref(), &fresh.window, runway);
+                if start.is_none()
+                    && let Some(last) = &last
+                {
+                    // The next unseen action starts at the end of the last delivery.
+                    // Count the unpublished startup cushion as well as the visible tail.
+                    let unseen = old.held_back
+                        + old
+                            .window
+                            .segments
+                            .iter()
+                            .rev()
+                            .take_while(|s| s.name != last.name)
+                            .map(|s| s.duration)
+                            .sum::<f64>();
+                    start = cut_position(&after, proof.as_ref(), &fresh.window, unseen);
                     if start.is_none() {
                         // Passing None to Switch::new would start from an older
                         // part of the window, concealing a replay behind new PTS.
@@ -1148,6 +1165,17 @@ impl Engine {
                 }
                 s.awaiting_cut = s.last_delivery.is_some();
                 s.counters.cause = Some(cause);
+                s.counters.switched_at = Some(Instant::now());
+                s.counters.switched_from = Some(from + 1);
+                s.counters.tail_seconds = Some(
+                    local
+                        .window
+                        .segments
+                        .iter()
+                        .skip(1)
+                        .map(|s| s.duration)
+                        .sum(),
+                );
                 s.counters.shortfall = None;
                 s.counters.gap = None;
                 s.last.clear();
@@ -1188,7 +1216,7 @@ fn cut_position<'a>(
     after: &Segment,
     proof: Option<&Evidence>,
     window: &'a Window,
-    remaining: f64,
+    unseen: f64,
 ) -> Option<&'a Segment> {
     let projected = proof
         .filter(|e| {
@@ -1227,7 +1255,9 @@ fn cut_position<'a>(
             return Some(item);
         }
     }
-    let needed = window.target.max(3.0 * window.target - remaining);
+    // Without shared timing, preserve the distance to the live edge. Applying
+    // the initial buffering rule again here would replay already delivered action.
+    // Use the same millisecond precision as the program-date comparison above.
     let mut offered = 0.0;
     window
         .segments
@@ -1235,7 +1265,7 @@ fn cut_position<'a>(
         .rev()
         .find(|s| {
             offered += s.duration;
-            offered >= needed
+            ((offered - unseen) * 1000.0).round() >= 0.0
         })
         .or_else(|| window.segments.first())
 }
