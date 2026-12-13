@@ -94,6 +94,8 @@ Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helpe
 
 The portable Rust library builds independently of the desktop HTTP client and player resolver. A host supplies playlist and segment reads through `buffer::Loader`. The Android ARM64 check covers the core, including HLS recovery and exact matching. It does not produce an Android application. A standalone phone or tablet still needs platform networking, a compatible player resolver and an Android service. A PC-hosted version would need a separate opt-in HTTPS address usable by the phone and access controls. The Windows installation keeps loopback-only access.
 
+From a source checkout, run `pwsh -File scripts/verify.ps1` for the full Windows suite. It uses PowerShell 7, the dependencies below and `uvx` for Ruff and ty. See the [design brief](https://github.com/OhOkThisIsFine/streameast-on-stremio/blob/main/docs/project-philosophy.md) and [release checklist](https://github.com/OhOkThisIsFine/streameast-on-stremio/blob/main/docs/closeout.md).
+
 From a checkout run the following offline tests after fetching dependencies and installing the Android target.
 
 ```powershell
