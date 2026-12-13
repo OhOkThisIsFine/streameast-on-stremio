@@ -5,11 +5,13 @@ param(
     [string[]]$Abi = @('arm64-v8a','armeabi-v7a','x86_64'),
     [string]$Serial,
     [switch]$Release,
+    [switch]$Unsigned,
     [switch]$DeviceTests,
     [switch]$Setup
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+if ($Unsigned -and (!$Release -or $Serial)) { throw '-Unsigned requires -Release without -Serial.' }
 if ($DeviceTests -and !$Serial) { throw '-DeviceTests requires -Serial.' }
 if ($Release -and $PSBoundParameters.ContainsKey('Abi')) { throw 'Releases must include all architectures.' }
 $root = Split-Path -Parent $PSScriptRoot
@@ -62,12 +64,6 @@ if ($Release) {
     if ((git rev-parse --is-shallow-repository) -ne 'false') { throw 'Release builds require full Git history.' }
     $versionCode = [int](git rev-list --count HEAD)
     $apk = "$out/StreamEast-Android.apk"
-    $identity = "$HOME/.android/streameast-release"
-    $keyStore = "$identity/app.p12"
-    $passwordFile = "$identity/password.dpapi"
-    if (!(Test-Path $keyStore) -or !(Test-Path $passwordFile)) {
-        throw 'Restore the existing Android signing identity. See docs/android.md.'
-    }
 }
 $stage = Join-Path $out ([guid]::NewGuid().ToString())
 $classes = "$stage/classes"
@@ -121,45 +117,13 @@ try {
     & "$jdk/jar.exe" uf "$stage/base.apk" -C $payload .
     & "$tools/zipalign.exe" -f -P 16 4 "$stage/base.apk" "$stage/aligned.apk"
 
-    $signer = "$tools/lib/apksigner.jar"
-    if (!$Release) {
-        $keyStore = "$HOME/.android/streameast-debug.jks"
-        if (!(Test-Path $keyStore)) {
-            New-Item -Type Directory -Force (Split-Path $keyStore) | Out-Null
-            & "$jdk/keytool.exe" -genkeypair -keystore $keyStore -storepass android -keypass android `
-                -alias androiddebugkey -keyalg RSA -dname 'CN=Android Debug,O=Android,C=US' -validity 10000
-        }
+    if ($Unsigned) {
+        Move-Item -LiteralPath "$stage/aligned.apk" -Destination "$out/unsigned.apk" -Force
+        return
     }
-    $pass = 'pass:android'
-    try {
-        if ($Release) {
-            $protected = Get-Content -LiteralPath $passwordFile | ConvertTo-SecureString
-            $env:STREAMEAST_APKSIGNER_PASS = [Net.NetworkCredential]::new('', $protected).Password
-            $pass = 'env:STREAMEAST_APKSIGNER_PASS'
-        }
-        & "$jdk/java.exe" -jar $signer sign --ks $keyStore --ks-pass $pass --v4-signing-enabled false `
-            --out "$stage/signed.apk" "$stage/aligned.apk"
-    } finally {
-        if ($Release) { $env:STREAMEAST_APKSIGNER_PASS = $null }
-    }
-    $cert = & "$jdk/java.exe" -jar $signer verify --print-certs "$stage/signed.apk"
-    $fingerprint = '037e48204900112e9b4686e8e9fe2e609214430c230b03f79be495c9636d6acf'
-    if ($Release -and "Signer #1 certificate SHA-256 digest: $fingerprint" -notin $cert) {
-        throw 'The APK signer does not match the StreamEast release certificate.'
-    }
-    $cert | Select-String 'certificate SHA-256 digest' | ForEach-Object Line
-    & "$tools/zipalign.exe" -c -P 16 4 "$stage/signed.apk"
-    $info = & "$tools/aapt2.exe" dump badging "$stage/signed.apk"
-    foreach ($launcher in 'launchable-activity','leanback-launchable-activity') {
-        if (!($info -like "${launcher}: name='local.streameast.MainActivity'*")) {
-            throw "APK missing $launcher"
-        }
-    }
-    foreach ($arch in $Abi) {
-        if (!($info -like "native-code: *'$arch'*")) { throw "APK missing $arch" }
-    }
-    Move-Item -LiteralPath "$stage/signed.apk" -Destination $apk -Force
-    Get-FileHash -LiteralPath $apk | Format-List
+    $options = if ($Release) { @{ Release = $true } } else { @{ Abi = $Abi } }
+    & "$PSScriptRoot/sign-android.ps1" -UnsignedApk "$stage/aligned.apk" -Apk $apk `
+        -Version $version -VersionCode $versionCode @options
     if ($Serial) {
         & $adb -s $Serial install -r $apk
         & $adb -s $Serial shell am start -W -n local.streameast/.MainActivity

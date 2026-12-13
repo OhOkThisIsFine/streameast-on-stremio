@@ -1,120 +1,74 @@
 #requires -Version 7.4
-# Run from the release worktree. Only a complete, verified set can become latest.
-param(
-    [switch]$PrepareOnly,
-    [switch]$Resume,
-    [string]$Notes
-)
+# The production job receives one complete build from this workflow run.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
-if (!(Get-Command cargo -ErrorAction SilentlyContinue)) { $env:Path = "$HOME/.cargo/bin;$env:Path" }
 $repo = 'OhOkThisIsFine/streameast-on-stremio'
-$lap = "$HOME/.agent-config/lap-worktree.mjs"
-$ledger = "$HOME/.agent-config/verify-green.mjs"
 $head = git rev-parse HEAD
-$version = (cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json).packages[0].version
-if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'A stable Cargo version is required.' }
+if ($env:GITHUB_REPOSITORY -ne $repo -or $env:GITHUB_SHA -ne $head -or
+    $env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF -ne 'refs/heads/main') {
+    throw 'Only the main push workflow can publish.'
+}
+$version = & "$PSScriptRoot/release-version.ps1"
 $tag = "v$version"
 $names = 'StreamEast-Setup.exe','StreamEast-Windows-x64.zip','StreamEast-Android.apk'
-$links = "https://github.com/$repo/releases/latest/download"
-$stage = "$PWD/target/publish/$head"
-$receipt = "$stage/verified.json"
-
-function Assert-ReleaseTree {
-    if ((git rev-parse HEAD) -ne $head -or (git status --porcelain)) { throw 'Release requires a clean, unchanged commit.' }
-    foreach ($remote in 'fetch','push') {
-        $url = if ($remote -eq 'push') { git remote get-url --push origin } else { git remote get-url origin }
-        if (($url -replace '\.git$','') -notin "https://github.com/$repo","git@github.com:$repo") {
-            throw 'Unexpected origin repository.'
-        }
-    }
-    $check = node $lap land --check --json | ConvertFrom-Json
-    if (!$check.fetch.ok -or !$check.canFastForward -or $check.head -ne $head -or $check.defaultBranch -ne 'main') {
-        throw 'Cannot confirm a fast-forward to main. Check lap-worktree status.'
-    }
-    $readme = Get-Content README.md -Raw
-    foreach ($file in $names[0],$names[2]) {
-        if (!$readme.Contains("]($links/$file)")) { throw "Missing README link for $file" }
-    }
+$links = "https://github.com/$repo/releases"
+$readme = Get-Content README.md -Raw
+foreach ($file in $names[0],$names[2]) {
+    if (!$readme.Contains("]($links/latest/download/$file)")) { throw "Missing README link for $file" }
+}
+$stage = "$PWD/target/installer"
+$hashes = @{}
+$files = foreach ($file in $names) {
+    $hashes[$file] = (Get-FileHash -LiteralPath "$stage/$file").Hash.ToLowerInvariant()
+    "$stage/$file"
+}
+if ((Get-Item "$stage/StreamEast-Setup.exe").VersionInfo.ProductVersion.Trim() -ne $version) {
+    throw 'Windows installer version mismatch.'
 }
 
-function Get-AssetHashes {
-    $hashes = @{}
-    foreach ($file in $names) {
-        $hashes[$file] = (Get-FileHash -LiteralPath "$stage/$file").Hash.ToLowerInvariant()
-    }
-    return $hashes
+function Get-Release {
+    $release = gh release view $tag --repo $repo --json isDraft,targetCommitish,assets | ConvertFrom-Json
+    if ($release.targetCommitish -ne $head) { throw "$tag belongs to a different commit." }
+    return $release
 }
 
-function Assert-ReleaseAssets {
-    node $ledger check | Out-Host
-    $record = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json -AsHashtable
-    if ($record.head -ne $head -or $record.tag -ne $tag) { throw 'Wrong build receipt.' }
-    $actual = Get-AssetHashes
-    foreach ($file in $names) {
-        if ($actual[$file] -ne $record.hashes[$file]) { throw "Changed release file $file. Prepare again." }
-    }
-    return $actual
-}
-
-Assert-ReleaseTree
 $latest = gh release view --repo $repo --json tagName --jq .tagName
-if ($latest -ne $tag -and [version]$latest.TrimStart('v') -ge [version]$version) {
-    throw "Version $tag must be newer than $latest."
-}
-if (!$Resume) {
-    if ($latest -eq $tag -or (git ls-remote origin "refs/tags/$tag")) { throw "Bump Cargo.toml and Cargo.lock past $tag." }
-    node $ledger record -- pwsh -File scripts/verify.ps1 -Release
-    Assert-ReleaseTree
-    node $ledger check
-    New-Item -ItemType Directory -Force $stage | Out-Null
-    $zip = "$stage/$([guid]::NewGuid()).zip"
-    & "$PSScriptRoot/check-paths.ps1" -Archive $zip -Build
-    & "$PSScriptRoot/check-paths.ps1" -Archive $zip
-    Copy-Item -LiteralPath "target/installer/$($names[0])" -Destination $stage -Force
-    Move-Item -LiteralPath $zip -Destination "$stage/$($names[1])" -Force
-    Copy-Item -LiteralPath "target/android/$($names[2])" -Destination $stage -Force
-    @{head=$head; tag=$tag; hashes=Get-AssetHashes} | ConvertTo-Json | Set-Content $receipt
-}
-$hashes = Assert-ReleaseAssets
-Write-Host "Verified $tag at $head in $stage"
-if ($PrepareOnly) { return }
-
+$promote = [version]$version -gt [version]$latest.TrimStart('v')
 $existing = gh api --paginate "repos/$repo/releases" --jq '.[].tag_name'
-if ($existing -contains $tag) {
-    $previous = gh release view $tag --repo $repo --json isDraft,targetCommitish | ConvertFrom-Json
-    if (!$Resume -or $previous.targetCommitish -ne $head) { throw "Inspect the existing $tag release before continuing." }
-} elseif (git ls-remote origin "refs/tags/$tag") {
-    throw "Refusing to reuse existing tag $tag."
-}
-
-if ((git rev-parse main) -ne $head) { node $lap land }
-if ((git rev-parse main) -ne $head) { throw 'Local main was not fast-forwarded.' }
-git push origin main
-if ((git ls-remote origin refs/heads/main) -ne "$head`trefs/heads/main") { throw 'Remote main differs from the verified commit.' }
-if ((gh run list --repo $repo --commit $head --json conclusion | ConvertFrom-Json) | Where-Object { $_.conclusion -ne 'success' }) {
-    throw 'Review GitHub Actions on this commit before resuming.'
-}
-
 if ($existing -notcontains $tag) {
-    $files = foreach ($file in $names) { "$stage/$file" }
-    $description = 'Install StreamEast-Setup.exe on Windows x64 or StreamEast-Android.apk on Android phones and Android TV. The ZIP contains the same Windows installer.'
-    if ($Notes) { $description = "$Notes`n`n$description" }
-    gh release create $tag @files --repo $repo --target $head --draft --title "StreamEast $version" --notes $description
+    if (git tag --list $tag) { throw "Refusing to reuse tag $tag." }
+    $notes = 'Install StreamEast-Setup.exe on Windows x64 or StreamEast-Android.apk on Android phones and Android TV. The ZIP contains the same Windows installer.'
+    gh release create $tag --repo $repo --target $head --draft --title "StreamEast $version" --notes $notes
 }
-$release = gh release view $tag --repo $repo --json isDraft,targetCommitish,assets | ConvertFrom-Json
-if ($release.targetCommitish -ne $head -or $release.assets.Count -ne $names.Count) { throw 'Wrong release target or incomplete asset set.' }
+
+$release = Get-Release
+if ($release.isDraft) {
+    # Retry interrupted uploads only on an unpublished draft for this exact SHA.
+    gh release upload $tag @files --repo $repo --clobber
+    $release = Get-Release
+    if (!$release.isDraft -or $release.assets.Count -ne $names.Count) { throw 'Expected a complete draft.' }
+    foreach ($file in $names) {
+        $asset = $release.assets | Where-Object name -eq $file
+        if ($asset.digest -ne "sha256:$($hashes[$file])") { throw "GitHub digest mismatch for $file" }
+    }
+    # Retrying an older workflow must never roll latest back.
+    $makeLatest = $promote.ToString().ToLowerInvariant()
+    gh release edit $tag --repo $repo --draft=false "--latest=$makeLatest"
+}
+if ((gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha) -ne $head) { throw 'Published tag mismatch.' }
+$now = gh release view --repo $repo --json tagName --jq .tagName
+$expected = if ($promote) { $tag } else { $latest }
+if ($now -ne $expected) { throw 'Unexpected latest release.' }
+
+# A rerun may produce different binary timestamps. Never overwrite a public release.
+$release = Get-Release
+if ($release.isDraft -or $release.assets.Count -ne $names.Count) { throw 'Incomplete release.' }
+$base = if ($now -eq $tag) { "$links/latest/download" } else { "$links/download/$tag" }
 foreach ($file in $names) {
     $asset = $release.assets | Where-Object name -eq $file
-    if ($asset.digest -ne "sha256:$($hashes[$file])") { throw "GitHub digest mismatch for $file" }
-}
-if ($release.isDraft) { gh release edit $tag --repo $repo --draft=false --latest }
-if ((git ls-remote origin "refs/tags/$tag") -ne "$head`trefs/tags/$tag") { throw 'Published tag mismatch.' }
-if ((gh release view --repo $repo --json tagName --jq .tagName) -ne $tag) { throw "$tag is not latest." }
-foreach ($file in $names) {
     $check = "$stage/download-$file"
-    curl.exe --disable --fail --silent --show-error --location "$links/$file" --output $check
-    if ((Get-FileHash $check).Hash -ne $hashes[$file]) { throw "Public download mismatch for $file" }
-    Write-Host "$links/$file verified SHA-256 $($hashes[$file])"
+    curl.exe --disable --fail --silent --show-error --location "$base/$file" --output $check
+    $digest = (Get-FileHash $check).Hash.ToLowerInvariant()
+    if ($asset.digest -ne "sha256:$digest") { throw "Public download mismatch for $file" }
+    Write-Host "$base/$file verified SHA-256 $digest"
 }

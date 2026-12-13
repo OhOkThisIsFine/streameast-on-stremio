@@ -18,9 +18,11 @@ The script uses Cargo, javac and the SDK tools directly. It checks the native en
 
 ## Release identity
 
-The [publish command](development.md#release) builds `StreamEast-Android.apk` with `-Release`. It uses the Cargo version name and full Git commit count for the integer version code, which increases on each fast-forward. The script checks the APK certificate against the pinned release fingerprint. Debug and release builds share the application ID. Uninstall the debug build before switching.
+The [main workflow](development.md#release) builds an unsigned package with `-Setup -Release -Unsigned`. A separate production job runs `scripts/sign-android.ps1` with the encrypted environment secrets `ANDROID_KEYSTORE_BASE64` (base64 of the original PKCS#12 file) and `ANDROID_KEYSTORE_PASSWORD`. Restrict the GitHub environment named `production` to the `main` branch. Protect workflow and signing code changes as carefully as the key. Never put signing material in a workflow file, artifact or log.
 
-The Windows publisher reads `~/.android/streameast-release/app.p12` and `password.dpapi`. The password file is bound to the Windows user and machine. Keep an encrypted, recoverable backup of the keystore and password outside the repository. On a new publisher, restore the original key and save its password locally using `Read-Host -AsSecureString | ConvertFrom-SecureString | Set-Content ~/.android/streameast-release/password.dpapi`. Replacing the key breaks upgrades.
+The release uses the stamped version name and full Git commit count for the integer version code. Signing checks the pinned certificate, package, version, launchers and all three CPU architectures. Local `-Release` builds sign directly. Debug and release builds share the application ID. Uninstall the debug build before switching.
+
+The local Windows build reads `~/.android/streameast-release/app.p12` and `password.dpapi`. The password file is bound to the Windows user and machine. Keep an encrypted, recoverable backup of the keystore and password outside the repository. On a new publisher, restore the original key and save its password locally using `Read-Host -AsSecureString | ConvertFrom-SecureString | Set-Content ~/.android/streameast-release/password.dpapi`. Replacing the key breaks upgrades.
 
 ## Device checks
 

@@ -17,22 +17,18 @@ The suite checks the Android ARM64 core library, tests playback with generated m
 
 ## Release
 
-Run from the clean task worktree with the [Android signing identity](android.md#release-identity), the Windows build prerequisites, the host lap and verification tools, and GitHub CLI authenticated for this repository. Use a new stable Cargo version for every merge. Keep the Windows and Android download links in the README pointed at the fixed latest-release filenames.
+Every push to `main`, including a merged pull request, starts [Release installers](https://github.com/OhOkThisIsFine/streameast-on-stremio/actions/workflows/release.yml). The push is the only trigger needed. A local merge reaches GitHub when pushed. Keep both README links on the fixed latest-release filenames.
 
-```powershell
-pwsh -File scripts/publish.ps1
-```
+The [workflow](../.github/workflows/release.yml) builds Windows x64 and the universal Android phone and TV package in parallel. Hosted Windows runs the suite except the two playback integrations that require the local FFmpeg tools and Stremio DLL. Run the full suite locally before landing. The production job downloads this run's artifacts, checks the ZIP, [signs Android](android.md#release-identity) and verifies both installer versions. Only that job has release write access.
 
-The command runs the full Windows and signed Android gate. It stages the tested EXE, compatibility ZIP, universal APK and a SHA-256 receipt under `target/publish/<commit>`. It fast-forwards main, pushes it, checks the draft's asset digests before making it latest and compares all three anonymous downloads with the originals. The APK serves both phone and TV launchers.
+### Versioning
 
-For Android changes, split the same command around the [device checks](android.md#device-checks).
+`Cargo.toml` and `Cargo.lock` set the starting version for a series. [release-version.ps1](../scripts/release-version.ps1) adds the first-parent commit count since the version change to the patch number. For example, merging a topic with multiple commits as one merge commit advances 2.4.0 to 2.4.1. A fast-forward across several commits can skip numbers. Set a higher minor or major version in both files to start another series.
 
-```powershell
-pwsh -File scripts/publish.ps1 -PrepareOnly
-# Install the staged APK on a phone and TV, then verify startup and playback.
-pwsh -File scripts/publish.ps1 -Resume
-```
+Only disposable runner checkouts are stamped. No bot commit is pushed. Local builds use the source version. A full checkout and forward-only main history keep versions reproducible. Run `pwsh -File scripts/release-version.ps1` to preview a committed revision's tag number.
 
-Use `-Notes '...'` at publication to include release highlights. After an interruption, use `-Resume` from the same clean worktree. It checks the receipt and the verified tree before continuing. Inspect a partial draft on GitHub before retrying. The command refuses to replace mismatched assets or tags.
+### Recovery
+
+If a job fails, inspect the run and use **Re-run failed jobs** after resolving a transient failure. For a code fix, merge the correction. [publish.ps1](../scripts/publish.ps1) only accepts the main push context. It checks the draft's three SHA-256 digests before publishing, then downloads and verifies each public file. A retry may repair a draft for the same commit. Published files are immutable to the script and retries of earlier versions cannot move latest backwards.
 
 [Release checklist](closeout.md) · [Playback](playback.md)

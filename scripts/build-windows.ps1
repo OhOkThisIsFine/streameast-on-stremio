@@ -1,5 +1,5 @@
 # Remap build paths before running release tests or packaging the executables.
-param([switch]$Test)
+param([switch]$Test, [switch]$Hosted)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -28,7 +28,9 @@ try {
     if ($LASTEXITCODE) { throw 'Could not build the Windows binaries' }
 
     if ($Test) {
-        foreach ($suite in 'upgrade', 'overlap', 'mpv') {
+        # The hosted image lacks the user's Stremio DLL and FFmpeg installation.
+        $suites = if ($Hosted) { 'upgrade' } else { 'upgrade', 'overlap', 'mpv' }
+        foreach ($suite in $suites) {
             $extra = if ($suite -ne 'upgrade') { '--', '--ignored', '--nocapture' }
             & $tool test --locked --release --target-dir $target --test $suite @extra
             if ($LASTEXITCODE) { throw "Release test failed ($suite)" }

@@ -1,0 +1,93 @@
+name: Release installers
+
+on:
+  push:
+    branches: [main]
+
+# Queue pushes instead of cancelling a preceding merge during publication.
+concurrency:
+  group: main-releases
+  queue: max
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set release version and install check target
+        run: |
+          ./scripts/release-version.ps1 -Stamp
+          rustup target add aarch64-linux-android
+      - name: Test and build Windows installer
+        run: ./scripts/verify.ps1 -Hosted
+      - name: Package and verify compatibility ZIP
+        run: |
+          $zip = 'target/installer/StreamEast-Windows-x64.zip'
+          ./scripts/check-paths.ps1 -Archive $zip -Build
+          ./scripts/check-paths.ps1 -Archive $zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows
+          path: |
+            target/installer/StreamEast-Setup.exe
+            target/installer/StreamEast-Windows-x64.zip
+          if-no-files-found: error
+
+  android:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build all Android phone and TV architectures
+        run: |
+          ./scripts/release-version.ps1 -Stamp
+          ./scripts/build-android.ps1 -Setup -Release -Unsigned
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android
+          path: target/android/unsigned.apk
+          if-no-files-found: error
+
+  publish:
+    needs: [windows, android]
+    runs-on: windows-2025
+    environment: production
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: target/installer
+          merge-multiple: true
+      - name: Check Windows package and determine Android version
+        run: |
+          ./scripts/check-paths.ps1 -Archive target/installer/StreamEast-Windows-x64.zip
+          "VERSION=$(./scripts/release-version.ps1)" >> $env:GITHUB_ENV
+          "VERSION_CODE=$(git rev-list --count HEAD)" >> $env:GITHUB_ENV
+      - name: Sign and verify Android installer
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: >-
+          ./scripts/sign-android.ps1 -Release -UnsignedApk target/installer/unsigned.apk
+          -Apk target/installer/StreamEast-Android.apk -Version $env:VERSION -VersionCode $env:VERSION_CODE
+      - name: Publish and verify public downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/publish.ps1
