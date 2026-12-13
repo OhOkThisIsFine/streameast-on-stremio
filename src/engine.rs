@@ -2,6 +2,7 @@
 //! Network waits never hold the session state lock.
 #[cfg(feature = "desktop")]
 mod checkpoint;
+mod refresh;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -20,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -34,6 +35,9 @@ use std::{
 #[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 struct Peer {
     url: String,
+    // Kept in a separate array in the 2.1.0 checkpoint format.
+    #[cfg_attr(feature = "desktop", serde(skip))]
+    backups: VecDeque<provider::Backup>,
     raw: Option<View>,
     evidence: Option<Evidence>,
     #[cfg_attr(feature = "desktop", serde(with = "checkpoint::clock"))]
@@ -49,6 +53,14 @@ struct Peer {
     departed: Option<u64>,
 }
 impl Peer {
+    fn new(source: Broadcast) -> Self {
+        Self {
+            url: source.url,
+            backups: source.backups.into(),
+            ..Self::default()
+        }
+    }
+
     fn update(&mut self, mut loaded: Loaded, now: Instant) {
         if let Some(old) = &self.raw {
             loaded.view.stabilize(old);
@@ -93,6 +105,8 @@ impl Peer {
 #[derive(Default)]
 #[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 struct Counters {
+    #[cfg_attr(feature = "desktop", serde(default))]
+    refresh: refresh::Stats,
     startup: u64,
     rejected: u64,
     standby: u64,
@@ -374,7 +388,8 @@ impl State {
         self.last_delivery = Some(now);
         self.last_access = Some(now);
         self.last.clone_from(&item.name);
-        if self.peers.len() > 1 && view.window.live {
+        // A second feed may arrive after this delivery. Share the cached bytes.
+        if view.window.live {
             self.last_media = Some(clip.bytes.clone());
         }
         self.used.insert(item.name.clone());
@@ -403,27 +418,39 @@ pub struct Engine {
     reload: Mutex<()>,
     aligning: Arc<Mutex<()>>,
     buffer: Buffer,
-    backups: Vec<Mutex<std::vec::IntoIter<provider::Backup>>>,
 }
 impl Engine {
     pub fn new(sources: Vec<Broadcast>, loader: Arc<dyn Loader>) -> Arc<Self> {
-        let mut state = State::default();
-        let mut backups = Vec::new();
-        for source in sources {
-            state.peers.push(Peer {
-                url: source.url,
-                ..Default::default()
-            });
-            backups.push(Mutex::new(source.backups.into_iter()));
-        }
+        let state = State {
+            peers: sources.into_iter().map(Peer::new).collect(),
+            ..State::default()
+        };
         Arc::new(Self {
             state: Mutex::new(state),
             buffer: Buffer::new(loader),
             reload: Mutex::new(()),
             aligning: Arc::default(),
-            backups,
         })
     }
+
+    /// Finish discovery without renumbering the feeds used by the player,
+    /// existing segment URLs or in-flight probes.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn merge_sources(&self, choices: Vec<Broadcast>) {
+        let mut state = self.state.lock().unwrap();
+        for source in choices {
+            if let Some(peer) = state.peers.iter_mut().find(|p| p.url == source.url) {
+                for backup in source.backups {
+                    if !peer.backups.contains(&backup) {
+                        peer.backups.push_back(backup);
+                    }
+                }
+            } else {
+                state.peers.push(Peer::new(source));
+            }
+        }
+    }
+
     pub fn active(&self) -> bool {
         let s = self.state.lock().unwrap();
         s.last_access.is_some()
@@ -467,6 +494,9 @@ impl Engine {
             "lastHandoffFromSource":c.switched_from,"lastHandoffTailSeconds":c.tail_seconds,
             "overlapTrims":c.overlap_trims,"lastOverlapTrimSeconds":c.last_trim,"lastAlignment":c.alignment,
             "playlistRegressions":c.rollbacks,"liveEdgeErrors":c.errors,"unknownSegments":c.missed,
+            "playlistRetries":c.refresh.retries,"playlistRetryBytes":c.refresh.bytes,
+            "playlistRecoveries":c.refresh.recovered,"playlistTimeouts":c.refresh.timeouts,
+            "playlistReadFailures":c.refresh.failed,"playlistRewriteFailures":c.refresh.rewrite,
             "stalledPlaylists":c.stalls,"deferredSwitches":c.deferred,"timestampCorrections":c.resets,
             "estimatedBufferSeconds":s.runway(),
             "lastSequence":s.view.as_ref().and_then(|v|v.edge().sequence),"playlistAgeSeconds":s.active.map(|i|s.peers[i].age()),
@@ -566,16 +596,20 @@ impl Engine {
     // A fresh mirror of the same feed may supply an existing URI only when
     // its validated local identity matches the advertised sequence and timing.
     fn mirror(&self, i: usize, required: Option<&str>) -> Option<View> {
-        let mut backups = self.backups[i].lock().unwrap();
-        for backup in backups.by_ref() {
-            let Some(url) = self.buffer.loader.resolve(&backup) else {
-                continue;
-            };
-            let Ok(loaded) = Loaded::load(self.buffer.loader.as_ref(), &url, i) else {
-                continue;
-            };
+        // All callers hold reload. Keep the current option in the queue so
+        // discovery can deduplicate it while the network read is in flight.
+        loop {
+            let backup = self.state.lock().unwrap().peers[i].backups.front()?.clone();
+            let resolved = self.buffer.loader.resolve(&backup).and_then(|url| {
+                let loaded = Loaded::load(self.buffer.loader.as_ref(), &url, i).ok()?;
+                Some((url, loaded))
+            });
             let mut s = self.state.lock().unwrap();
             let peer = &mut s.peers[i];
+            peer.backups.pop_front();
+            let Some((url, loaded)) = resolved else {
+                continue;
+            };
             if let Some(name) = required {
                 let before = peer.raw.as_ref()?.window.get(name)?;
                 if loaded.view.window.get(name) != Some(before) {
@@ -586,7 +620,6 @@ impl Engine {
             peer.update(loaded, Instant::now());
             return peer.raw.clone();
         }
-        None
     }
     pub fn playlist(self: &Arc<Self>) -> Result<String> {
         let _guard = self.reload.lock().unwrap();
@@ -602,23 +635,8 @@ impl Engine {
             return Ok(body);
         }
         self.probe(None);
-        // A master and media request share one reload deadline. Late results
-        // are dropped and cannot overwrite an already published transition.
-        let limit = {
-            let s = self.state.lock().unwrap();
-            if s.peers.len() > 1 && !s.last.is_empty() {
-                interval(previous.window.target).min(SOCKET_TIMEOUT)
-            } else {
-                SOCKET_TIMEOUT
-            }
-        };
-        let result = self
-            .race(&[i])
-            .recv_timeout(limit)
-            .map_err(anyhow::Error::from)
-            .and_then(|(_, loaded)| loaded);
-        let updated = match result {
-            Ok(loaded) => {
+        let updated = match self.refresh_playlist(i, &previous) {
+            Ok((loaded, retried)) => {
                 let mut s = self.state.lock().unwrap();
                 let raw = &s.peers[i].raw;
                 let regressed = raw
@@ -642,6 +660,11 @@ impl Engine {
                 };
                 if same && regressed {
                     next = Ok(previous.clone())
+                }
+                if next.is_err() {
+                    s.counters.refresh.rewrite += 1;
+                } else if retried && !regressed {
+                    s.counters.refresh.recovered += 1;
                 }
                 next
             }

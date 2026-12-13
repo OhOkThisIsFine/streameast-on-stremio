@@ -16,6 +16,8 @@ fn packet(pts: i64) -> Vec<u8> {
     packet
 }
 
+type PlaylistHook = Box<dyn FnOnce() -> Result<()> + Send>;
+
 struct Feeds {
     edge: AtomicU64,
     backup: AtomicU64,
@@ -24,11 +26,18 @@ struct Feeds {
     missing_clip: AtomicBool,
     backup_clips: AtomicU64,
     backup_pages: AtomicU64,
+    on_primary_playlist: Mutex<Option<PlaylistHook>>,
     on_backup_clip: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl Loader for Feeds {
     fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
         let primary = url.contains("/a/");
+        if url == PRIMARY {
+            let next = self.on_primary_playlist.lock().unwrap().take();
+            if let Some(hook) = next {
+                hook()?;
+            }
+        }
         if primary && url.ends_with("/101.ts") && self.missing_clip.load(Ordering::Relaxed) {
             bail!("segment advertised before it is ready")
         }
@@ -72,6 +81,10 @@ impl Loader for Feeds {
 }
 
 fn playing() -> (Arc<Feeds>, Arc<Engine>) {
+    playing_with(&[PRIMARY, SECONDARY])
+}
+
+fn playing_with(urls: &[&str]) -> (Arc<Feeds>, Arc<Engine>) {
     let feeds = Arc::new(Feeds {
         edge: 100.into(),
         backup: 100.into(),
@@ -80,14 +93,15 @@ fn playing() -> (Arc<Feeds>, Arc<Engine>) {
         missing_clip: false.into(),
         backup_clips: 0.into(),
         backup_pages: 0.into(),
+        on_primary_playlist: Mutex::default(),
         on_backup_clip: Mutex::default(),
     });
-    let sources = [PRIMARY, SECONDARY].map(|url| Broadcast {
+    let sources = urls.iter().map(|&url| Broadcast {
         name: url.into(),
         url: url.into(),
         backups: Vec::new(),
     });
-    let engine = Engine::new(sources.to_vec(), feeds.clone());
+    let engine = Engine::new(sources.collect(), feeds.clone());
     let first = engine.playlist().unwrap();
     assert!(engine.active());
     assert_eq!(engine.status()["activeSource"], 1);
@@ -373,6 +387,50 @@ fn a_transient_reload_error_preserves_buffered_video() {
     assert_ne!(e.playlist().unwrap(), page);
     assert_eq!(e.status()["activeSource"], 1);
 }
+
+#[test]
+fn a_stalled_playlist_recovers_on_the_same_feed_before_switching() {
+    let (feeds, e) = playing();
+    feeds.edge.store(101, Ordering::Relaxed);
+    let (release, held) = mpsc::channel();
+    *feeds.on_primary_playlist.lock().unwrap() = Some(Box::new(move || {
+        held.recv()?;
+        Ok(())
+    }));
+    // Only a single clip is left. The first read cannot return before
+    // the independent second read has supplied the next playlist.
+    late(&e, DURATION);
+    let body = e.playlist().unwrap();
+    let report = e.status();
+    release.send(()).unwrap();
+    assert_eq!(report["lastSequence"], 101);
+    assert_eq!(report["activeSource"], 1);
+    assert_eq!(report["playlistRetries"], 1);
+    assert_eq!(report["playlistRecoveries"], 1);
+    assert!(report["playlistRetryBytes"].as_u64().unwrap() > 0);
+    assert_eq!(report["playlistTimeouts"], 0);
+    assert_eq!(report["emergencySwitches"], 0);
+    assert_eq!(feeds.backup_clips.load(Ordering::Relaxed), 0);
+    let clip = e.segment(body.lines().last().unwrap()).unwrap();
+    assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+}
+
+#[test]
+fn a_healthy_refresh_needs_no_retry_and_a_failed_read_can_be_recovered() {
+    let (feeds, e) = playing();
+    e.playlist().unwrap();
+    assert_eq!(e.status()["playlistRetries"], 0);
+    feeds.edge.store(101, Ordering::Relaxed);
+    *feeds.on_primary_playlist.lock().unwrap() = Some(Box::new(|| bail!("one failed read")));
+    e.playlist().unwrap();
+    let report = e.status();
+    assert_eq!(report["lastSequence"], 101);
+    assert_eq!(report["playlistReadFailures"], 1);
+    assert_eq!(report["playlistRetries"], 1);
+    assert_eq!(report["playlistRecoveries"], 1);
+    assert_eq!(report["playlistRewriteFailures"], 0);
+    assert_eq!(report["emergencySwitches"], 0);
+}
 #[test]
 fn verified_handoff_requires_the_next_video_time() {
     for reset in [false, true] {
@@ -420,6 +478,92 @@ fn regressions_stay_hidden_and_idle_data_expires() {
     e.expire();
     assert!(!e.active());
     assert!(e.expires_in().is_none());
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn merge_sources_keeps_playing_feed_clock_and_late_backups() {
+    let (feeds, e) = playing_with(&[PRIMARY]);
+    let before = e.status();
+    let backup = provider::Backup {
+        origin: "https://www.streameast.ga".into(),
+        path: "/extra".into(),
+        name: "extra".into(),
+    };
+    let choice = |url: &str| Broadcast {
+        name: url.into(),
+        url: url.into(),
+        backups: vec![backup.clone()],
+    };
+    // The early feed can be missing from the final list or appear in a
+    // different order. Neither case should change the index already in use.
+    e.merge_sources(vec![choice(SECONDARY)]);
+    e.merge_sources(vec![choice(SECONDARY), choice(PRIMARY), choice(PRIMARY)]);
+    assert_eq!(feeds.backup_pages.load(Ordering::Relaxed), 0);
+    let resumed = Engine::restore(&e.checkpoint().unwrap(), feeds.clone()).unwrap();
+    let after = resumed.status();
+    assert_eq!(after["sourceCount"], 2);
+    for field in [
+        "activeSource",
+        "lastSequence",
+        "mediaBytes",
+        "deliveredBytes",
+    ] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    let view = {
+        let s = resumed.state.lock().unwrap();
+        assert_eq!(s.peers[0].url, PRIMARY);
+        assert_eq!(s.peers[1].url, SECONDARY);
+        for peer in &s.peers {
+            assert_eq!(peer.backups.len(), 1);
+            assert_eq!(peer.backups.front(), Some(&backup));
+        }
+        assert!(s.last_media.is_some());
+        s.view.clone().unwrap()
+    };
+    feeds.backup.store(501, Ordering::Relaxed);
+    let page = resumed.handoff(0, &view, "playlist").unwrap();
+    let clip = resumed.segment(page.lines().last().unwrap()).unwrap();
+    assert_eq!(resumed.status()["activeSource"], 2);
+    assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn merge_sources_while_resolving_a_mirror_does_not_repeat_it() {
+    #[derive(Default)]
+    struct Resolving(Mutex<Option<std::sync::Weak<Engine>>>);
+    impl Loader for Resolving {
+        fn read(&self, _: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+            unreachable!("unresolved mirrors must not be loaded")
+        }
+        fn resolve(&self, backup: &provider::Backup) -> Option<String> {
+            let e = self.0.lock().unwrap().take().unwrap().upgrade().unwrap();
+            assert!(e.state.try_lock().is_ok());
+            e.merge_sources(vec![Broadcast {
+                name: "early".into(),
+                url: PRIMARY.into(),
+                backups: vec![backup.clone()],
+            }]);
+            None
+        }
+    }
+    let loader = Arc::new(Resolving::default());
+    let source = Broadcast {
+        name: "early".into(),
+        url: PRIMARY.into(),
+        backups: vec![provider::Backup {
+            origin: "https://www.streameast.ga".into(),
+            path: "/extra".into(),
+            name: "extra".into(),
+        }],
+    };
+    let e = Engine::new(vec![source], loader.clone());
+    *loader.0.lock().unwrap() = Some(Arc::downgrade(&e));
+    let _guard = e.reload.lock().unwrap();
+    assert!(e.mirror(0, None).is_none());
+    assert!(loader.0.lock().unwrap().is_none());
 }
 
 #[cfg(feature = "desktop")]
@@ -475,7 +619,9 @@ fn checkpoint_keeps_mirrors_edits_and_probe_credit_across_repeated_updates() {
         path: "/extra".into(),
         name: "extra".into(),
     };
-    *e.backups[0].lock().unwrap() = vec![backup.clone()].into_iter();
+    e.state.lock().unwrap().peers[0]
+        .backups
+        .push_back(backup.clone());
     let clip = e.buffer.completed().into_values().next().unwrap();
     {
         let mut s = e.state.lock().unwrap();
@@ -493,7 +639,10 @@ fn checkpoint_keeps_mirrors_edits_and_probe_credit_across_repeated_updates() {
     }
     let next = Engine::restore(&e.checkpoint().unwrap(), feeds.clone()).unwrap();
     let resumed = Engine::restore(&next.checkpoint().unwrap(), feeds.clone()).unwrap();
-    assert_eq!(resumed.backups[0].lock().unwrap().next(), Some(backup));
+    assert_eq!(
+        resumed.state.lock().unwrap().peers[0].backups.pop_front(),
+        Some(backup)
+    );
     let report = resumed.status();
     assert_eq!(
         report["sampleBytes"],
@@ -507,9 +656,27 @@ fn checkpoint_keeps_mirrors_edits_and_probe_credit_across_repeated_updates() {
 
 #[cfg(feature = "desktop")]
 #[test]
+fn checkpoint_before_playlist_retries_keeps_the_live_position() {
+    let (feeds, engine) = playing();
+    let snapshot = engine.checkpoint().unwrap();
+    let line = snapshot.iter().position(|b| *b == b'\n').unwrap();
+    let mut header: Value = serde_json::from_slice(&snapshot[..line]).unwrap();
+    // A 2.1.0 worker has no refresh diagnostics.
+    let counters = header["state"]["counters"].as_object_mut().unwrap();
+    assert!(counters.remove("refresh").is_some());
+    let mut legacy = serde_json::to_vec(&header).unwrap();
+    legacy.extend_from_slice(&snapshot[line..]);
+    let restored = Engine::restore(&legacy, feeds).unwrap();
+    assert_eq!(restored.status()["playlistRetries"], 0);
+    assert_eq!(restored.status()["lastSequence"], 100);
+    assert_eq!(restored.status()["activeSource"], 1);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
 fn checkpoint_rejects_busy_mirror_wrong_schema_and_truncated_payload() {
     let (feeds, e) = playing();
-    let guard = e.backups[0].lock().unwrap();
+    let guard = e.reload.lock().unwrap();
     assert!(e.checkpoint().is_err());
     drop(guard);
     let mut data = e.checkpoint().unwrap();

@@ -42,7 +42,7 @@ Stremio may sync the add-on entry to another device. The loopback address always
 
 Each catalog refresh reads the [current directory](https://gostreameast.link/). The add-on checks listed HTTPS StreamEast and TheStreamEast domains, including bare, www and numbered versions and common country suffixes. Multiple addresses that lead to the same site count once. The catalog combines games from the directory and mirror homepages, merges the sport menus and reads each shared sport page once with fallback. A game listed only on a secondary copy of a shared sport page can still be missed.
 
-When you open a game, the add-on compares its free server menus across the distinct working sites. It groups matching event paths, server numbers and labels and deduplicates playlist URLs. Each live event has one **Watch Live** entry for all its feeds.
+Opening a live game's details starts checking its free sources. The details and stream requests share that lookup. **Watch Live** can appear as soon as a supported playlist link resolves. If you start immediately, the first source can play while other mirrors are still responding. Later results become backups without resetting the running feed. If discovery finishes before you start, the helper ranks the complete list as usual. The helper groups matching paths, numbers and labels and deduplicates playlist URLs. A schedule refresh lets it recheck unplayed links. Browsing the catalog and loading posters do not start game discovery or download video.
 
 If a server fails to supply a playable link, the add-on tries another mirror offering that choice. It keeps the remaining mirrors as backups for playlist and media failures. For a master playlist the add-on follows its first advertised rendition. It checks segment identity before using another mirror for an existing request.
 
@@ -67,6 +67,10 @@ For a confirmed partial overlap on H.264/AAC, the helper uses local FFmpeg with 
 In [local diagnostics](http://127.0.0.1:7000/diagnostics.json), `overlapTrims` counts successful edits. `lastAlignment` reports the last decision, including `trimmed`, `seamless`, `unconfirmed`, `noBuffer` and `deadline`. `lastOverlapTrimSeconds` is the amount removed at the latest cut, or null if the helper kept the original segment.
 
 ### Bandwidth and diagnostics
+
+In `lookups`, compare `firstSourceSeconds` with `allSourcesSeconds` to see how long source discovery took for a card. The first value measures time to a supported URL. It excludes the schedule lookup, Stremio's interface and the first video download.
+
+When a live playlist fails, or a slow read puts the buffer at risk, the helper can retry the same feed once within the original deadline. It reserves time based on the measured request and segment transfer times. A healthy, verified alternative can still take over immediately. The extra request fetches a playlist only. `playlistRetries`, `playlistRetryBytes` and `playlistRecoveries` count attempts, completed retry payload bytes and successful replacement reads. `playlistTimeouts`, `playlistReadFailures` and `playlistRewriteFailures` distinguish shared deadlines, failed reads and unusable playlist updates.
 
 `lastHandoffSecondsAgo` measures time since the helper published the latest switch. `lastHandoffFromSource` and `activeSource` identify the previous and current feeds. `lastHandoffTailSeconds` is the duration of the segments following the first replacement in that playlist. Zero means the newest segment was selected. These measurements describe the helper's decision. They cannot establish how much action the viewer saw twice.
 

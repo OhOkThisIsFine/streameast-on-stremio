@@ -16,7 +16,7 @@ pub struct Broadcast {
 }
 
 #[cfg(feature = "desktop")]
-pub use desktop::{broadcasts, resolve};
+pub use desktop::{broadcasts, broadcasts_progressive, resolve};
 
 #[cfg(feature = "desktop")]
 mod desktop {
@@ -32,7 +32,7 @@ mod desktop {
     use std::collections::{HashMap, HashSet};
     use std::io::Write;
     use std::process::{Command, Stdio};
-    use std::sync::{Arc, LazyLock, Mutex};
+    use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock};
     use url::Url;
 
     // This is the only desktop-specific step. The pinned adapter and its worker
@@ -244,6 +244,22 @@ mod desktop {
     }
 
     pub fn broadcasts(mirrors: &[String], game: &Event) -> Result<Vec<Broadcast>> {
+        discover(mirrors, game, None)
+    }
+
+    pub fn broadcasts_progressive(
+        mirrors: &[String],
+        game: &Event,
+        ready: &(dyn Fn(Broadcast) + Sync),
+    ) -> Result<Vec<Broadcast>> {
+        discover(mirrors, game, Some(ready))
+    }
+
+    fn discover(
+        mirrors: &[String],
+        game: &Event,
+        ready: Option<&(dyn Fn(Broadcast) + Sync)>,
+    ) -> Result<Vec<Broadcast>> {
         let player = Player::default();
         let menu = |mirror: &str| {
             Visit::new(mirrors)
@@ -251,9 +267,13 @@ mod desktop {
                 .page(&format!("{mirror}{}", game.path))
                 .ok()
         };
-        Ok(collect(mirrors, game, menu, |option, page| {
-            player.resolve(option, page)
-        }))
+        Ok(collect(
+            mirrors,
+            game,
+            menu,
+            |option, page| player.resolve(option, page),
+            ready,
+        ))
     }
 
     fn collect(
@@ -261,44 +281,104 @@ mod desktop {
         game: &Event,
         menu: impl Fn(&str) -> Option<(String, String)> + Sync,
         select: impl Fn(&Backup, Option<&str>) -> Option<String> + Sync,
+        ready: Option<&(dyn Fn(Broadcast) + Sync)>,
     ) -> Vec<Broadcast> {
         if game.premium {
             return Vec::new();
         }
         let mut seen = HashSet::new();
         let unique: Vec<_> = mirrors.iter().filter(|m| seen.insert(*m)).collect();
-        let menus: Vec<_> = unique.par_iter().map(|mirror| menu(mirror)).collect();
+        let primary = format!("{}1", game.path);
+        let announced = Once::new();
+        let first_alternate = OnceLock::new();
+        let checked = Mutex::new(HashMap::new());
+        let resolve = |option: &Backup, page: &str| {
+            // A redirect can return an origin we already checked. Share positive
+            // and negative answers across the early and directory-ordered passes.
+            let slot = checked
+                .lock()
+                .unwrap()
+                .entry((option.origin.clone(), option.path.clone()))
+                .or_insert_with(|| Arc::new(OnceLock::new()))
+                .clone();
+            slot.get_or_init(|| {
+                let url = select(option, (option.path == primary).then_some(page))?;
+                if let Some(ready) = ready {
+                    announced.call_once(|| {
+                        ready(Broadcast {
+                            name: option.name.clone(),
+                            url: url.clone(),
+                            backups: Vec::new(),
+                        })
+                    });
+                }
+                Some(url)
+            })
+            .clone()
+        };
+        let menus: Vec<_> = unique
+            .par_iter()
+            .enumerate()
+            .map(|(index, mirror)| {
+                let (origin, page) = menu(mirror)?;
+                if !is_mirror(&origin) {
+                    return None;
+                }
+                let options: Vec<_> = choices(game, &page)
+                    .into_iter()
+                    .map(|(path, name)| Backup {
+                        origin: origin.clone(),
+                        path,
+                        name,
+                    })
+                    .collect();
+                if ready.is_some() && !announced.is_completed() && !options.is_empty() {
+                    // The preferred mirror's choices must be checked anyway.
+                    // If it is slow or unavailable, let the fastest alternate
+                    // try its in-page player first, stopping at the first hit.
+                    if index == 0 {
+                        options
+                            .par_iter()
+                            .find_map_any(|option| resolve(option, &page));
+                    } else if first_alternate.set(()).is_ok() {
+                        let (default, others) = (
+                            options.iter().filter(|o| o.path == primary),
+                            options.iter().filter(|o| o.path != primary),
+                        );
+                        default
+                            .chain(others)
+                            .take_while(|_| !announced.is_completed())
+                            .find_map(|option| resolve(option, &page));
+                    }
+                }
+                Some((origin, page, options))
+            })
+            .collect();
         let mut pages = HashMap::new();
         let mut groups: Vec<Vec<Backup>> = Vec::new();
         let mut indexes = HashMap::new();
-        for (origin, page) in menus.into_iter().flatten() {
-            if !is_mirror(&origin) || pages.contains_key(&origin) {
+        for (origin, page, options) in menus.into_iter().flatten() {
+            if pages.contains_key(&origin) {
                 continue;
             }
             // Match both label and number. Mirrors sometimes reuse a number for
             // different broadcasts, or a label for several independent feeds.
-            for (path, name) in choices(game, &page) {
+            for option in options {
                 let index = indexes
-                    .entry((path.clone(), name.to_lowercase()))
+                    .entry((option.path.clone(), option.name.to_lowercase()))
                     .or_insert_with(|| {
                         groups.push(Vec::new());
                         groups.len() - 1
                     });
-                groups[*index].push(Backup {
-                    origin: origin.clone(),
-                    path,
-                    name,
-                });
+                groups[*index].push(option);
             }
             pages.insert(origin, page);
         }
-        let primary = format!("{}1", game.path);
         let working: Vec<_> = groups
             .par_iter()
             .map(|options| {
                 options.iter().enumerate().find_map(|(index, option)| {
-                    let first = (option.path == primary).then(|| pages[&option.origin].as_str());
-                    select(option, first).map(|url| (url, &options[index..]))
+                    resolve(option, &pages[&option.origin]).map(|url| (url, &options[index..]))
                 })
             })
             .collect();
@@ -329,6 +409,15 @@ mod desktop {
     mod tests {
         use super::*;
 
+        fn collect(
+            mirrors: &[String],
+            game: &Event,
+            menu: impl Fn(&str) -> Option<(String, String)> + Sync,
+            select: impl Fn(&Backup, Option<&str>) -> Option<String> + Sync,
+        ) -> Vec<Broadcast> {
+            super::collect(mirrors, game, menu, select, None)
+        }
+
         const FIRST: &str = "https://www.streameast.ga";
         const NEXT: &str = "https://www.streameast.ch";
 
@@ -340,6 +429,122 @@ mod desktop {
             format!(
                 "<a href='/nba/final/{number}' class='stream-alt-item'><span class='stream-alt-free-badge'></span><span class='stream-alt-name'>{name}</span></a>"
             )
+        }
+
+        #[test]
+        fn first_free_feed_is_ready_while_preferred_menu_is_still_loading() {
+            let mirrors = [FIRST.into(), NEXT.into()];
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(mirrors.len())
+                .build()
+                .unwrap();
+            let (signal, wait) = std::sync::mpsc::channel();
+            let wait = Mutex::new(wait);
+            let checks = Mutex::new(HashSet::new());
+            let feeds = pool.install(|| {
+                super::collect(
+                    &mirrors,
+                    &game(),
+                    |origin| {
+                        if origin == FIRST {
+                            let early: Broadcast = wait
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(crate::catalog::SOCKET_TIMEOUT)
+                                .unwrap();
+                            assert_eq!(early.name, "Primary");
+                            assert_eq!(early.url, "fast");
+                            assert!(early.backups.is_empty());
+                        }
+                        Some((origin.into(), entry("1", "Primary")))
+                    },
+                    |option, page| {
+                        assert!(page.is_some());
+                        assert!(checks.lock().unwrap().insert(option.origin.clone()));
+                        Some(
+                            if option.origin == FIRST {
+                                "preferred"
+                            } else {
+                                "fast"
+                            }
+                            .into(),
+                        )
+                    },
+                    Some(&|feed| signal.send(feed).unwrap()),
+                )
+            });
+            assert_eq!(checks.lock().unwrap().len(), 2);
+            assert_eq!(feeds.len(), 1);
+            assert_eq!(feeds[0].url, "preferred");
+            assert_eq!(feeds[0].backups[0].origin, NEXT);
+            assert!(wait.into_inner().unwrap().try_recv().is_err());
+        }
+
+        #[test]
+        fn failed_preferred_player_does_not_wait_for_the_slowest_menu() {
+            let mirrors = [
+                FIRST.into(),
+                NEXT.into(),
+                "https://www.streameast.cc".into(),
+            ];
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(mirrors.len())
+                .build()
+                .unwrap();
+            let (signal, wait) = std::sync::mpsc::channel();
+            let wait = Mutex::new(wait);
+            let checks = Mutex::new(HashSet::new());
+            let feeds = pool.install(|| {
+                super::collect(
+                    &mirrors,
+                    &game(),
+                    |origin| {
+                        if origin == mirrors[2] {
+                            let early: Broadcast = wait
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(crate::catalog::SOCKET_TIMEOUT)
+                                .unwrap();
+                            assert_eq!(early.url, "alternate");
+                            return None;
+                        }
+                        Some((origin.into(), entry("1", "Primary")))
+                    },
+                    |option, _| {
+                        assert!(checks.lock().unwrap().insert(option.origin.clone()));
+                        (option.origin == NEXT).then(|| "alternate".into())
+                    },
+                    Some(&|feed| signal.send(feed).unwrap()),
+                )
+            });
+            assert_eq!(checks.lock().unwrap().len(), 2);
+            assert_eq!(feeds.len(), 1);
+            assert_eq!(feeds[0].url, "alternate");
+        }
+
+        #[test]
+        fn early_lookup_reuses_results_and_announces_only_a_working_choice() {
+            for available in [true, false] {
+                let checks = Mutex::new(HashSet::new());
+                let sent = Mutex::new(Vec::new());
+                let paid = entry("2", "Paid")
+                    .replace("stream-alt-item", "stream-alt-item stream-alt-item-pro");
+                let page = entry("1", "Offline") + &paid + &entry("3", "Other");
+                let feeds = super::collect(
+                    &[FIRST.into(), FIRST.into()],
+                    &game(),
+                    |host| Some((host.into(), page.clone())),
+                    |option, _| {
+                        assert_ne!(option.name, "Paid");
+                        assert!(checks.lock().unwrap().insert(option.path.clone()));
+                        (available && option.name == "Other").then(|| "live".into())
+                    },
+                    Some(&|feed| sent.lock().unwrap().push(feed)),
+                );
+                assert_eq!(checks.into_inner().unwrap().len(), 2);
+                assert_eq!(feeds.len(), usize::from(available));
+                assert_eq!(sent.into_inner().unwrap(), feeds);
+            }
         }
 
         #[test]

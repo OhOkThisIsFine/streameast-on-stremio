@@ -21,11 +21,12 @@ use std::{
     net::Ipv4Addr,
     path::PathBuf,
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
+    time::Instant,
 };
 use tiny_http::{Header, Method, Request, Response};
 use url::form_urlencoded;
@@ -33,6 +34,14 @@ use url::form_urlencoded;
 pub trait Source: Send + Sync {
     fn discover(&self) -> Result<(Vec<String>, Vec<Event>)>;
     fn broadcasts(&self, mirrors: &[String], game: &Event) -> Result<Vec<Broadcast>>;
+    fn progressive(
+        &self,
+        mirrors: &[String],
+        game: &Event,
+        _ready: &(dyn Fn(Broadcast) + Sync),
+    ) -> Result<Vec<Broadcast>> {
+        self.broadcasts(mirrors, game)
+    }
 }
 
 struct Directory(String);
@@ -44,6 +53,15 @@ impl Source for Directory {
 
     fn broadcasts(&self, mirrors: &[String], game: &Event) -> Result<Vec<Broadcast>> {
         provider::broadcasts(mirrors, game)
+    }
+
+    fn progressive(
+        &self,
+        mirrors: &[String],
+        game: &Event,
+        ready: &(dyn Fn(Broadcast) + Sync),
+    ) -> Result<Vec<Broadcast>> {
+        provider::broadcasts_progressive(mirrors, game, ready)
     }
 }
 
@@ -121,27 +139,121 @@ fn poster(event: &Event) -> String {
 
 struct Channel {
     key: String,
-    engine: Arc<Playback>,
+    generation: u64,
+    state: Mutex<Discovery>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Discovery {
+    engine: Option<Arc<Playback>>,
+    started: bool,
+    complete: bool,
+    failed: bool,
+    first: Option<f64>,
+    total: Option<f64>,
 }
 
 impl Channel {
-    fn stream(&self, base: &str, game: &Event) -> Value {
-        json!([{
+    fn stream(&self, base: &str, game: &Event) -> Result<Value> {
+        let state = self
+            .changed
+            .wait_while(self.state.lock().unwrap(), |s| {
+                s.engine.is_none() && !s.complete
+            })
+            .unwrap();
+        if state.engine.is_none() {
+            anyhow::ensure!(!state.failed, "Source lookup failed");
+            return Ok(json!([]));
+        }
+        Ok(json!([{
             "name": if game.live { "Watch Live" } else { "StreamEast" },
             "description": game.name,
             "url": format!("{base}/live/{}/index.m3u8", self.key),
             "behaviorHints": {"notWebReady": true}
-        }])
+        }]))
     }
 
     fn in_use(self: &Arc<Self>) -> bool {
-        // A player can be inside the first playlist request before delivery starts.
-        Arc::strong_count(self) > 1 || self.engine.active()
+        Arc::strong_count(self) > 1 || self.engine().is_some_and(|e| e.active())
+    }
+
+    fn engine(&self) -> Option<Arc<Playback>> {
+        self.state.lock().unwrap().engine.clone()
+    }
+
+    fn reusable(self: &Arc<Self>, generation: u64) -> bool {
+        if self.in_use() {
+            return true;
+        }
+        let s = self.state.lock().unwrap();
+        !s.complete || (self.generation == generation && s.engine.is_some() && !s.started)
+    }
+
+    fn playlist(&self) -> Result<String> {
+        let (engine, early) = {
+            let mut s = self.state.lock().unwrap();
+            s.started = true;
+            (
+                s.engine.clone().context("No supported source")?,
+                !s.complete,
+            )
+        };
+        let result = engine.playlist();
+        if early && result.is_err() {
+            // Startup may have snapshotted only the first source. Retry with
+            // the completed set if that source could not deliver video.
+            let s = self
+                .changed
+                .wait_while(self.state.lock().unwrap(), |s| !s.complete)
+                .unwrap();
+            drop(s);
+            return engine.playlist();
+        }
+        result
+    }
+
+    fn discover(&self, app: &App, mirrors: &[String], game: &Event) {
+        let began = Instant::now();
+        let first = |source: Broadcast| {
+            let mut s = self.state.lock().unwrap();
+            if s.engine.is_none() {
+                s.engine = Some(Playback::preview(
+                    Engine::new(vec![source], app.loader.clone()),
+                    app.installed.clone(),
+                ));
+                s.first = Some(began.elapsed().as_secs_f64());
+                self.changed.notify_all();
+            }
+        };
+        let result = if game.live {
+            app.source.progressive(mirrors, game, &first)
+        } else {
+            app.source.broadcasts(mirrors, game)
+        };
+        let mut s = self.state.lock().unwrap();
+        s.failed = result.is_err();
+        let choices = result.unwrap_or_default();
+        if !choices.is_empty() && !s.started {
+            // No player request has used the fast candidate yet. Keep the
+            // normal full ranking, including preferred mirror ordering.
+            s.engine = Some(Playback::new(
+                Engine::new(choices, app.loader.clone()),
+                app.installed.clone(),
+            ));
+            s.first.get_or_insert_with(|| began.elapsed().as_secs_f64());
+        } else if let Some(engine) = &s.engine {
+            engine.finish_discovery(choices);
+        }
+        s.complete = true;
+        s.total = Some(began.elapsed().as_secs_f64());
+        self.changed.notify_all();
     }
 }
 
 #[derive(Default)]
 struct Catalog {
+    generation: u64,
     mirrors: Vec<String>,
     games: Vec<Event>,
     channels: HashMap<String, Arc<Channel>>,
@@ -152,6 +264,7 @@ struct App {
     source: Arc<dyn Source>,
     loader: Arc<dyn Loader>,
     catalog: Mutex<Catalog>,
+    refresh_gate: Mutex<()>,
     base: String,
     port: u16,
 }
@@ -186,10 +299,19 @@ fn event_key(raw: &str) -> Option<String> {
 }
 
 impl App {
-    fn refresh(&self) -> Result<()> {
+    fn refresh(&self, force: bool) -> Result<()> {
+        let generation = self.catalog.lock().unwrap().generation;
+        if !force && generation != 0 {
+            return Ok(());
+        }
+        let _leader = self.refresh_gate.lock().unwrap();
+        if self.catalog.lock().unwrap().generation != generation {
+            return Ok(());
+        }
         let (mirrors, games) = self.source.discover()?;
         let ids: HashSet<_> = games.iter().map(event_id).collect();
         let mut catalog = self.catalog.lock().unwrap();
+        catalog.generation += 1;
         catalog
             .channels
             .retain(|id, ch| ids.contains(id) || ch.in_use());
@@ -204,35 +326,18 @@ impl App {
             .unwrap()
             .channels
             .values()
-            .map(|c| c.engine.clone())
+            .filter_map(|c| c.engine())
             .collect()
     }
 
-    fn streams(&self, game: &Event) -> Result<Value> {
+    fn prepare(self: &Arc<Self>, game: &Event) -> Result<Arc<Channel>> {
         let id = event_id(game);
-        let (mirrors, old) = {
-            let catalog = self.catalog.lock().unwrap();
-            let previous = catalog.channels.get(&id);
-            if let Some(channel) = previous
-                && channel.in_use()
-            {
-                return Ok(channel.stream(&self.base, game));
-            }
-            (catalog.mirrors.clone(), previous.map(Arc::downgrade))
-        };
-        let choices = self.source.broadcasts(&mirrors, game)?;
         let mut catalog = self.catalog.lock().unwrap();
         let previous = catalog.channels.get(&id);
         if let Some(channel) = previous
-            && (channel.in_use()
-                || old
-                    .as_ref()
-                    .is_none_or(|saved| !saved.ptr_eq(&Arc::downgrade(channel))))
+            && channel.reusable(catalog.generation)
         {
-            return Ok(channel.stream(&self.base, game));
-        }
-        if choices.is_empty() {
-            return Ok(json!([]));
+            return Ok(channel.clone());
         }
         // Preserve a cached local URL when upstream URLs need to be rediscovered.
         let key = previous
@@ -240,17 +345,24 @@ impl App {
             .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
         let channel = Arc::new(Channel {
             key,
-            engine: Playback::new(
-                Engine::new(choices, self.loader.clone()),
-                self.installed.clone(),
-            ),
+            generation: catalog.generation,
+            state: Mutex::default(),
+            changed: Condvar::new(),
         });
-        let streams = channel.stream(&self.base, game);
-        catalog.channels.insert(id, channel);
-        Ok(streams)
+        let app = self.clone();
+        let work = channel.clone();
+        let game = game.clone();
+        let mirrors = catalog.mirrors.clone();
+        thread::Builder::new()
+            .name("game-discovery".into())
+            .spawn(move || {
+                work.discover(&app, &mirrors, &game);
+            })?;
+        catalog.channels.insert(id, channel.clone());
+        Ok(channel)
     }
 
-    fn route(&self, path: &str) -> Result<Option<Reply>> {
+    fn route(self: &Arc<Self>, path: &str) -> Result<Option<Reply>> {
         static SPORTS: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"^/catalog/tv/sports(?:/([^/]+))?\.json$").unwrap());
         static LIVE: LazyLock<Regex> = LazyLock::new(|| {
@@ -266,9 +378,13 @@ impl App {
                 .map(|e| e.status())
                 .filter(|s| !s["activeSource"].is_null())
                 .collect();
+            let lookups: Vec<_> = self.catalog.lock().unwrap().channels.values().map(|c| {
+                let s = c.state.lock().unwrap();
+                json!({"firstSourceSeconds":s.first,"allSourcesSeconds":s.total,"complete":s.complete})
+            }).collect();
             return Ok(Some(json(
                 json!({"version":env!("CARGO_PKG_VERSION"),"workerPort":self.port,
-                "issues":diagnostics::snapshot(),"playback":sessions}),
+                "issues":diagnostics::snapshot(),"playback":sessions,"lookups":lookups}),
             )));
         }
         if let Some(m) = LIVE.captures(path) {
@@ -284,13 +400,16 @@ impl App {
                 return Ok(None);
             };
             let reply = match &m[2] {
-                "index.m3u8" => body("application/vnd.apple.mpegurl", channel.engine.playlist()?),
-                name => body("video/mp2t", channel.engine.segment(name)?),
+                "index.m3u8" => body("application/vnd.apple.mpegurl", channel.playlist()?),
+                name => body(
+                    "video/mp2t",
+                    channel.engine().context("Missing source")?.segment(name)?,
+                ),
             };
             return Ok(Some(reply));
         }
         if let Some(m) = SPORTS.captures(path) {
-            self.refresh()?;
+            self.refresh(true)?;
             let extra = m.get(1).map_or("", |value| value.as_str());
             let query = form_urlencoded::parse(extra.as_bytes())
                 .find_map(|(key, value)| (key == "search").then(|| value.to_lowercase()))
@@ -323,9 +442,7 @@ impl App {
         let Some(id) = event_key(raw) else {
             return Ok(None);
         };
-        if self.catalog.lock().unwrap().games.is_empty() {
-            self.refresh()?;
-        }
+        self.refresh(false)?;
         let event = self
             .catalog
             .lock()
@@ -336,20 +453,30 @@ impl App {
             .cloned();
         match kind {
             "poster" => Ok(event.map(|game| body("image/svg+xml", poster(&game)))),
-            "/meta/tv" => Ok(Some(json(
-                json!({"meta":event.map(|g|meta(&g,&self.base))}),
-            ))),
+            "/meta/tv" => {
+                if let Some(game) = &event
+                    && game.live
+                    && !game.premium
+                {
+                    let _ = self.prepare(game);
+                }
+                Ok(Some(json(
+                    json!({"meta":event.map(|g|meta(&g,&self.base))}),
+                )))
+            }
             _ => {
                 let streams = match event {
-                    Some(game) => self.streams(&game)?,
-                    None => json!([]),
+                    Some(game) if !game.premium => {
+                        self.prepare(&game)?.stream(&self.base, &game)?
+                    }
+                    _ => json!([]),
                 };
                 Ok(Some(json(json!({"streams":streams}))))
             }
         }
     }
 
-    fn handle(&self, request: Request, wake: &mpsc::SyncSender<()>) {
+    fn handle(self: &Arc<Self>, request: Request, wake: &mpsc::SyncSender<()>) {
         let path = request.url().split('?').next().unwrap_or_default();
         let mut response = match request.method() {
             Method::Get | Method::Head => match self.route(path) {
@@ -406,6 +533,7 @@ impl Server {
             port,
             base: format!("http://127.0.0.1:{port}"),
             catalog: Mutex::default(),
+            refresh_gate: Mutex::default(),
         };
         Ok(Self {
             listener: Arc::new(listener),

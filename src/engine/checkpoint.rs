@@ -61,7 +61,7 @@ struct SavedClip {
 struct Snapshot<T> {
     schema: u32,
     state: T,
-    backups: Vec<Vec<provider::Backup>>,
+    backups: Vec<VecDeque<provider::Backup>>,
     transferred: u64,
     retired: HashMap<String, (String, SystemTime)>,
     cache: HashMap<String, SavedClip>,
@@ -109,20 +109,17 @@ impl Blobs {
 
 impl Engine {
     pub(crate) fn checkpoint(&self) -> Result<Vec<u8>> {
-        let backups = self
-            .backups
-            .iter()
-            .map(|b| {
-                let remaining = b.try_lock().map_err(|_| anyhow::anyhow!("mirror in use"))?;
-                Ok(remaining.as_slice().to_vec())
-            })
-            .collect::<Result<_>>()?;
+        let reload = self
+            .reload
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("reload in use"))?;
         let state = self.state.lock().unwrap();
+        drop(reload);
         let mut blobs = Blobs::default();
         let snapshot = Snapshot {
             schema: SCHEMA,
             state: &*state,
-            backups,
+            backups: state.peers.iter().map(|p| p.backups.clone()).collect(),
             transferred: self.buffer.transferred.load(Ordering::Relaxed),
             retired: state
                 .retired
@@ -171,6 +168,9 @@ impl Engine {
             snapshot.backups.len() == state.peers.len(),
             "missing mirror state"
         );
+        for (peer, backups) in state.peers.iter_mut().zip(snapshot.backups) {
+            peer.backups = backups;
+        }
         for index in [state.active, state.preferred].into_iter().flatten() {
             ensure!(index < state.peers.len(), "invalid feed index");
         }
@@ -225,11 +225,6 @@ impl Engine {
             reload: Mutex::new(()),
             aligning: Arc::default(),
             buffer,
-            backups: snapshot
-                .backups
-                .into_iter()
-                .map(|b| Mutex::new(b.into_iter()))
-                .collect(),
         }))
     }
 }

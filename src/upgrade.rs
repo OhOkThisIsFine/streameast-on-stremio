@@ -71,6 +71,7 @@ enum Backend {
 
 #[derive(Default)]
 struct Progress {
+    discovering: bool,
     requests: usize,
     revision: u64,
     updating: bool,
@@ -92,6 +93,21 @@ pub(crate) struct Playback {
 }
 
 impl Playback {
+    // A transfer must include the full set of backups. Hold off on moving
+    // a provisional engine until its discovery task has attached them.
+    pub fn preview(engine: Arc<Engine>, installed: Option<(PathBuf, String)>) -> Arc<Self> {
+        let playback = Self::new(engine, installed);
+        playback.current.lock().unwrap().progress.discovering = true;
+        playback
+    }
+
+    pub fn finish_discovery(&self, sources: Vec<crate::provider::Broadcast>) {
+        if let Backend::Local(engine) = &*self.engine() {
+            engine.merge_sources(sources);
+        }
+        self.current.lock().unwrap().progress.discovering = false;
+    }
+
     pub fn new(engine: Arc<Engine>, installed: Option<(PathBuf, String)>) -> Arc<Self> {
         let (root, release) = installed.unzip();
         Arc::new(Self {
@@ -195,6 +211,9 @@ impl Playback {
     fn schedule(self: &Arc<Self>, root: &Path, key: String) {
         {
             let mut current = self.current.lock().unwrap();
+            if current.progress.discovering {
+                return;
+            }
             if current.progress.updating {
                 // A playlist is commonly followed immediately by a segment.
                 // Coalesce requests during startup into one fresh attempt so

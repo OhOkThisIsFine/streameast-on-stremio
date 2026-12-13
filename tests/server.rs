@@ -12,13 +12,15 @@ use std::{
     io::{BufRead, BufReader},
     process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
 };
 use streameast::{
     buffer::Loader,
+    catalog::SOCKET_TIMEOUT,
     provider::Broadcast,
     schedule::Event,
     server::{Server, Source},
@@ -33,6 +35,8 @@ const PATH: &str = "/stream/tv/streameast%3Anba%3Afinals-1.json";
 struct Fixture {
     hidden: AtomicBool,
     offline: AtomicBool,
+    empty: AtomicBool,
+    gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     lookups: AtomicUsize,
     reads: AtomicUsize,
 }
@@ -65,11 +69,35 @@ impl Source for Fixture {
             "/nba/finals-1/" | "/nba/game-2/" | "/ufc/main/" | "/mlb/game-2/"
         ));
         self.lookups.fetch_add(1, Ordering::Relaxed);
+        if self.empty.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
         Ok(vec![Broadcast {
             name: "Main".into(),
             url: INDEX.into(),
             backups: vec![],
         }])
+    }
+
+    fn progressive(
+        &self,
+        mirrors: &[String],
+        game: &Event,
+        ready: &(dyn Fn(Broadcast) + Sync),
+    ) -> Result<Vec<Broadcast>> {
+        let mut choices = self.broadcasts(mirrors, game)?;
+        let gate = self.gate.lock().unwrap().take();
+        if let Some((started, finish)) = gate {
+            ready(choices[0].clone());
+            started.send(())?;
+            finish.recv_timeout(SOCKET_TIMEOUT)?;
+            choices.push(Broadcast {
+                name: "Backup".into(),
+                url: format!("{ORIGIN}/backup.m3u8"),
+                backups: vec![],
+            });
+        }
+        Ok(choices)
     }
 }
 
@@ -187,7 +215,65 @@ fn catalog_search_escaped_poster_and_one_live_choice() {
     assert!(poster.text().unwrap().contains("A &amp; B"));
     let stream = local.selection();
     assert_eq!(stream, local.selection());
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
     assert_eq!(local.fixture.reads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn ufc_card_and_playback_do_not_wait_for_the_last_mirror() {
+    let local = Local::start();
+    let (started, seen) = mpsc::channel();
+    let (finish, wait) = mpsc::channel();
+    *local.fixture.gate.lock().unwrap() = Some((started, wait));
+    local.json("/catalog/tv/sports.json");
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 0);
+    local.json("/meta/tv/streameast:ufc:main.json");
+    seen.recv_timeout(SOCKET_TIMEOUT).unwrap();
+    let stream = || local.json("/stream/tv/streameast:ufc:main.json")["streams"][0].clone();
+    let link = stream();
+    assert_eq!(link["name"], "Watch Live");
+    assert_eq!(stream(), link);
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
+    assert_eq!(local.fixture.reads.load(Ordering::Relaxed), 0);
+    let path = link["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(&local.base)
+        .unwrap();
+    let page = local.get(path).error_for_status().unwrap().text().unwrap();
+    let clip = path.replace("index.m3u8", page.lines().last().unwrap());
+    assert_eq!(local.get(&clip).bytes().unwrap(), segment());
+    let report = local.json("/diagnostics.json");
+    assert_eq!(report["lookups"][0]["complete"], false);
+    assert_eq!(report["playback"][0]["sourceCount"], 1);
+    finish.send(()).unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        let status = local.json("/diagnostics.json");
+        if status["playback"][0]["sourceCount"] == 2 {
+            assert_eq!(status["playback"][0]["activeSource"], 1);
+            assert_eq!(status["playback"][0]["emergencySwitches"], 0);
+            break;
+        }
+        assert!(start.elapsed() < SOCKET_TIMEOUT);
+    }
+    assert_eq!(local.get(&clip).bytes().unwrap(), segment());
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn live_card_requires_a_supported_source_and_refreshes_unplayed_links() {
+    let local = Local::start();
+    local.fixture.empty.store(true, Ordering::Relaxed);
+    assert_eq!(local.json(PATH)["streams"], serde_json::json!([]));
+    local.fixture.empty.store(false, Ordering::Relaxed);
+    local.json("/catalog/tv/sports.json");
+    let key = local.selection();
+    assert_eq!(local.selection(), key);
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 2);
+    local.json("/catalog/tv/sports.json");
+    assert_eq!(local.selection(), key);
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 3);
 }
 
 #[test]
