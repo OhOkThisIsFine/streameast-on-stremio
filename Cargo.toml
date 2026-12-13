@@ -1,6 +1,6 @@
 [package]
 name = "streameast"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2024"
 publish = false
 default-run = "streameast"
@@ -21,6 +21,7 @@ required-features = ["desktop"]
 
 [dependencies]
 anyhow = "1"
+bytes = "1"
 chrono = "0.4"
 flate2 = "1"
 html-escape = "0.2"

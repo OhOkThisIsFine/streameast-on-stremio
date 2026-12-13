@@ -5,6 +5,7 @@ use crate::{diagnostics, media};
 #[cfg(feature = "desktop")]
 use anyhow::ensure;
 use anyhow::{Result, bail};
+use bytes::Bytes;
 #[cfg(feature = "desktop")]
 use std::io::Read;
 use std::{
@@ -100,7 +101,7 @@ impl std::error::Error for SampleSize {}
 
 #[derive(Clone)]
 pub struct Clip {
-    pub bytes: Arc<Vec<u8>>,
+    pub bytes: Bytes,
     pub url: String,
     pub elapsed: f64,
 }
@@ -191,7 +192,7 @@ impl Buffer {
                 })
                 .map(|bytes| Clip {
                     url,
-                    bytes: Arc::new(bytes),
+                    bytes: bytes.into(),
                     elapsed: began.elapsed().as_secs_f64(),
                 });
             Job::finish(&slot, result);
@@ -290,7 +291,7 @@ mod tests {
         assert_eq!(clip.url, "other");
         assert_eq!(rx.recv_timeout(SOCKET_TIMEOUT).unwrap(), "cancelled");
         let reused = buffer.fetch("slow", None, SOCKET_TIMEOUT).unwrap();
-        assert!(Arc::ptr_eq(&reused.bytes, &clip.bytes));
+        assert_eq!(reused.bytes.as_ptr(), clip.bytes.as_ptr());
         assert_eq!(mock.0.load(Ordering::Relaxed), 2);
     }
     #[test]

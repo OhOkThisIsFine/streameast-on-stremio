@@ -210,7 +210,10 @@ fn play(port: u16) -> Result<()> {
         "missing induced outage"
     );
     ensure!(
-        playback["lastHandoffGapSeconds"].is_number() && playback["unknownSegments"] == 0,
+        playback["lastHandoffReason"] == "liveEdge"
+            && playback["lastHandoffGapSeconds"].is_number()
+            && playback["lastHandoffShortfallSeconds"].is_number()
+            && playback["unknownSegments"] == 0,
         "incomplete handoff"
     );
     Ok(())

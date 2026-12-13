@@ -21,12 +21,17 @@ struct Feeds {
     backup: AtomicU64,
     resets: AtomicBool,
     fail: AtomicBool,
+    missing_clip: AtomicBool,
     backup_clips: AtomicU64,
     backup_pages: AtomicU64,
+    on_backup_clip: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl Loader for Feeds {
     fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
         let primary = url.contains("/a/");
+        if primary && url.ends_with("/101.ts") && self.missing_clip.load(Ordering::Relaxed) {
+            bail!("segment advertised before it is ready")
+        }
         if primary && self.fail.load(Ordering::Relaxed) {
             bail!("primary failed")
         }
@@ -47,6 +52,9 @@ impl Loader for Feeds {
         }
         if !primary {
             self.backup_clips.fetch_add(1, Ordering::Relaxed);
+            if let Some(f) = self.on_backup_clip.lock().unwrap().take() {
+                f();
+            }
         }
         let n: i64 = url
             .rsplit('/')
@@ -69,8 +77,10 @@ fn playing() -> (Arc<Feeds>, Arc<Engine>) {
         backup: 100.into(),
         resets: false.into(),
         fail: false.into(),
+        missing_clip: false.into(),
         backup_clips: 0.into(),
         backup_pages: 0.into(),
+        on_backup_clip: Mutex::default(),
     });
     let sources = [PRIMARY, SECONDARY].map(|url| Broadcast {
         name: url.into(),
@@ -96,6 +106,126 @@ fn late(engine: &Engine, remaining: f64) {
     s.peers[0].advanced = Some(Instant::now() - interval(TARGET * 1.5));
     s.play_until = Some(Instant::now() + interval(remaining));
 }
+#[test]
+fn unmodified_segments_share_storage_and_retiming_preserves_the_original() {
+    let data = Bytes::from(packet(TICKS));
+    assert_eq!(shifted(&data, 0).0.as_ptr(), data.as_ptr());
+    let (adjusted, shift) = shifted(&data, TICKS);
+    assert_eq!(shift, TICKS);
+    assert_eq!(timing::first_video(&adjusted), Some(2 * TICKS));
+    assert_eq!(timing::first_video(&data), Some(TICKS));
+}
+
+#[test]
+fn retry_unavailable_successor_while_buffered() {
+    let (feeds, e) = playing();
+    feeds.edge.store(101, Ordering::Relaxed);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    let original = e.state.lock().unwrap().view.as_ref().unwrap().body.clone();
+    let retry = e.playlist().unwrap();
+    assert_eq!(e.status()["activeSource"], 1);
+    assert_eq!(retry, original);
+    assert_eq!(e.status()["deferredSwitches"], 1);
+    assert_eq!(feeds.backup_clips.load(Ordering::Relaxed), 0);
+    feeds.missing_clip.store(false, Ordering::Relaxed);
+    let page = e.playlist().unwrap();
+    let next = e.segment(page.lines().last().unwrap()).unwrap();
+    assert_eq!(timing::first_video(&next), Some(101 * TICKS));
+    assert_eq!(e.status()["emergencySwitches"], 0);
+}
+
+#[test]
+fn missing_successor_still_switches_when_buffer_is_depleted() {
+    let (feeds, e) = playing();
+    feeds.edge.store(101, Ordering::Relaxed);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    late(&e, 0.0);
+    e.state.lock().unwrap().play_until = Some(Instant::now() - interval(DURATION));
+    let page = e.playlist().unwrap();
+    assert!(page.contains("#EXT-X-DISCONTINUITY\n"));
+    assert_eq!(e.status()["emergencySwitches"], 1);
+    e.segment(page.lines().find(|line| line.ends_with(".ts")).unwrap())
+        .unwrap();
+    let report = e.status();
+    assert_eq!(report["lastHandoffReason"], "liveEdge");
+    assert!(report["lastHandoffShortfallSeconds"].as_f64().unwrap() >= DURATION);
+}
+
+#[test]
+fn advancing_during_backup_validation_cancels_the_stale_cut() {
+    let (feeds, e) = playing();
+    feeds.edge.store(101, Ordering::Relaxed);
+    e.playlist().unwrap();
+    let view = e.state.lock().unwrap().view.clone().unwrap();
+    let player = e.clone();
+    let name = view.edge().name.clone();
+    *feeds.on_backup_clip.lock().unwrap() = Some(Box::new(move || {
+        player.segment(&name).unwrap();
+    }));
+    let result = e.handoff(0, &view, "playlist").unwrap();
+    assert_eq!(result, view.body);
+    assert_eq!(e.state.lock().unwrap().last, view.edge().name);
+    assert_eq!(e.status()["activeSource"], 1);
+    assert_eq!(e.status()["emergencySwitches"], 0);
+}
+
+#[test]
+fn aligned_backup_several_segments_behind_must_catch_up_before_cut() {
+    let (feeds, e) = playing();
+    let view = {
+        let mut s = e.state.lock().unwrap();
+        let view = s.view.clone().unwrap();
+        let main = &view.window.segments[view.window.segments.len() - 3];
+        let other = s.peers[1].raw.as_ref().unwrap().edge();
+        let p = packet(98 * TICKS);
+        s.peers[1].evidence = Some(alignment::identify(main, &p, other, &p));
+        view
+    };
+    assert!(e.handoff(0, &view, "stalled").is_err());
+    assert_eq!(feeds.backup_clips.load(Ordering::Relaxed), 0);
+    assert_eq!(e.status()["skippedRepeatWindows"], 1);
+    feeds.backup.store(103, Ordering::Relaxed);
+    let page = e.handoff(0, &view, "stalled").unwrap();
+    let name = page.lines().find(|l| l.ends_with(".ts")).unwrap();
+    assert!(e.state.lock().unwrap().view.as_ref().unwrap().links[name].ends_with("/103.ts"));
+}
+
+#[test]
+fn dated_window_rejects_replay_and_uses_first_available_after_a_gap() {
+    let mut next = successor(&Segment {
+        name: "last".into(),
+        duration: 4.0,
+        clock: Some(100.0),
+        sequence: Some(800),
+        discontinuity: 0,
+    });
+    let alternate = Window {
+        segments: (0..6)
+            .map(|i| Segment {
+                clock: Some(80.0 + 4.0 * i as f64),
+                sequence: Some(i),
+                ..next.clone()
+            })
+            .collect(),
+        target: 4.0,
+        live: true,
+    };
+    // The last segment ends at 104. The unrelated sequence numbers do not help.
+    for (clock, index) in [
+        (108.0, None),
+        (104.0, None),
+        (103.0, Some(5)),
+        (96.0, Some(4)),
+        (72.0, Some(0)),
+    ] {
+        next.clock = Some(clock);
+        assert_eq!(
+            cut_position(&next, None, &alternate, 0.0).and_then(|s| s.sequence),
+            index
+        );
+    }
+}
+
 #[test]
 fn ufc_unchanged_window_while_buffered_does_not_force_a_replay() {
     // Reproduction with the observed 5s target and four 4.004s deliveries.
@@ -125,7 +255,7 @@ fn depleted_buffer_switches_and_does_not_recycle_the_previous_window() {
     assert_eq!(first, e.segment(name).unwrap());
     assert!((1..=2).contains(&feeds.backup_clips.load(Ordering::Relaxed))); // first plus optional lookahead
     let view = e.state.lock().unwrap().view.clone().unwrap();
-    assert!(e.handoff(1, &view).is_err());
+    assert!(e.handoff(1, &view, "stalled").is_err());
     assert_eq!(e.status()["skippedRepeatWindows"], 1);
 }
 #[test]
@@ -147,6 +277,12 @@ fn recent_verified_successor_can_rescue_a_failed_playlist_without_another_lookup
     assert!(!page.contains("#EXT-X-DISCONTINUITY\n"));
     assert_eq!(feeds.backup_pages.load(Ordering::Relaxed), reads);
     assert_eq!(e.status()["seamlessSwitches"], 1);
+    assert!(e.status()["lastHandoffShortfallSeconds"].is_null());
+    e.segment(page.lines().last().unwrap()).unwrap();
+    let report = e.status();
+    assert_eq!(report["lastHandoffReason"], "playlist");
+    assert_eq!(report["lastHandoffShortfallSeconds"], 0.0);
+    assert!(report["estimatedBufferSeconds"].as_f64().unwrap() > DURATION);
 }
 #[test]
 fn a_transient_reload_error_preserves_buffered_video() {

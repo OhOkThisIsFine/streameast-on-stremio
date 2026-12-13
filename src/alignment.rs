@@ -16,36 +16,29 @@ pub struct Evidence {
     pub offset: f64,
 }
 
+/// Keep the projection even when it falls outside the current sliding window.
+pub(crate) enum Position {
+    Clock(f64),
+    Sequence(i128),
+}
+
 impl Evidence {
     pub fn verified(&self) -> bool {
         matches!(self.kind, "identical" | "synchronized")
     }
 
-    /// Unverified content cannot replace a segment. A delayed copy can guide
-    /// the position of an explicit discontinuity if its overlap was measured.
-    pub fn locate<'a>(
-        &self,
-        segment: &Segment,
-        window: &'a Window,
-        emergency: bool,
-    ) -> Option<&'a Segment> {
+    pub(crate) fn project(&self, segment: &Segment, emergency: bool) -> Option<Position> {
         let (a, b) = (&self.primary, &self.alternate);
         if !(self.verified() || emergency && self.kind == "delayed")
             || segment.discontinuity != a.discontinuity
         {
             return None;
         }
-        let candidate = match (a.clock, b.clock, segment.clock) {
+        match (a.clock, b.clock, segment.clock) {
             (Some(first), Some(second), Some(clock)) => {
-                let when = second + (clock - first) - self.offset;
-                let other = window.at(when + segment.duration / 2.0)?;
-                // Program dates in the observed playlists have millisecond precision.
-                if !emergency && ((other.clock? - when) * 1000.0).round_ties_even() != 0.0 {
-                    return None;
-                }
-                other
+                Some(Position::Clock(second + (clock - first) - self.offset))
             }
-            (Some(_), Some(_), None) if !emergency => return None,
+            (Some(_), Some(_), None) if !emergency => None,
             _ => {
                 if a.duration != b.duration || segment.duration != a.duration {
                     return None;
@@ -58,6 +51,29 @@ impl Evidence {
                 let seq = i128::from(b.sequence?) + i128::from(segment.sequence?)
                     - i128::from(a.sequence?)
                     - i128::from(shift);
+                Some(Position::Sequence(seq))
+            }
+        }
+    }
+
+    /// Unverified content cannot replace a segment. A delayed copy can guide
+    /// the position of an explicit discontinuity if its overlap was measured.
+    pub fn locate<'a>(
+        &self,
+        segment: &Segment,
+        window: &'a Window,
+        emergency: bool,
+    ) -> Option<&'a Segment> {
+        let candidate = match self.project(segment, emergency)? {
+            Position::Clock(when) => {
+                let other = window.at(when + segment.duration / 2.0)?;
+                // Program dates in the observed playlists have millisecond precision.
+                if !emergency && ((other.clock? - when) * 1000.0).round_ties_even() != 0.0 {
+                    return None;
+                }
+                other
+            }
+            Position::Sequence(seq) => {
                 let number = u64::try_from(seq).ok()?;
                 window
                     .segments
@@ -65,7 +81,7 @@ impl Evidence {
                     .find(|s| s.sequence == Some(number))?
             }
         };
-        (candidate.discontinuity == b.discontinuity
+        (candidate.discontinuity == self.alternate.discontinuity
             && (emergency || candidate.duration == segment.duration))
             .then_some(candidate)
     }

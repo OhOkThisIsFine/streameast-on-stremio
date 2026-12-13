@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 use crate::{
-    alignment::{self, Evidence},
+    alignment::{self, Evidence, Position},
     buffer::{Buffer, Clip, Loader, SampleSize},
     catalog::SOCKET_TIMEOUT,
     handoff::Switch,
@@ -14,6 +14,7 @@ use crate::{
     view::{Loaded, View, interval},
 };
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -101,6 +102,8 @@ struct Counters {
     resets: u64,
     longest: f64,
     gap: Option<f64>,
+    shortfall: Option<f64>,
+    cause: Option<&'static str>,
 }
 #[derive(Default)]
 struct State {
@@ -140,14 +143,16 @@ impl Plan {
     }
 }
 
-fn shifted(data: &[u8], offset: i64) -> (Vec<u8>, i64) {
+fn shifted(data: &Bytes, offset: i64) -> (Bytes, i64) {
+    if offset == 0 {
+        return (data.clone(), 0);
+    }
     let mut output = data.to_vec();
-    let applied = if offset != 0 && timing::translate(&mut output, offset) {
-        offset
+    if timing::translate(&mut output, offset) {
+        (output.into(), offset)
     } else {
-        0
-    };
-    (output, applied)
+        (data.clone(), 0)
+    }
 }
 fn delta(expected: i64, raw: i64) -> i64 {
     let half = (timing::MASK + 1) / 2;
@@ -160,7 +165,7 @@ impl State {
             t.saturating_duration_since(Instant::now()).as_secs_f64()
         })
     }
-    fn can_retry(&self, current: usize, target: f64) -> bool {
+    fn can_retry(&self, current: usize, target: f64, retry: Duration) -> bool {
         // Reserve the HLS half-target reload interval and the measured cost of
         // checking the current feed and acquiring an alternate segment.
         let primary = &self.peers[current];
@@ -172,7 +177,22 @@ impl State {
             .map(|(_, p)| p.latency + p.transfer.max(primary.transfer))
             .min_by(f64::total_cmp)
             .unwrap_or(primary.transfer);
-        self.runway() > target / 2.0 + primary.latency + replacement
+        self.runway() > target / 2.0 + primary.latency + retry.as_secs_f64() + replacement
+    }
+    fn defer_error(&mut self, current: usize, target: f64, retry: Duration) -> bool {
+        if self.peers.len() > 1
+            && !self.pending
+            && self.can_retry(current, target, retry)
+            && !self
+                .peers
+                .iter()
+                .enumerate()
+                .any(|(i, p)| i != current && p.healthy() && p.verified())
+        {
+            self.counters.deferred += 1;
+            return true;
+        }
+        false
     }
     fn plan(&self, segment: &Segment, url: &str, target: f64) -> Plan {
         let current = self.active.expect("published playlist");
@@ -268,7 +288,7 @@ impl State {
         self.view = Some(view);
         body
     }
-    fn deliver(&mut self, item: &Segment, view: &View, clip: &Clip) -> Vec<u8> {
+    fn deliver(&mut self, item: &Segment, view: &View, clip: &Clip) -> Bytes {
         let now = Instant::now();
         let follows = view.window.following(&self.last) == Some(item);
         let pts = timing::first_video(&clip.bytes);
@@ -303,13 +323,20 @@ impl State {
             self.counters.longest = self.counters.longest.max(gap);
             if self.awaiting_cut {
                 self.counters.gap = Some(gap);
+                self.counters.shortfall = self
+                    .play_until
+                    .map(|until| now.saturating_duration_since(until).as_secs_f64());
             }
         }
+        let continuous =
+            follows || self.awaiting_cut && self.splice.as_ref().is_some_and(|sw| sw.seamless);
         self.awaiting_cut = false;
-        let runway = if follows { self.runway() } else { 0.0 };
-        self.play_until = now.checked_add(interval(
-            (runway + item.duration).min(view.window.duration()),
-        ));
+        let runway = if continuous { self.runway() } else { 0.0 };
+        let duration = self
+            .active
+            .and_then(|i| self.peers[i].raw.as_ref())
+            .map_or_else(|| view.window.duration(), |v| v.window.duration());
+        self.play_until = now.checked_add(interval((runway + item.duration).min(duration)));
         self.last_delivery = Some(now);
         self.last_access = Some(now);
         self.last.clone_from(&item.name);
@@ -332,7 +359,7 @@ impl State {
     }
 }
 
-type ProbeReference = (View, Segment, Option<Arc<Vec<u8>>>);
+type ProbeReference = (View, Segment, Option<Bytes>);
 
 pub struct Engine {
     state: Mutex<State>,
@@ -395,6 +422,7 @@ impl Engine {
             "seamlessSwitches":c.seamless,"skippedRepeatWindows":c.repeats,
             "lastDeliverySecondsAgo":s.last_delivery.map(|t|t.elapsed().as_secs_f64()),
             "longestDeliveryGapSeconds":c.longest,"lastHandoffGapSeconds":c.gap,
+            "lastHandoffShortfallSeconds":c.shortfall,"lastHandoffReason":c.cause,
             "playlistRegressions":c.rollbacks,"liveEdgeErrors":c.errors,"unknownSegments":c.missed,
             "stalledPlaylists":c.stalls,"deferredSwitches":c.deferred,"timestampCorrections":c.resets,
             "estimatedBufferSeconds":s.runway(),
@@ -527,7 +555,7 @@ impl Engine {
             return self.startup();
         };
         let previous = old.context("no initial view")?;
-        if pending && let Ok(body) = self.handoff(i, &previous) {
+        if pending && let Ok(body) = self.handoff(i, &previous, "segment") {
             return Ok(body);
         }
         self.probe(None);
@@ -579,22 +607,15 @@ impl Engine {
         let next = match updated {
             Ok(view) => view,
             Err(err) => {
+                if self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .defer_error(i, previous.window.target, Duration::ZERO)
                 {
-                    let mut s = self.state.lock().unwrap();
-                    if s.peers.len() > 1
-                        && !s.pending
-                        && s.can_retry(i, previous.window.target)
-                        && !s
-                            .peers
-                            .iter()
-                            .enumerate()
-                            .any(|(other, p)| other != i && p.healthy() && p.verified())
-                    {
-                        s.counters.deferred += 1;
-                        return Ok(previous.body);
-                    }
+                    return Ok(previous.body);
                 }
-                if let Ok(body) = self.handoff(i, &previous) {
+                if let Ok(body) = self.handoff(i, &previous, "playlist") {
                     return Ok(body);
                 }
                 let Some(view) = self.mirror(i, None) else {
@@ -616,7 +637,9 @@ impl Engine {
             let mut cut = warning;
             if warning {
                 s.counters.stalls += 1;
-                if s.can_retry(i, next.window.target) || next.window.following(&s.last).is_some() {
+                if s.can_retry(i, next.window.target, Duration::ZERO)
+                    || next.window.following(&s.last).is_some()
+                {
                     s.counters.deferred += 1;
                     cut = false;
                 }
@@ -634,14 +657,20 @@ impl Engine {
             };
             (cut, plan)
         };
-        if stalled && let Ok(body) = self.handoff(i, &previous) {
+        if stalled && let Ok(body) = self.handoff(i, &previous, "stalled") {
             return Ok(body);
         }
         if let Some(plan) = plan
             && plan.fetch(&self.buffer).is_err()
         {
-            self.state.lock().unwrap().counters.errors += 1;
-            if let Ok(body) = self.handoff(i, &previous) {
+            // A segment can be advertised before its media is available. Recheck
+            // the remaining buffer after the failed read, including a retry budget.
+            let defer = {
+                let mut s = self.state.lock().unwrap();
+                s.counters.errors += 1;
+                s.defer_error(i, next.window.target, plan.timeout)
+            };
+            if !defer && let Ok(body) = self.handoff(i, &previous, "liveEdge") {
                 return Ok(body);
             }
             // Keep the last good page when the successor isn't playable yet.
@@ -659,7 +688,7 @@ impl Engine {
         }
         Ok(s.publish(next))
     }
-    pub fn segment(self: &Arc<Self>, name: &str) -> Result<Vec<u8>> {
+    pub fn segment(self: &Arc<Self>, name: &str) -> Result<Bytes> {
         let (i, view, item, plan) = {
             let mut s = self.state.lock().unwrap();
             s.prune();
@@ -886,7 +915,7 @@ impl Engine {
         });
     }
 
-    fn handoff(&self, from: usize, old: &View) -> Result<String> {
+    fn handoff(&self, from: usize, old: &View, cause: &'static str) -> Result<String> {
         let mut order: Vec<usize>;
         let mut ready = HashMap::new();
         {
@@ -936,7 +965,7 @@ impl Engine {
                 let Some(result) = ready.remove(&j) else {
                     continue;
                 };
-                let (fresh, proof, last, next_pts, shift, floor, runway) = {
+                let (fresh, proof, last, next_pts, shift, floor, runway, revision) = {
                     let mut s = self.state.lock().unwrap();
                     if let Some(result) = result {
                         let Ok(loaded) = result else {
@@ -973,6 +1002,7 @@ impl Engine {
                         s.shift,
                         s.peers[j].departed,
                         s.runway(),
+                        (s.generation, s.counters.delivered),
                     )
                 };
                 let anchor = last.as_ref().unwrap_or_else(|| old.edge());
@@ -982,9 +1012,16 @@ impl Engine {
                     .and_then(|e| e.locate(&after, &fresh.window, false));
                 let mut seamless =
                     start.is_some() && last.as_ref() == Some(old.edge()) && next_pts.is_some();
-                start = start
-                    .or_else(|| proof.as_ref()?.locate(&after, &fresh.window, true))
-                    .or_else(|| cut_position(last.as_ref()?, &fresh.window, runway));
+                start = start.or_else(|| proof.as_ref()?.locate(&after, &fresh.window, true));
+                if start.is_none() && last.is_some() {
+                    start = cut_position(&after, proof.as_ref(), &fresh.window, runway);
+                    if start.is_none() {
+                        // Passing None to Switch::new would start from an older
+                        // part of the window, concealing a replay behind new PTS.
+                        self.state.lock().unwrap().counters.repeats += 1;
+                        continue;
+                    }
+                }
                 if let Some(n) = floor
                     && start.and_then(|s| s.sequence) <= Some(n)
                 {
@@ -1013,12 +1050,19 @@ impl Engine {
                     continue;
                 };
                 let mut s = self.state.lock().unwrap();
+                // A segment could finish while we validated the replacement.
+                // Its successor and decoder timestamp must be planned again.
+                if revision != (s.generation, s.counters.delivered) {
+                    return Ok(old.body.clone());
+                }
                 s.peers[from].departed = s.peers[from].raw.as_ref().and_then(|v| v.edge().sequence);
                 s.peers[j].departed = None;
                 s.active = Some(j);
                 s.splice = Some(switch);
                 s.awaiting_cut = s.last_delivery.is_some();
-                s.play_until = None;
+                s.counters.cause = Some(cause);
+                s.counters.shortfall = None;
+                s.counters.gap = None;
                 s.last.clear();
                 s.pending = false;
                 s.preferred = None;
@@ -1051,16 +1095,58 @@ fn successor(anchor: &Segment) -> Segment {
     }
 }
 
-fn cut_position<'a>(last: &Segment, window: &'a Window, remaining: f64) -> Option<&'a Segment> {
-    if let Some(when) = last.clock
-        && let Some(item) = window.at(when + last.duration)
-    {
-        return Some(item);
+fn cut_position<'a>(
+    after: &Segment,
+    proof: Option<&Evidence>,
+    window: &'a Window,
+    remaining: f64,
+) -> Option<&'a Segment> {
+    let projected = proof
+        .filter(|e| {
+            window
+                .segments
+                .last()
+                .is_some_and(|s| s.discontinuity == e.alternate.discontinuity)
+        })
+        .and_then(|e| e.project(after, true));
+    let when = match projected {
+        Some(Position::Sequence(n)) if window.segments.iter().all(|s| s.sequence.is_some()) => {
+            // Only compare sequence numbers in a measured correspondence.
+            return window
+                .segments
+                .iter()
+                .find(|s| s.sequence.is_some_and(|seq| i128::from(seq) >= n));
+        }
+        Some(Position::Clock(t)) => Some(t),
+        _ => after.clock,
+    };
+    if let Some(when) = when {
+        if window.segments.iter().all(|s| s.clock.is_some())
+            && window
+                .segments
+                .windows(2)
+                .all(|pair| pair[0].clock < pair[1].clock)
+        {
+            // Keep a segment that spans the boundary, or the first available
+            // one after a gap. If the whole window is old, skip this feed.
+            return window.segments.iter().find(|s| {
+                s.clock
+                    .is_some_and(|start| ((start + s.duration - when) * 1000.0).round() > 0.0)
+            });
+        }
+        if let Some(item) = window.at(when) {
+            return Some(item);
+        }
     }
     let needed = window.target.max(3.0 * window.target - remaining);
     let mut offered = 0.0;
-    window.segments.iter().rev().find(|s| {
-        offered += s.duration;
-        offered >= needed
-    })
+    window
+        .segments
+        .iter()
+        .rev()
+        .find(|s| {
+            offered += s.duration;
+            offered >= needed
+        })
+        .or_else(|| window.segments.first())
 }

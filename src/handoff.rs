@@ -22,7 +22,7 @@ fn initial(window: &Window) -> Option<&Segment> {
 #[derive(Clone, Debug)]
 pub struct Switch {
     start: u64,
-    seamless: bool,
+    pub(crate) seamless: bool,
     offset: i128,
     discontinuity: i128,
     target: f64,

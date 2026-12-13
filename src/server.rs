@@ -9,6 +9,7 @@ use crate::{
     schedule::Event,
 };
 use anyhow::{Context, Result, anyhow};
+use bytes::Bytes;
 use chrono::{DateTime, Local};
 use html_escape::encode_text;
 use regex::Regex;
@@ -152,14 +153,20 @@ struct App {
     port: u16,
 }
 
-type Reply = Response<Cursor<Vec<u8>>>;
+type Reply = Response<Cursor<Bytes>>;
 
 fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name, value).expect("static HTTP header")
 }
 
-fn body(mime: &str, data: impl Into<Vec<u8>>) -> Reply {
-    Response::from_data(data).with_header(header("Content-Type", mime))
+fn body(mime: &str, data: impl Into<Bytes>) -> Reply {
+    let data = data.into();
+    let length = data.len();
+    Response::empty(200)
+        .with_data(Cursor::new(data), Some(length))
+        // Every body has a known size, including media larger than tiny_http's chunking threshold.
+        .with_chunked_threshold(usize::MAX)
+        .with_header(header("Content-Type", mime))
 }
 
 fn json(data: Value) -> Reply {
@@ -344,8 +351,8 @@ impl App {
                 Ok(None) => json(json!({"error":"Not found"})).with_status_code(404),
                 Err(_) => json(json!({"error":"Source unavailable"})).with_status_code(502),
             },
-            Method::Options => Response::from_data(Vec::new())
-                .with_status_code(204)
+            Method::Options => Response::empty(204)
+                .with_data(Cursor::new(Bytes::new()), Some(0))
                 .with_header(header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS"))
                 .with_header(header("Access-Control-Allow-Headers", "*")),
             _ => json(json!({"error":"Method not allowed"})).with_status_code(405),

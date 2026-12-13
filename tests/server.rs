@@ -73,10 +73,11 @@ impl Source for Fixture {
     }
 }
 
-fn packet() -> Vec<u8> {
-    let mut data = vec![0; 188];
+fn segment() -> Vec<u8> {
+    let mut data = [0; 188];
     data[0] = 0x47;
-    data
+    // Cross tiny_http's default 32 KiB threshold with whole transport packets.
+    data.repeat(32768 / data.len() + 1)
 }
 
 impl Loader for Fixture {
@@ -84,7 +85,7 @@ impl Loader for Fixture {
         self.reads.fetch_add(1, Ordering::Relaxed);
         match url {
             INDEX => Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:6,\n{SEGMENT}\n").into_bytes()),
-            SEGMENT => Ok(packet()),
+            SEGMENT => Ok(segment()),
             _ => bail!("Unexpected resource"),
         }
     }
@@ -285,12 +286,24 @@ fn native_hls_keeps_playing_across_catalog_changes() {
     let path = stream.replace("index.m3u8", name);
     let clip = local.get(&path).error_for_status().unwrap();
     assert_eq!(clip.headers()["content-type"], "video/mp2t");
-    assert_eq!(clip.bytes().unwrap(), packet());
+    let media = segment();
+    assert_eq!(clip.content_length(), Some(media.len() as u64));
+    let head = local
+        .client
+        .head(format!("{}{path}", local.base))
+        .send()
+        .unwrap();
+    assert_eq!(
+        head.headers()["content-length"],
+        clip.headers()["content-length"]
+    );
+    assert!(head.bytes().unwrap().is_empty());
+    assert_eq!(clip.bytes().unwrap(), media);
     assert_eq!(local.selection(), stream);
     assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
     local.fixture.hidden.store(true, Ordering::Relaxed);
     local.json("/catalog/tv/sports.json");
-    assert_eq!(local.get(&path).bytes().unwrap(), packet());
+    assert_eq!(local.get(&path).bytes().unwrap(), media);
     let report = local.json("/diagnostics.json");
     assert_eq!(report["playback"][0]["activeSource"], 1);
     assert!(!report.to_string().contains("private="));
