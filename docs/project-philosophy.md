@@ -1,11 +1,13 @@
 # StreamEast for Stremio
 
 <!-- BEGIN philosophy-brief -->
-- Keep playback in Stremio. The viewer picks a game, the helper picks the feed. One card per game preserves simultaneous matchups.
-- Return Watch Live immediately for a known live game eligible for free playback. Share background discovery with the player. Delay video downloads until playback so browsing stays cheap.
-- Favor continuity over chasing the live edge. Match content before seamless switches because independent feeds can differ in time. Avoid parallel full streams and replaying action to refill the buffer.
-- Keep Windows local and automatic. The helper follows Stremio, binds to loopback and preserves active playback across compatible updates. No cloud or browser dependency.
-- Keep playback logic portable in Rust. Windows comes first. Leave both on-device and PC-hosted playback open for Android phones and tablets.
+Let viewers find and watch StreamEast channels in Stremio without interacting with the StreamEast website. Dynamically discover available mirrors and the servers each mirror offers for each channel.
+
+Prioritize **Windows and Android phones**. Keep the design open to future support for Mac, iPhone, smart TVs and other platforms.
+
+Keep the **add-on and helper as thin as possible**. StreamEast’s packaging requires some complexity. Beyond that, weigh added complexity against the improvement in playback stability.
+
+When a channel offers multiple servers, **use that redundancy to keep playback continuous**. Minimize the extra bandwidth backups consume and aim for seamless or nearly seamless transitions when a switch is necessary.
 <!-- END philosophy-brief -->
 
 [Playback and platform details](../README.md) · [Closeout](closeout.md)
