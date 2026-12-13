@@ -390,6 +390,17 @@ fn a_transient_reload_error_preserves_buffered_video() {
 
 #[test]
 fn a_stalled_playlist_recovers_on_the_same_feed_before_switching() {
+    assert_same_feed_recovery(DURATION);
+}
+
+#[test]
+fn a_full_timeout_would_leave_too_little_time_for_the_next_reload() {
+    // One clip plus the half-target reload interval outlasts the timeout,
+    // but cannot fund another reload after that timeout.
+    assert_same_feed_recovery(DURATION + TARGET / 2.0);
+}
+
+fn assert_same_feed_recovery(remaining: f64) {
     let (feeds, e) = playing();
     feeds.edge.store(101, Ordering::Relaxed);
     let (release, held) = mpsc::channel();
@@ -397,9 +408,8 @@ fn a_stalled_playlist_recovers_on_the_same_feed_before_switching() {
         held.recv()?;
         Ok(())
     }));
-    // Only a single clip is left. The first read cannot return before
-    // the independent second read has supplied the next playlist.
-    late(&e, DURATION);
+    // Hold the primary read until the second read supplies the next playlist.
+    late(&e, remaining);
     let body = e.playlist().unwrap();
     let report = e.status();
     release.send(()).unwrap();

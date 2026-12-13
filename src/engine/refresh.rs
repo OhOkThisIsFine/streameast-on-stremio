@@ -37,12 +37,13 @@ impl Engine {
                     .iter()
                     .enumerate()
                     .any(|(j, p)| i != j && p.healthy() && p.verified());
-            let runway = s.runway();
-            let delay = if retry && runway <= limit.as_secs_f64() + peer.transfer {
+            // Waiting for the full deadline is safe only if we could still
+            // defer a switch and afford the player's next reload afterwards.
+            let delay = if retry && !s.can_retry(i, target, limit) {
                 // Give the primary its measured latency, up to the half-target
                 // reload interval. Reserve time to fetch the retry and segment.
                 interval(
-                    (runway - peer.transfer - peer.latency)
+                    (s.runway() - peer.transfer - peer.latency)
                         .max(peer.latency)
                         .min(target / 2.0),
                 )
