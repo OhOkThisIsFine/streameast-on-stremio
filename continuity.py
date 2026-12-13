@@ -1,6 +1,6 @@
 """Demand-driven playback buffer and independent feed monitoring for one channel."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from threading import Event, Lock, Thread
@@ -10,6 +10,7 @@ import alignment
 import diagnostics
 import playback
 import timeline
+import timing
 from buffering import Buffer
 from catalog import FETCH_ERRORS
 from handoff import Switch
@@ -41,6 +42,7 @@ class View:
     body: bytes
     links: dict[str, str]
     window: timeline.Window
+    held_back: float = 0.0
 
     @property
     def edge(self) -> timeline.Segment:
@@ -66,7 +68,8 @@ class View:
         last = segments[end - 1].name.encode() + b"\n"
         body = self.body[:self.body.index(last) + len(last)]
         links = {s.name: self.links[s.name] for s in segments[:end]}
-        return View(body, links, timeline.Window(segments[:end], self.window.target, True))
+        return View(body, links, timeline.Window(segments[:end], self.window.target, True),
+                    self.window.duration - visible)
 
     def stable_names(self, previous: "View | None") -> "View":
         """A sliding playlist can move its first program-date tag onto an existing URI."""
@@ -90,7 +93,7 @@ class View:
         links = {aliases.get(key, key): value for key, value in self.links.items()}
         window = timeline.parse(body)
         assert window
-        return View(body, links, window)
+        return View(body, links, window, self.held_back)
 
 
 @dataclass
@@ -108,6 +111,11 @@ class Peer:
 
     def stale(self, now: float) -> bool:
         return bool(self.view and self.view.window.live and now - self.advanced >= self.view.window.duration)
+
+    def ends_at(self, last: timeline.Segment | None) -> bool:
+        """A verified copy of the last delivery is not a new starting point."""
+        return bool(last and self.evidence and self.view
+                    and self.evidence.locate(last, self.view.window) == self.view.edge)
 
     def update(self, view: View, now: float) -> bool:
         moved = not self.view or self.view.edge.name != view.edge.name
@@ -135,6 +143,24 @@ class Peer:
 
 
 Loader = Callable[[str, Event | None, int | None], bytes]
+
+
+def cut_position(last: timeline.Segment, window: timeline.Window, remaining: float) -> timeline.Segment | None:
+    """Choose a discontinuity boundary, never certify an unrelated feed for a splice."""
+    if last.clock is not None:
+        wanted = last.clock + last.duration
+        match = window.at(wanted)
+        if match:
+            return match
+    # Already delivered video contributes to the normal three-target cushion.
+    # Always leave at least a reload interval on the incoming source.
+    needed = max(window.target, 3 * window.target - remaining)
+    available = 0.0
+    for segment in reversed(window.segments):
+        available += segment.duration
+        if available >= needed:
+            return segment
+    return None
 
 
 class Engine:
@@ -166,6 +192,14 @@ class Engine:
         self.rollbacks = self.edge_errors = self.stalls = self.misses = 0
         self.last_delivery: float | None = None
         self.longest_gap = 0.0
+        self.handoff_gap: float | None = None
+        self.awaiting_cut = False
+        self.next_pts: int | None = None
+        self.offset = 0
+        self.shifts: dict[str, int] = {}
+        self.departures: dict[str, int] = {}
+        self.seamless_switches = 0
+        self.repeated_windows = 0
         self.startup_rejections = 0
         self.startup_bytes = 0
 
@@ -240,6 +274,7 @@ class Engine:
         for name, (_, deadline) in list(self.retired.items()):
             if now >= deadline:
                 del self.retired[name]
+                self.shifts.pop(name, None)
 
     def _remember(self, old: View | None, view: View, now: float) -> None:
         # RFC 8216 §6.2.2. Keep only the validated addresses, never a second video buffer.
@@ -259,7 +294,8 @@ class Engine:
                 self.misses += 1
                 raise KeyError(name)
             url, _ = self.retired[name]
-        return self.buffer.fetch(url)[0]
+            offset = self.shifts.get(name, 0)
+        return timing.translate(self.buffer.fetch(url)[0], offset)
 
     def expire(self, now: float) -> None:
         """Release media bytes after an entire live window with no segment demand."""
@@ -269,6 +305,8 @@ class Engine:
                 self.last = ""
                 self.last_access = 0
                 self.play_until = 0
+                self.next_pts = None
+                self.awaiting_cut = False
                 self.buffer.retain(set())
                 for peer in self.peers:
                     peer.evidence = None
@@ -283,8 +321,10 @@ class Engine:
                 "deliveredBytes": self.delivered, "sampleBytes": self.sampled,
                 "standbyPlaylistBytes": self.playlists, "mediaBytes": self.transferred,
                 "alignedRecoveries": self.rescues, "emergencySwitches": self.switches,
+                "seamlessSwitches": self.seamless_switches, "skippedRepeatWindows": self.repeated_windows,
                 "lastDeliverySecondsAgo": round(now - self.last_delivery, 2) if self.last_delivery is not None else None,
                 "longestDeliveryGapSeconds": round(self.longest_gap, 2),
+                "lastHandoffGapSeconds": round(self.handoff_gap, 2) if self.handoff_gap is not None else None,
                 "playlistRegressions": self.rollbacks, "liveEdgeErrors": self.edge_errors,
                 "stalledPlaylists": self.stalls, "unknownSegments": self.misses,
                 "lastSequence": self.primary.view.edge.sequence if self.primary.view else None,
@@ -340,20 +380,33 @@ class Engine:
             owner.failures = 0
         return data
 
+    def _budget(self, window: timeline.Window, now: float, *, aligned: bool = False) -> float:
+        """Leave a reload interval for recovery when a usable standby exists."""
+        target = window.target
+        if aligned or not any(p is not self.switched and p.view and not p.failures and not p.stale(now)
+                              for p in self.peers):
+            return target
+        # HLS half-target reload interval, extended for measured slower transfers.
+        return min(target, max(target / 2, self.primary.transfer + self.primary.playlist_time))
+
     def _prepare_edge(self, previous: View, view: View) -> None:
         """Check the first new segment while the player can still accept a playlist cut."""
         with self.lock:
             if not self.peers or not self.last or self.last != previous.edge.name or not view.window.live:
                 return
             following = view.window.following(self.last)
-            if not following or self._aligned(following, monotonic()):
+            if not following:
                 return
             url = view.links[following.name]
-            self.buffer.retain({previous.links[self.last], url})
+            now = monotonic()
+            plan = self._plan(following, url, now)
+            budget = self._budget(view.window, now, aligned=bool(plan[1]))
+            keep = {previous.links[self.last], url, plan[0]}
+            if plan[1]:
+                keep.add(plan[1])
+            self.buffer.retain(keep)
         try:
-            # One advertised target duration is the time to produce the next segment.
-            # A stalled producer must not consume a series of full mirror timeouts.
-            self.buffer.fetch(url, timeout=view.window.target)
+            self.buffer.fetch(*plan, timeout=budget)
         except FETCH_ERRORS as exc:
             with self.lock:
                 self.edge_errors += 1
@@ -407,11 +460,27 @@ class Engine:
         # Rotate playlist refreshes even if one feed has already been verified.
         return min(eligible, key=lambda p: (p.checked, p.failures))
 
+    def refresh_match(self) -> None:
+        """Update a verified standby alongside the player's primary playlist request."""
+        with self.lock:
+            view = self.primary.view
+            if self.probing or not view or not self.last or not view.window.live:
+                return
+            now = monotonic()
+            due = [p for p in self.peers if p is not self.switched and p.evidence and p.evidence.verified
+                   and p.view and now - p.checked >= p.view.window.target / 2]
+            if due:
+                peer = min(due, key=lambda p: (p is not self.preferred, p.checked))
+                self.probing = True
+                Thread(target=self._check, args=(peer, view, view.edge, None), daemon=True).start()
+
     def _check(self, peer: Peer, view: View, item: timeline.Segment, data: bytes | None) -> None:
         try:
             fresh = self._fetch_view(peer)
             now = monotonic()
             with self.lock:
+                if peer is self.switched:
+                    return
                 peer.update(fresh, now)
                 if peer.stale(now) or not fresh.window.live or data is None:
                     # Rescued segments cannot be used as reference samples.
@@ -422,7 +491,10 @@ class Engine:
                 if any(p.sampled < peer.sampled and not p.failures and not p.stale(now)
                        and p is not self.switched for p in self.peers):
                     return
-            candidate = alignment.sample_point(view.window, item, fresh.window)
+            proof = peer.evidence
+            candidate = proof.locate(item, fresh.window) if proof and proof.verified else None
+            if not candidate:
+                candidate = alignment.sample_point(view.window, item, fresh.window, held_back=view.held_back)
             if not candidate:
                 with self.lock:
                     peer.sampled = now
@@ -496,12 +568,17 @@ class Engine:
         if peer is self.preferred or self.primary.failures or (slow and lighter and peer.transfer < self.primary.transfer):
             first, backup = peer, self.primary
             url, other = other, url
-        # Time until previously delivered media should run out, less the measured
-        # time needed for recovery. Without timing evidence retry only on failure.
+        # Reserve time for the backup. If its transit time is unknown, share
+        # the target interval evenly instead of waiting for a socket timeout.
         runway = self.play_until - now
         delay = None
         if self.play_until and backup.transfer and first.transfer:
-            delay = max(0.0, runway - backup.transfer)
+            # Avoid waiting for a deep buffer to run out before racing an
+            # already verified copy. Leave the backup its measured transit time.
+            target = self.primary.view.window.target if self.primary.view else item.duration
+            delay = max(0.0, min(target / 2, min(runway, target, item.duration) - backup.transfer))
+        elif self.primary.view:
+            delay = self.primary.view.window.target / 2
         return url, other, delay
 
     def segment(self, name: str, url: str) -> bytes:
@@ -523,7 +600,8 @@ class Engine:
             self.buffer.retain(keep)
             # A second new segment can arrive in the same update. Bound its wait
             # too when a separate broadcast is available for a playlist cut.
-            timeout = view.window.target if self.peers and self.last and view.window.live and not plan[1] else None
+            timeout = (self._budget(view.window, monotonic(), aligned=bool(plan[1]))
+                       if self.peers and self.last and view.window.live else None)
         try:
             data, winner = self.buffer.fetch(*plan, timeout=timeout)
         except FETCH_ERRORS as exc:
@@ -532,16 +610,30 @@ class Engine:
             with self.lock:
                 self.edge_errors += 1
             raise LiveEdgeFailure from exc
+        pts = timing.first_video(data)
         now = monotonic()
         with self.lock:
             if view is not self.primary.view and (not self.primary.view or name not in self.primary.view.links):
-                return data
+                return timing.translate(data, self.shifts.get(name, 0))
             if name in self.used:
-                return data
+                return timing.translate(data, self.shifts.get(name, 0))
+            if self.awaiting_cut:
+                self.offset = self.next_pts - pts if self.next_pts is not None and pts is not None else 0
+            offset = self.offset
+            output = timing.translate(data, offset)
+            if offset and output is data:
+                # Unsupported packet layout. Keep the original clock for this source.
+                offset = self.offset = 0
+            self.shifts[name] = offset
+            self.next_pts = None if pts is None else (pts + offset + round(item.duration * timing.HZ)) & timing.MASK
             self.used.add(name)
             self.delivered += len(data)
-            if self.last and self.last_delivery is not None:
-                self.longest_gap = max(self.longest_gap, now - self.last_delivery)
+            if (self.last or self.awaiting_cut) and self.last_delivery is not None:
+                gap = now - self.last_delivery
+                self.longest_gap = max(self.longest_gap, gap)
+                if self.awaiting_cut:
+                    self.handoff_gap = gap
+            self.awaiting_cut = False
             self.last_delivery = now
             follows = view.window.following(self.last)
             self.play_until = min(max(now, self.play_until) + item.duration, now + view.window.duration)
@@ -563,60 +655,125 @@ class Engine:
                 self.probing = True
                 reference = data if winner == url else None
                 Thread(target=self._check, args=(peer, view, item, reference), daemon=True).start()
-        return data
+        return output
+
+    def _ready_views(self, order: list[Peer], last: timeline.Segment | None = None) -> Generator[tuple[Peer, View]]:
+        """Race only playlist requests. A slow or dead host cannot block a ready one."""
+        pool = ThreadPoolExecutor()
+        pending = {}
+        recent = []
+        try:
+            now = monotonic()
+            for peer in order:
+                if peer is self.switched:
+                    continue
+                if (peer.view and not peer.failures and not peer.stale(now)
+                        and now - peer.checked < peer.view.window.target / 2 and not peer.ends_at(last)):
+                    recent.append((peer, peer.view))
+                else:
+                    pending[pool.submit(self._fetch_view, peer)] = peer
+            yield from recent
+            while pending:
+                ready, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for task in sorted(ready, key=lambda t: order.index(pending[t])):
+                    peer = pending.pop(task)
+                    try:
+                        view = task.result()
+                    except FETCH_ERRORS:
+                        with self.lock:
+                            peer.failures += 1
+                        continue
+                    yield peer, view
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def emergency(self, parent: str) -> tuple[bytes, dict[str, str]]:
         """Replace a failed broadcast at a playlist boundary, never mid-segment."""
         now = monotonic()
         with self.lock:
             old = self.primary.view
+            playhead = old.window.get(self.last) if old else None
             order = sorted(self.peers, key=lambda p: (
                 p.kind(now) == "unreliable", p.failures, not (p.evidence and p.evidence.verified),
                 p.kind(now) != "delayed", -p.headroom(), p.transfer,
             ))
-        for peer in order:
-            if peer is self.switched:
-                continue
+        for peer, fresh in self._ready_views(order, playhead):
             try:
-                fresh = self._fetch_view(peer)
                 if not fresh.window.live:
                     continue
                 with self.lock:
-                    peer.update(fresh, monotonic())
+                    if fresh is not peer.view:
+                        peer.update(fresh, monotonic())
                     if peer.stale(monotonic()):
                         continue
+                    last = old.window.get(self.last) if old else None
+                    if peer.ends_at(last) or monotonic() - peer.advanced >= 1.5 * fresh.window.target:
+                        self.repeated_windows += 1
+                        continue
+                    floor = self.departures.get(peer.url)
+                    if floor is not None and (fresh.edge.sequence is None or fresh.edge.sequence <= floor):
+                        self.repeated_windows += 1
+                        continue
                     evidence = peer.evidence
+                    remaining = max(0.0, self.play_until - monotonic())
                 start = None
+                seamless = False
                 if old and evidence:
-                    last = old.edge
-                    after = timeline.Segment("", last.duration,
-                                             last.clock + last.duration if last.clock is not None else None,
-                                             last.sequence + 1 if last.sequence is not None else None,
-                                             last.discontinuity)
-                    start = evidence.locate(after, fresh.window, emergency=True)
-                switch = Switch(old.window if old else None, fresh.window, start)
+                    anchor = last or old.edge
+                    after = timeline.Segment("", anchor.duration,
+                                             anchor.clock + anchor.duration if anchor.clock is not None else None,
+                                             anchor.sequence + 1 if anchor.sequence is not None else None,
+                                             anchor.discontinuity)
+                    start = evidence.locate(after, fresh.window)
+                    seamless = bool(start and last == old.edge and self.next_pts is not None)
+                    if not start:
+                        start = evidence.locate(after, fresh.window, emergency=True)
+                if not start and last:
+                    start = cut_position(last, fresh.window, remaining)
+                if floor is not None and (not start or start.sequence is None or start.sequence <= floor):
+                    start = next((s for s in fresh.window.segments if s.sequence is not None and s.sequence > floor), None)
+                    seamless = False
+                switch = Switch(old.window if old else None, fresh.window, start, seamless=seamless)
                 body = switch.rewrite(fresh.body)
                 window = timeline.parse(body)
                 assert window is not None
                 # Confirm actual media before announcing an independent handoff.
                 first = fresh.links[window.segments[0].name]
                 self.buffer.retain({first})
-                self.buffer.fetch(first, timeout=window.target)
+                data, _ = self.buffer.fetch(first, timeout=fresh.window.target)
+                if seamless:
+                    pts = timing.first_video(data)
+                    if pts is None or ((pts + self.offset) & timing.MASK) != self.next_pts:
+                        # Content evidence alone cannot guarantee decoder continuity.
+                        seamless = False
+                        switch = Switch(old.window if old else None, fresh.window, start)
+                        body = switch.rewrite(fresh.body)
+                        window = timeline.parse(body)
+                        assert window is not None
             except FETCH_ERRORS:
                 with self.lock:
                     peer.failures += 1
                 continue
             with self.lock:
+                departed = self.switched.url if self.switched else self.original
+                raw = self.switched.view if self.switched else old
+                if departed and raw and raw.edge.sequence is not None:
+                    self.departures[departed] = raw.edge.sequence
+                self.departures.pop(peer.url, None)
                 if self.original and self.switched is None:
                     self.peers.append(Peer(self.original, failures=1))
                 self.switched = peer
                 self.splice = switch
                 self.primary = Peer(peer.url, view=old)
+                self.awaiting_cut = self.last_delivery is not None
                 self.last = ""
                 self.play_until = 0
                 self.preferred = None
                 self.pending = False
-                self.switches += 1
+                if seamless:
+                    self.seamless_switches += 1
+                else:
+                    self.switches += 1
                 for p in self.peers:
                     p.evidence = None
             links = {s.name: fresh.links[s.name] for s in window.segments}

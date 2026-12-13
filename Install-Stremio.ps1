@@ -19,7 +19,7 @@ if (-not $Restore) {
     Get-Command node.exe -ErrorAction Stop | Out-Null
     New-Item -ItemType Directory -Path $homeDir -Force | Out-Null
     foreach ($file in 'launcher.py','addon.py','provider.py','catalog.py','diagnostics.py','schedule.py','playback.py','native.cjs',
-                      'alignment.py','buffering.py','continuity.py','fingerprint.py','handoff.py','timeline.py') {
+                      'alignment.py','buffering.py','continuity.py','fingerprint.py','handoff.py','timeline.py','timing.py') {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $homeDir
     }
 }

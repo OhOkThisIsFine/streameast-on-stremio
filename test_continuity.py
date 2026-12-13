@@ -45,7 +45,12 @@ class ContinuityTests(unittest.TestCase):
         first = ROOT + "alt-102.ts"
         self.pages.update({gone: TimeoutError(), broken: feed("bad", 10),
                            ROOT + "bad-12.ts": OSError(), first: PACKET})
+        # Exercise both failures before adding a usable feed. A fast healthy
+        # playlist can otherwise win the race before either failure is known.
         engine = self.engine(gone, broken, ALT)
+        with patch.object(engine, "peers", engine.peers[:2]), self.assertRaises(OSError):
+            engine.emergency(PARENT)
+        self.assertEqual(engine.status()["emergencySwitches"], 0)
         body, links = engine.emergency(PARENT)
         self.assertEqual(engine.status()["emergencySwitches"], 1)
         self.assertEqual([p.kind(self.now) for p in engine.peers[:2]], ["unreliable", "unreliable"])
@@ -195,10 +200,14 @@ class ContinuityTests(unittest.TestCase):
         url = engine.primary.view.links[item.name]
         peer.evidence = alignment.identify(item, PACKET, peer.view.edge, PACKET)
         engine.play_until = self.now + item.duration / 2
-        self.assertIsNone(engine._plan(item, url, self.now)[2])
+        # Allow half a target for a verified alternate without a transfer history.
+        target = engine.primary.view.window.target
+        self.assertEqual(engine._plan(item, url, self.now)[2], target / 2)
         engine.primary.transfer = item.duration
         peer.transfer = item.duration / 4
         self.assertEqual(engine._plan(item, url, self.now)[2], item.duration / 4)
+        engine.play_until = self.now + engine.primary.view.window.duration
+        self.assertEqual(engine._plan(item, url, self.now)[2], target / 2)
         engine.play_until = self.now + peer.transfer
         self.assertEqual(engine._plan(item, url, self.now)[2], 0)
         engine.play_until = self.now

@@ -20,13 +20,15 @@ def _start(window: Window) -> Segment:
 class Switch:
     """One handoff, reused for each refresh of the new media playlist."""
 
-    def __init__(self, previous: Window | None, replacement: Window, start: Segment | None = None):
+    def __init__(self, previous: Window | None, replacement: Window, start: Segment | None = None,
+                 *, seamless: bool = False):
         if not replacement.segments:
             raise ValueError("Empty replacement")
         first = start or _start(replacement)
         if first.sequence is None or first not in replacement.segments:
             raise ValueError("Expected a sequenced segment in the replacement window")
         self.start = first.sequence
+        self.seamless = seamless
         self.offset = 0
         self.discontinuity = 0
         self.target = ceil(replacement.target)
@@ -57,7 +59,7 @@ class Switch:
         at_cut = base + skip == self.start
         sequence = base + skip + self.offset
         # Once the marker slides out, fold it into the discontinuity counter.
-        counter = first.discontinuity + self.discontinuity + int(not at_cut)
+        counter = first.discontinuity + self.discontinuity + int(not at_cut and not self.seamless)
         if counter < 0 or first.discontinuity < prior[0].discontinuity:
             raise ValueError("Replacement discontinuity counter reset")
 
@@ -75,7 +77,7 @@ class Switch:
             stamp = datetime.fromtimestamp(first.clock, UTC).isoformat()
             tags.insert(0, f"#EXT-X-PROGRAM-DATE-TIME:{stamp}".encode())
         result = b"\n".join(head + tags + lines[uris[skip]:]) + b"\n"
-        if at_cut:
+        if at_cut and not self.seamless:
             result = splice(result, sequence)
         self._latest = window
         return result

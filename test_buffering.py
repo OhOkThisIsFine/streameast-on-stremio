@@ -129,6 +129,57 @@ class BufferTests(unittest.TestCase):
         self.assertEqual(Buffer(load).fetch("a", "b", delay=0), (b"a", "a"))
         stopped.wait()
 
+    def test_stalled_race_shares_one_deadline_and_cancels_both_transfers(self):
+        # A five-second playlist target, with the backup due after two seconds.
+        target, delay = 5, 2
+        entered = {"a": Event(), "b": Event()}
+        stops = {}
+        waits = []
+
+        def load(url, stop):
+            stops[url] = stop
+            entered[url].set()
+            stop.wait()
+            return b"too late"
+
+        def advance(predicate, duration):
+            self.assertFalse(predicate())
+            entered["b" if waits else "a"].wait()
+            waits.append(duration)
+            clock.return_value += duration
+            return False
+
+        buffer = Buffer(load)
+        buffer.retain({"a", "b"})
+        with (
+            patch("buffering.monotonic", return_value=0) as clock,
+            patch.object(buffer._changed, "wait_for", side_effect=advance),
+            self.assertRaises(TimeoutError),
+        ):
+            buffer.fetch("a", "b", delay=delay, timeout=target)
+        self.assertEqual(waits, [delay, target - delay])
+        self.assertEqual(set(stops), {"a", "b"})
+        self.assertTrue(all(stop.is_set() for stop in stops.values()))
+        self.assertFalse(buffer._jobs)
+
+    def test_expired_hedge_never_starts_an_unused_backup(self):
+        target = 5
+
+        def load(url, stop):
+            stop.wait()
+            return b"too late"
+
+        buffer = Buffer(load)
+        with (
+            patch("buffering.monotonic", side_effect=[0, 0, target]),
+            patch.object(buffer._changed, "wait_for", return_value=False) as wait,
+            patch.object(buffer, "_acquire", wraps=buffer._acquire) as acquire,
+            self.assertRaises(TimeoutError),
+        ):
+            buffer.fetch("a", "b", delay=target * 2, timeout=target)
+        self.assertEqual(wait.call_args.args[1], target)
+        acquire.assert_called_once_with("a")
+
     def test_errors_do_not_poison_the_cache(self):
         load = Mock(side_effect=[OSError("primary"), ValueError("alternate"), OSError("again"), b"recovered"])
         buffer = Buffer(load)

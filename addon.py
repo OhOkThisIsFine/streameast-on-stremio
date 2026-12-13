@@ -169,6 +169,8 @@ class Channel:
         # Publish each playlist and its validated URL map in order. Downloads
         # remain concurrent with playlist requests and with one another.
         with self.playlist_lock:
+            if name == engine.parent:
+                engine.refresh_match()
             if name == INDEX and self.choices:
                 self.url, self.primed = engine.select()
                 self.backups = next(s.backups for s in self.choices if s.url == self.url)

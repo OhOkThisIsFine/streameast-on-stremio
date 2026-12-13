@@ -51,13 +51,15 @@ class Evidence:
         return match
 
 
-def sample_point(main: Window, segment: Segment, other: Window) -> Segment | None:
+def sample_point(main: Window, segment: Segment, other: Window, *, held_back: float = 0.0) -> Segment | None:
     """Select a probe only. Equal distances from live are not proof of synchronization."""
     if segment.clock is not None:
         candidate = other.at(segment.clock + segment.duration / 2)
         if candidate:
             return candidate
-    remaining = fsum(x.duration for x in main.segments[main.segments.index(segment):]) - segment.duration / 2
+    # The initial local playlist can omit the newest media to build a cushion.
+    # Compare both feeds against their upstream edges, including that hidden tail.
+    remaining = held_back + fsum(x.duration for x in main.segments[main.segments.index(segment):]) - segment.duration / 2
     for item in reversed(other.segments):
         if remaining < item.duration:
             return item

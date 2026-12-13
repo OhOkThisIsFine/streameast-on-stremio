@@ -111,9 +111,28 @@ class LivePlaylistTests(unittest.TestCase):
         self.assertIn("#EXT-X-DISCONTINUITY\n", next_view)
         self.assertIn("#EXT-X-MEDIA-SEQUENCE:204\n", next_view)
         first = next(line for line in next_view.splitlines() if line.endswith(".ts"))
-        self.assertEqual(self.channel.get(first)[1], packet(901))
+        # One target duration is already queued, so the cut needs two more.
+        self.assertEqual(self.channel.get(first)[1], packet(902))
         self.assertEqual(engine.status()["liveEdgeErrors"], 1)
         self.assertEqual(engine.status()["emergencySwitches"], 1)
+
+    def test_startup_cushion_does_not_shift_the_fingerprint_comparison(self):
+        self.publish(200, 7)
+        self.publish(900, 7, ALTERNATE)
+        self.pages[MAIN] = self.pages[MAIN].replace(b"TARGETDURATION:4", b"TARGETDURATION:5")
+        self.pages[ROOT + "905.ts"] = packet(205)
+        engine = continuity.Engine([ALTERNATE], self.read, MAIN)
+        self.channel.engine = engine
+        self.reload()
+        view = engine.primary.view
+        assert view
+        self.assertEqual(view.edge.sequence, 205)
+        self.assertEqual(view.held_back, DURATION)
+        engine.delivered = len(packet(205)) * (continuity.TS_PACKET // continuity.TS_HEADER)
+        peer, = engine.peers
+        engine._check(peer, view, view.edge, packet(205))
+        self.assertEqual(peer.kind(self.now), "identical")
+        self.assertEqual(engine.sampled, len(packet(205)))
 
     def test_successor_is_downloaded_only_once(self):
         self.publish(200, 4)

@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from threading import Condition, Event, Thread
+from time import monotonic
 
 
 @dataclass
@@ -80,19 +81,36 @@ class Buffer:
 
     def fetch(self, url: str, backup: str | None = None, delay: float | None = None, *,
               timeout: float | None = None) -> tuple[bytes, str]:
-        """Delay is remaining playback runway, already adjusted for time spent prefetching."""
+        """One demand deadline covers the hedge delay and both transfers.
+
+        The caller already deducted prefetch time from the playback runway.
+        """
+        started = monotonic()
+        deadline = None if timeout is None else started + timeout
+
+        def remaining() -> float | None:
+            return None if deadline is None else max(0.0, deadline - monotonic())
+
         with self._changed:
             primary = self._acquire(url)
             alternate = None
             try:
                 if backup and backup != url and delay is not None:
-                    self._changed.wait_for(primary.done, delay)
-                elif not self._changed.wait_for(primary.done, timeout):
+                    hedge = started + delay
+                    if deadline is not None:
+                        hedge = min(hedge, deadline)
+                    self._changed.wait_for(primary.done, max(0.0, hedge - monotonic()))
+                elif not self._changed.wait_for(primary.done, remaining()):
                     raise TimeoutError("Next segment missed its playlist deadline")
                 if primary.result is None and backup and backup != url:
+                    if remaining() == 0:
+                        raise TimeoutError("Next segment missed its playlist deadline")
                     alternate = self._acquire(backup)
-                    self._changed.wait_for(lambda: primary.result or alternate.result
-                                           or (primary.done() and alternate.done()))
+                    if not self._changed.wait_for(
+                        lambda: primary.result or alternate.result or (primary.done() and alternate.done()),
+                        remaining(),
+                    ):
+                        raise TimeoutError("Next segment missed its playlist deadline")
                     if primary.result is None and alternate.result:
                         if not primary.done():
                             primary.stop.set()
