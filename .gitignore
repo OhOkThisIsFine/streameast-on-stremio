@@ -4,6 +4,12 @@
 .claude/verify-green/
 /target/
 
+# Keep local caches and environments from older checkouts untracked.
+__pycache__/
+.venv/
+.ruff_cache/
+.mypy_cache/
+
 # Local settings, diagnostics and distribution artifacts
 .env
 .env.*
