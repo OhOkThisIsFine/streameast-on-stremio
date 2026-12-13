@@ -9,10 +9,10 @@ I am COMPLETELY unaffiliated with StreamEast.
 ## Windows Setup
 
 1. Install [Stremio Desktop](https://www.stremio.com/downloads) if you don’t have it.
-2. Run `StreamEast-Setup.exe`. Setup includes Node.js and opens Stremio on first install.
+2. Run `StreamEast-Setup.exe`. Setup opens Stremio on install.
 3. Select **Install** in Stremio.
 
-Open **Discover → TV → StreamEast**, choose a game and select **Watch Live**. Only watch streams you have permission to access.
+Open **Discover → TV → StreamEast**, choose a game and select **Watch Live**.
 
 If the prompt doesn’t appear, open **StreamEast for Stremio** from the Start menu. In **Add-ons → Add add-on**, paste `http://127.0.0.1:7000/manifest.json` and choose **Install**.
 
