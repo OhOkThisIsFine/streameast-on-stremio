@@ -18,6 +18,21 @@ if [[ -n "${1:-}" && "$1" != "$platform-$arch" ]]; then
   echo "Expected $1, running on $platform-$arch" >&2
   exit 1
 fi
+if [[ $platform == darwin ]]; then export MACOSX_DEPLOYMENT_TARGET=13.5; fi
+# CI reports compilation and package verification separately. Local builds do both.
+case "${2:-all}" in
+  all|compile)
+    export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build"$'\037'"--remap-path-prefix=$PWD=/src"
+    if [[ -n "${CARGO_HOME:-}" ]]; then
+      CARGO_ENCODED_RUSTFLAGS+=$'\037'"--remap-path-prefix=$CARGO_HOME=/cargo"
+    fi
+    cargo build --locked --release --bin streameast
+    cargo test --locked --release --lib --test server
+    if [[ ${2:-all} == compile ]]; then exit 0; fi ;;
+  package) ;;
+  *) echo 'Expected compile or package' >&2; exit 1 ;;
+esac
+
 out="$PWD/target/installer"
 mkdir -p "$out"
 stage=$(mktemp -d)
@@ -30,13 +45,6 @@ node="$stage/$runtime/bin/node"
 "$node" --permission --allow-net --disallow-code-generation-from-strings --eval 'void 0'
 "$node" --check src/native.cjs
 
-export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build"$'\037'"--remap-path-prefix=$PWD=/src"
-if [[ -n "${CARGO_HOME:-}" ]]; then
-  CARGO_ENCODED_RUSTFLAGS+=$'\037'"--remap-path-prefix=$CARGO_HOME=/cargo"
-fi
-if [[ $platform == darwin ]]; then export MACOSX_DEPLOYMENT_TARGET=13.5; fi
-cargo build --locked --release --bin streameast
-cargo test --locked --release --lib --test server
 worker="${CARGO_TARGET_DIR:-target}/release/streameast"
 version=$("$worker" --version)
 version=${version#streameast }
@@ -83,8 +91,12 @@ else
   sed "s/@VERSION@/$version/g" installer/Info.plist > "$app/Contents/Info.plist"
   plutil -lint "$app/Contents/Info.plist"
   sips -s format icns installer/streameast.svg --out "$resources/StreamEast.icns"
-  swiftc -O -swift-version 5 installer/StreamEast.swift -o "$bin/StreamEast"
-  for exe in node streameast StreamEast; do
+  # Default Mac volumes are case insensitive. Never overwrite the Rust worker.
+  launcher=$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")
+  if [[ -e "$bin/$launcher" ]]; then echo 'Launcher name collides with a helper' >&2; exit 1; fi
+  swiftc -O -swift-version 5 installer/StreamEast.swift -o "$bin/$launcher"
+  cmp "$worker" "$bin/streameast"
+  for exe in node streameast "$launcher"; do
     [[ $(lipo -archs "$bin/$exe") == "$(uname -m)" ]]
   done
   # Local code signatures for the preview. No Apple distribution identity is used.

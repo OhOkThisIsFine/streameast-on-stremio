@@ -88,9 +88,12 @@ jobs:
           persist-credentials: false
       - name: Set release version
         run: ./scripts/release-version.ps1 -Stamp
-      - name: Build, extract and test native package
+      - name: Compile and test native server
         shell: bash
-        run: bash scripts/build-unix.sh "${{ matrix.target }}"
+        run: bash scripts/build-unix.sh "${{ matrix.target }}" compile
+      - name: Package and test installed helper
+        shell: bash
+        run: bash scripts/build-unix.sh "${{ matrix.target }}" package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.target }}

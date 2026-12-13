@@ -75,6 +75,12 @@ try {
 } finally {
     $resolved = (Resolve-Path -LiteralPath $compiler -ErrorAction SilentlyContinue).ProviderPath
     if ($resolved -and (Split-Path -Parent $resolved) -eq $deps -and $resolved -eq $compiler) {
-        Remove-Item -LiteralPath $resolved -Recurse -Force
+        # Windows on ARM can briefly retain the emulated compiler image after exit.
+        # Each build uses a fresh directory, so a cleanup lock cannot affect the next one.
+        try {
+            Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Stop
+        } catch [UnauthorizedAccessException], [IO.IOException] {
+            Write-Warning "Temporary compiler files are still in use at $resolved."
+        }
     }
 }
