@@ -15,11 +15,17 @@ The first build fetches pinned [Node.js](https://nodejs.org/dist/v26.15.0/) and 
 
 The suite checks the Android ARM64 core library, tests playback with generated media and Stremio’s player, and installs a fixture in a temporary folder with disposable shortcuts. Add `-Android` to build and check the universal APK too.
 
+## Linux and macOS builds
+
+Run `bash scripts/build-unix.sh` at the repository root on the target OS and architecture with stable Rust, curl, tar and shasum installed. Linux needs a C toolchain and dpkg-deb. macOS needs Xcode command line tools. The script builds the standalone Rust server and bundles the matching SHA-256-pinned Node runtime and license. FFmpeg and FFprobe are optional for overlap processing. The desktop launcher and live executable handoff remain Windows-specific.
+
+Outputs land in `target/installer`. Linux uses a Debian package with XDG login startup. macOS uses a menu bar app that owns the server through its parent pipe. Quitting closes the pipe. Mac downloads are ad hoc signed previews without Apple notarization. The native jobs extract or mount the final package and exercise its loopback manifest using the bundled runtime with no system tools on the worker's PATH.
+
 ## Release
 
 Every push to `main`, including a merged pull request, starts [Release installers](https://github.com/OhOkThisIsFine/streameast-on-stremio/actions/workflows/release.yml). The push is the only trigger needed. A local merge reaches GitHub when pushed. Keep both README links on the fixed latest-release filenames.
 
-The [workflow](../.github/workflows/release.yml) builds Windows x64 and the universal Android phone and TV package in parallel. Hosted Windows runs the suite except the two playback integrations that require the local FFmpeg tools and Stremio DLL. Run the full suite locally before landing. The production job downloads this run's artifacts, checks the ZIP, [signs Android](android.md#release-identity) and verifies both installer versions. Only that job has release write access.
+The [workflow](../.github/workflows/release.yml) builds Windows, Linux and macOS on native x64 and ARM64 runners in parallel with the universal Android phone and TV package. A push to a `codex/release-check/**` branch tests desktop packaging only, without production access. Hosted Windows runs the suite except the two playback integrations that require the local FFmpeg tools and Stremio DLL. Run the full suite locally before landing. The production job downloads this run's artifacts, checks the x64 ZIP, [signs Android](android.md#release-identity) and verifies both Windows installer versions and all seven download links. Only that job has release write access.
 
 ### Versioning
 
@@ -29,6 +35,6 @@ Only disposable runner checkouts are stamped. No bot commit is pushed. Local bui
 
 ### Recovery
 
-If a job fails, inspect the run and use **Re-run failed jobs** after resolving a transient failure. For a code fix, merge the correction. [publish.ps1](../scripts/publish.ps1) only accepts the main push context. It checks the draft's three SHA-256 digests before publishing, then downloads and verifies each public file. A retry may repair a draft for the same commit. Published files are immutable to the script and retries of earlier versions cannot move latest backwards.
+If a job fails, inspect the run and use **Re-run failed jobs** after resolving a transient failure. For a code fix, merge the correction. [publish.ps1](../scripts/publish.ps1) only accepts the main push context. It checks all eight SHA-256 digests on the draft before publishing, then downloads and verifies each public file. A retry may repair a draft for the same commit. Published files are immutable to the script and retries of earlier versions cannot move latest backwards.
 
 [Release checklist](closeout.md) · [Playback](playback.md)

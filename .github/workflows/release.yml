@@ -2,11 +2,11 @@ name: Release installers
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'codex/release-check/**']
 
 # Queue pushes instead of cancelling a preceding merge during publication.
 concurrency:
-  group: main-releases
+  group: installers-${{ github.ref }}
   queue: max
 
 permissions:
@@ -18,32 +18,87 @@ defaults:
 
 jobs:
   windows:
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            arch: x64
+            installer: StreamEast-Setup.exe
+          - runner: windows-11-arm
+            arch: arm64
+            installer: StreamEast-Windows-arm64.exe
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Use native Windows ARM64 Rust
+        if: matrix.arch == 'arm64'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install stable-aarch64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          rustup default stable-aarch64-pc-windows-msvc
       - name: Set release version and install check target
         run: |
           ./scripts/release-version.ps1 -Stamp
           rustup target add aarch64-linux-android
       - name: Test and build Windows installer
         run: ./scripts/verify.ps1 -Hosted
+      - name: Name ARM64 installer
+        if: matrix.arch == 'arm64'
+        run: Rename-Item target/installer/StreamEast-Setup.exe ${{ matrix.installer }}
       - name: Package and verify compatibility ZIP
+        if: matrix.arch == 'x64'
         run: |
           $zip = 'target/installer/StreamEast-Windows-x64.zip'
           ./scripts/check-paths.ps1 -Archive $zip -Build
           ./scripts/check-paths.ps1 -Archive $zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: windows
+          name: windows-${{ matrix.arch }}
           path: |
-            target/installer/StreamEast-Setup.exe
+            target/installer/${{ matrix.installer }}
             target/installer/StreamEast-Windows-x64.zip
           if-no-files-found: error
 
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: linux-x64
+            package: StreamEast-Linux-x64.deb
+          - runner: ubuntu-22.04-arm
+            target: linux-arm64
+            package: StreamEast-Linux-arm64.deb
+          - runner: macos-15
+            target: darwin-arm64
+            package: StreamEast-macOS-arm64.dmg
+          - runner: macos-15-intel
+            target: darwin-x64
+            package: StreamEast-macOS-x64.dmg
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set release version
+        run: ./scripts/release-version.ps1 -Stamp
+      - name: Build, extract and test native package
+        shell: bash
+        run: bash scripts/build-unix.sh "${{ matrix.target }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.target }}
+          path: target/installer/${{ matrix.package }}
+          if-no-files-found: error
+
   android:
+    if: github.ref == 'refs/heads/main'
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -61,7 +116,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [windows, android]
+    if: github.ref == 'refs/heads/main'
+    needs: [windows, unix, android]
     runs-on: windows-2025
     environment: production
     permissions:

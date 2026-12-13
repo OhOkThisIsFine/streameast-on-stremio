@@ -88,15 +88,15 @@ mod desktop {
     use serde_json::Value;
     use sha2::{Digest, Sha256};
     use std::collections::{HashMap, HashSet};
-    #[cfg(windows)]
+    #[cfg(not(target_os = "android"))]
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock};
     use url::Url;
 
     // Look beside this worker so a running game keeps its runtime across updates.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "android"))]
     fn node_executable(worker: &Path) -> PathBuf {
-        let bundled = worker.with_file_name("node.exe");
+        let bundled = worker.with_file_name(if cfg!(windows) { "node.exe" } else { "node" });
         if bundled.is_file() {
             bundled
         } else {
@@ -111,10 +111,7 @@ mod desktop {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
-        #[cfg(windows)]
         let mut command = Command::new(node_executable(&std::env::current_exe()?));
-        #[cfg(not(windows))]
-        let mut command = Command::new("node");
         command
             .args([
                 "--permission",
@@ -500,16 +497,17 @@ mod desktop {
     mod tests {
         use super::*;
 
-        #[cfg(windows)]
+        #[cfg(not(target_os = "android"))]
         #[test]
-        fn windows_prefers_node_beside_the_worker_and_falls_back_to_path() {
+        fn prefers_node_beside_the_worker_and_falls_back_to_path() {
+            use std::env::consts::EXE_SUFFIX;
             use std::fs;
 
             let dir =
                 std::env::temp_dir().join(format!("StreamEast test {}", rand::random::<u64>()));
             fs::create_dir(&dir).unwrap();
-            let worker = dir.join("streameast.exe");
-            let node = dir.join("node.exe");
+            let worker = dir.join(format!("streameast{EXE_SUFFIX}"));
+            let node = dir.join(format!("node{EXE_SUFFIX}"));
             assert_eq!(node_executable(&worker), Path::new("node"));
             fs::write(&node, []).unwrap();
             assert_eq!(node_executable(&worker), node);

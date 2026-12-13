@@ -10,10 +10,16 @@ if ($env:GITHUB_REPOSITORY -ne $repo -or $env:GITHUB_SHA -ne $head -or
 }
 $version = & "$PSScriptRoot/release-version.ps1"
 $tag = "v$version"
-$names = 'StreamEast-Setup.exe','StreamEast-Windows-x64.zip','StreamEast-Android.apk'
+$windows = 'StreamEast-Setup.exe','StreamEast-Windows-arm64.exe'
+$installers = $windows + @(
+    'StreamEast-Android.apk',
+    'StreamEast-Linux-x64.deb', 'StreamEast-Linux-arm64.deb',
+    'StreamEast-macOS-arm64.dmg', 'StreamEast-macOS-x64.dmg'
+)
+$names = $installers + 'StreamEast-Windows-x64.zip'
 $links = "https://github.com/$repo/releases"
 $readme = Get-Content README.md -Raw
-foreach ($file in $names[0],$names[2]) {
+foreach ($file in $installers) {
     if (!$readme.Contains("]($links/latest/download/$file)")) { throw "Missing README link for $file" }
 }
 $stage = "$PWD/target/installer"
@@ -22,8 +28,10 @@ $files = foreach ($file in $names) {
     $hashes[$file] = (Get-FileHash -LiteralPath "$stage/$file").Hash.ToLowerInvariant()
     "$stage/$file"
 }
-if ((Get-Item "$stage/StreamEast-Setup.exe").VersionInfo.ProductVersion.Trim() -ne $version) {
-    throw 'Windows installer version mismatch.'
+foreach ($file in $windows) {
+    if ((Get-Item "$stage/$file").VersionInfo.ProductVersion.Trim() -ne $version) {
+        throw "Installer version mismatch for $file"
+    }
 }
 
 function Get-Release {
@@ -37,7 +45,7 @@ $promote = [version]$version -gt [version]$latest.TrimStart('v')
 $existing = gh api --paginate "repos/$repo/releases" --jq '.[].tag_name'
 if ($existing -notcontains $tag) {
     if (git tag --list $tag) { throw "Refusing to reuse tag $tag." }
-    $notes = 'Install StreamEast-Setup.exe on Windows x64 or StreamEast-Android.apk on Android phones and Android TV. The ZIP contains the same Windows installer.'
+    $notes = 'Choose the installer for your device below. StreamEast-Setup.exe and the ZIP are Windows x64. The APK supports phones and Android TV. Linux packages are for Debian and Ubuntu. Mac previews are not notarized by Apple. See the [setup instructions](https://github.com/OhOkThisIsFine/streameast-on-stremio#readme).'
     gh release create $tag --repo $repo --target $head --draft --title "StreamEast $version" --notes $notes
 }
 

@@ -7,7 +7,11 @@ AppVersion={#AppVersion}
 VersionInfoVersion={#AppVersion}
 AppPublisher=StreamEast for Stremio
 PrivilegesRequired=lowest
+#ifdef NativeArm64
+ArchitecturesAllowed=arm64
+#else
 ArchitecturesAllowed=x64compatible
+#endif
 OutputDir=..\target\installer
 #ifdef Fixture
 AppId=StreamEastFixture

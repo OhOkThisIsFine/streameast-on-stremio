@@ -25,15 +25,34 @@ $version = ($metadata | ConvertFrom-Json).packages[0].version
 $worker = (Get-FileHash -LiteralPath "$root/target/release/streameast.exe").Hash.ToLowerInvariant()
 $launcher = (Get-FileHash -LiteralPath "$root/target/release/streameast-launcher.exe").Hash.ToLowerInvariant()
 
-$node = 'node-v26.15.0-win-x64'
-$runtime = Get-SetupArchive "$node.zip" "https://nodejs.org/dist/v26.15.0/$node.zip" `
-    '879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53'
+# Use native runners. Windows on Arm can also execute x64 binaries, so a
+# successful launch alone cannot verify the architecture of the payload.
+$arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+switch ($arch) {
+    'x64' {
+        $machine = [System.Reflection.PortableExecutable.Machine]::Amd64
+        $digest = '879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53'
+    }
+    'arm64' {
+        $machine = [System.Reflection.PortableExecutable.Machine]::Arm64
+        $digest = 'bc314197252db356d936f0e3d9c5e6f7fe3440769d1e34360994dae99cbdf32b'
+    }
+    default { throw "Unsupported Windows architecture $arch" }
+}
+$node = "node-v26.15.0-win-$arch"
+$runtime = Get-SetupArchive "$node.zip" "https://nodejs.org/dist/v26.15.0/$node.zip" $digest
 $zip = [IO.Compression.ZipFile]::OpenRead($runtime)
 try {
     [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry("$node/node.exe"), "$deps/node.exe", $true)
     [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry("$node/LICENSE"), "$deps/Node-LICENSE.txt", $true)
 } finally {
     $zip.Dispose()
+}
+foreach ($file in "$root/target/release/streameast.exe", "$root/target/release/streameast-launcher.exe", "$deps/node.exe") {
+    $reader = [System.Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead($file))
+    try {
+        if ($reader.PEHeaders.CoffHeader.Machine -ne $machine) { throw "Expected $arch in $file" }
+    } finally { $reader.Dispose() }
 }
 # The standalone download and the signed copy inside the pinned ZIP differ.
 $nodeHash = (Get-FileHash -LiteralPath "$deps/node.exe").Hash.ToLowerInvariant()
@@ -44,6 +63,7 @@ $archive = Get-SetupArchive 'compiler.zip' `
     'https://api.nuget.org/v3-flatcontainer/tools.innosetup/6.7.3/tools.innosetup.6.7.3.nupkg' `
     'f780898e402ff80612cc8d9fcb8c6e02932bd1cb4c900ffdaa31f9341cfb49f4'
 $defines = @("/DAppVersion=$version", "/DWorkerHash=$worker", "/DLauncherHash=$launcher", "/DNodeHash=$nodeHash")
+if ($arch -eq 'arm64') { $defines += '/DNativeArm64' }
 if ($Fixture) { $defines += '/DFixture' }
 
 # A fresh extraction prevents an old compiler or include file from affecting setup.

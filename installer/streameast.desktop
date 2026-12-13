@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=StreamEast
+Comment=Start the local StreamEast helper for Stremio
+Exec=/usr/lib/streameast/streameast
+Icon=streameast
+Terminal=false
+Categories=AudioVideo;Video;
