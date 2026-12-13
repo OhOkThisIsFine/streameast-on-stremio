@@ -49,11 +49,6 @@ Name: "{src}\sandbox\StartMenu\StreamEast for Stremio"; Filename: "{app}\{#Launc
 Name: "{userprograms}\StreamEast for Stremio"; Filename: "{app}\{#Launcher}"; Parameters: """{code:PlayerPath}"""; IconFilename: "{code:PlayerPath}"
 #endif
 
-#ifndef Fixture
-[Run]
-Filename: "{app}\{#Launcher}"; Parameters: """{code:PlayerPath}"" --install"; Flags: nowait skipifsilent; Check: FirstInstall
-#endif
-
 [UninstallDelete]
 Type: files; Name: "{app}\current.txt"
 Type: files; Name: "{app}\previous.txt"
@@ -68,9 +63,29 @@ begin
   Result := Player;
 end;
 
-function FirstInstall: Boolean;
+procedure OpenAddon;
+var
+  ErrorCode: Integer;
 begin
-  Result := NewInstall;
+#ifndef Fixture
+  if WizardSilent then Exit;
+#endif
+  if not NewInstall then begin
+#ifdef Fixture
+    SaveStringToFile(ExpandConstant('{src}\sandbox\offered.txt'), 'yes', False);
+    if FileExists(ExpandConstant('{src}\sandbox\decline.txt')) then Exit;
+#else
+    if SuppressibleMsgBox('Open Stremio to install the StreamEast add-on?',
+      mbConfirmation, MB_YESNO, IDNO) <> IDYES then Exit;
+#endif
+  end;
+#ifdef Fixture
+  SaveStringToFile(ExpandConstant('{src}\sandbox\opened.txt'), 'yes', False);
+#else
+  if not Exec(ExpandConstant('{app}\{#Launcher}'), '"' + Player + '" --install',
+      ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, ErrorCode) then
+    SuppressibleMsgBox('Could not open Stremio. ' + SysErrorMessage(ErrorCode), mbError, MB_OK, IDOK);
+#endif
 end;
 
 function InitializeSetup: Boolean;
@@ -189,6 +204,8 @@ begin
   if CurStep = ssPostInstall then begin
     SelectWorker;
     Shortcuts(False);
+    // Ordinary [Run] entries fire before this step selects the worker.
+    OpenAddon;
   end;
 end;
 

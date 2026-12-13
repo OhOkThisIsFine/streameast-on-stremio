@@ -14,6 +14,9 @@ final class Player {
 
     Player(Context context) { this.context = context; }
 
+    // Called from the Rust poster route on a worker thread.
+    byte[] poster(String label, String title) { return GamePoster.render(label, title); }
+
     // Called from Rust workers. The last native owner schedules WebView teardown.
     Session resolve(String library, String config, String origin, String agent, long timeoutMs) {
         Session session = new Session(timeoutMs);

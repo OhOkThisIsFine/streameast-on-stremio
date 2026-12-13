@@ -101,13 +101,23 @@ fn status(event: &Event) -> String {
 fn meta(game: &Event, base: &str) -> Value {
     let id = event_id(game);
     let state = status(game);
+    let format = poster_format();
     json!({
         "id": id, "type":"tv", "name":format!("{state} · {}",game.name),
         "genres":[game.sport], "posterShape":"landscape",
-        "poster":format!("{base}/poster/{id}.svg"),
+        "poster":format!("{base}/poster/{id}.{format}"),
         "description":format!("{} · {state} · {}",game.sport,game.name),
         "behaviorHints":{"isLive":true},
     })
+}
+
+fn poster_format() -> &'static str {
+    // Android device tests run the Rust server without an attached JVM.
+    #[cfg(target_os = "android")]
+    if crate::android::has_player() {
+        return "png";
+    }
+    "svg"
 }
 
 fn poster(event: &Event) -> String {
@@ -268,6 +278,7 @@ impl Channel {
 #[derive(Default)]
 struct Catalog {
     generation: u64,
+    requests: u64,
     mirrors: Vec<String>,
     games: Vec<Event>,
     channels: HashMap<String, Arc<Channel>>,
@@ -279,6 +290,7 @@ struct App {
     loader: Arc<dyn Loader>,
     catalog: Mutex<Catalog>,
     refresh_gate: Mutex<()>,
+    background_catalog: bool,
     base: String,
     port: u16,
 }
@@ -322,6 +334,24 @@ impl App {
         if self.catalog.lock().unwrap().generation != generation {
             return Ok(());
         }
+        self.load_catalog()
+    }
+
+    // Only the refresh leader visits mirrors. Keep the last successful schedule
+    // available while a slow mirror responds, and never poll an idle phone.
+    fn refresh_in_background(self: &Arc<Self>) -> Result<()> {
+        let app = self.clone();
+        thread::Builder::new()
+            .name("schedule".into())
+            .spawn(move || {
+                if let Ok(_leader) = app.refresh_gate.try_lock() {
+                    let _ = app.load_catalog();
+                }
+            })?;
+        Ok(())
+    }
+
+    fn load_catalog(&self) -> Result<()> {
         let (mirrors, games) = self.source.discover()?;
         let ids: HashSet<_> = games.iter().map(event_id).collect();
         let mut catalog = self.catalog.lock().unwrap();
@@ -392,13 +422,15 @@ impl App {
                 .map(|e| e.status())
                 .filter(|s| !s["activeSource"].is_null())
                 .collect();
-            let lookups: Vec<_> = self.catalog.lock().unwrap().channels.values().map(|c| {
+            let catalog = self.catalog.lock().unwrap();
+            let lookups: Vec<_> = catalog.channels.values().map(|c| {
                 let s = c.state.lock().unwrap();
                 json!({"firstSourceSeconds":s.first,"allSourcesSeconds":s.total,"complete":s.complete,
                     "waitingForSource":s.requested && s.engine.is_none() && !s.complete})
             }).collect();
             return Ok(Some(json(
                 json!({"version":env!("CARGO_PKG_VERSION"),"workerPort":self.port,
+                "catalogRequests":catalog.requests,"games":catalog.games.len(),
                 "issues":diagnostics::snapshot(),"playback":sessions,"lookups":lookups}),
             )));
         }
@@ -424,7 +456,16 @@ impl App {
             return Ok(Some(reply));
         }
         if let Some(m) = SPORTS.captures(path) {
-            self.refresh(true)?;
+            let warm = {
+                let mut catalog = self.catalog.lock().unwrap();
+                catalog.requests += 1;
+                catalog.generation != 0
+            };
+            if self.background_catalog && warm {
+                self.refresh_in_background()?;
+            } else {
+                self.refresh(!self.background_catalog)?;
+            }
             let extra = m.get(1).map_or("", |value| value.as_str());
             let query = form_urlencoded::parse(extra.as_bytes())
                 .find_map(|(key, value)| (key == "search").then(|| value.to_lowercase()))
@@ -446,6 +487,12 @@ impl App {
             .and_then(|p| p.strip_suffix(".svg"))
         {
             ("poster", id)
+        } else if let Some(id) = path
+            .strip_prefix("/poster/")
+            .and_then(|p| p.strip_suffix(".png"))
+            && poster_format() == "png"
+        {
+            ("png", id)
         } else if let Some((prefix, id)) =
             path.strip_suffix(".json").and_then(|p| p.rsplit_once('/'))
             && matches!(prefix, "/meta/tv" | "/stream/tv")
@@ -468,6 +515,13 @@ impl App {
             .cloned();
         match kind {
             "poster" => Ok(event.map(|game| body("image/svg+xml", poster(&game)))),
+            #[cfg(target_os = "android")]
+            "png" => event
+                .map(|game| {
+                    let image = crate::android::poster(&game.sport, &status(&game), &game.name)?;
+                    Ok(body("image/png", image))
+                })
+                .transpose(),
             "/meta/tv" => {
                 if let Some(game) = &event
                     && game.live
@@ -549,12 +603,20 @@ impl Server {
             base: format!("http://127.0.0.1:{port}"),
             catalog: Mutex::default(),
             refresh_gate: Mutex::default(),
+            background_catalog: false,
         };
         Ok(Self {
             listener: Arc::new(listener),
             closed: Arc::new(AtomicBool::new(false)),
             app: Arc::new(app),
         })
+    }
+
+    pub fn with_background_catalog(mut self) -> Self {
+        Arc::get_mut(&mut self.app)
+            .expect("configure before sharing")
+            .background_catalog = true;
+        self
     }
 
     pub fn with_updates(mut self, root: PathBuf, release: String) -> Self {
@@ -574,6 +636,9 @@ impl Server {
     }
 
     pub fn serve(&self) -> Result<()> {
+        if self.app.background_catalog {
+            self.app.refresh_in_background()?;
+        }
         // Coalesce wakeups. Expiry follows media deadlines and does not poll while idle.
         let (wake, activity) = mpsc::sync_channel(1);
         let app = self.app.clone();

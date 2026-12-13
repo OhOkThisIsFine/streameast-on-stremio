@@ -43,7 +43,18 @@ try {
             $old = '0' * 64
             [IO.File]::WriteAllText("$app/current.txt", $old)
         }
+        if ($pass -eq 'Reinstall') { New-Item -ItemType File -Path "$sandbox/decline.txt" | Out-Null }
         Invoke-FixtureSetup $setup
+        $offer = Join-Path $sandbox 'offered.txt'
+        $opened = Join-Path $sandbox 'opened.txt'
+        if ((Test-Path -LiteralPath $offer) -ne ($pass -ne 'Install')) {
+            throw "$pass should offer to open the add-on only on repeat installs."
+        }
+        if ((Test-Path -LiteralPath $opened) -ne ($pass -ne 'Reinstall')) {
+            throw "$pass should open the add-on on first install or an accepted offer."
+        }
+        if ($pass -ne 'Install') { Remove-Item -LiteralPath $offer }
+        if ($pass -ne 'Reinstall') { Remove-Item -LiteralPath $opened }
         if ([IO.File]::ReadAllText("$app/current.txt").Trim() -cne $worker -or
             (Get-FixtureHash "$release/streameast.exe") -ne $worker -or
             (Get-FixtureHash $launcherPath) -ne $launcher -or

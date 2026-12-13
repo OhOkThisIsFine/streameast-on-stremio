@@ -8,13 +8,14 @@
             android:textStyle="bold" android:textColor="#FFFFFF"/>
         <TextView style="@style/Line" android:id="@+id/status" android:textColor="#65F2BD"
             android:layout_marginTop="8dp" android:accessibilityLiveRegion="polite"/>
-        <TextView style="@style/Line" android:layout_marginTop="18dp"
+        <TextView style="@style/Line" android:id="@+id/instructions" android:layout_marginTop="18dp"
             android:text="In Stremio, add this URL once per account"/>
         <TextView style="@style/Line" android:id="@+id/url" android:textColor="#FFFFFF"
             android:layout_marginTop="6dp" android:textSize="15sp"/>
         <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content"
             android:orientation="vertical" android:layout_marginTop="10dp">
             <Button style="@style/Action" android:minWidth="260dp" android:id="@+id/open" android:text="Open in Stremio"/>
+            <Button style="@style/Action" android:id="@+id/browse" android:text="Browse games" android:visibility="gone"/>
             <Button style="@style/Action" android:id="@+id/copy" android:text="Copy add-on URL"/>
             <Button style="@style/Action" android:id="@+id/toggle" android:text="Start helper"/>
         </LinearLayout>

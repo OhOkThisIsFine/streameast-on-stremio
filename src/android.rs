@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result};
 use jni::{
     JNIEnv, JavaVM,
-    objects::{GlobalRef, JObject, JString, JValue},
+    objects::{GlobalRef, JByteArray, JObject, JString, JValue},
 };
 use serde_json::Value;
 use std::sync::{Mutex, OnceLock};
@@ -20,7 +20,7 @@ fn serve(env: &mut JNIEnv, service: JObject, player: JObject) -> Result<()> {
     if PLAYER.get().is_none() {
         let _ = PLAYER.set((env.get_java_vm()?, env.new_global_ref(player)?));
     }
-    let server = Server::bind(7000, String::new())?;
+    let server = Server::bind(7000, String::new())?.with_background_catalog();
     *SERVER.lock().unwrap() = Some(server.clone());
     // A stop may have arrived while binding. Publish the handle before checking.
     let result = match env
@@ -54,6 +54,28 @@ pub extern "system" fn Java_local_streameast_HelperService_stopServer(
     if let Some(server) = SERVER.lock().unwrap().as_ref() {
         server.shutdown();
     }
+}
+
+pub(crate) fn has_player() -> bool {
+    PLAYER.get().is_some()
+}
+
+pub(crate) fn poster(sport: &str, status: &str, name: &str) -> Result<Vec<u8>> {
+    let (vm, player) = PLAYER.get().context("Android player unavailable")?;
+    let mut env = vm.attach_current_thread()?;
+    env.with_local_frame(4, |env| {
+        let label = env.new_string(format!("{sport}  ·  {status}"))?;
+        let title = env.new_string(name)?;
+        let bytes = env
+            .call_method(
+                player,
+                "poster",
+                "(Ljava/lang/String;Ljava/lang/String;)[B",
+                &[JValue::Object(&label), JValue::Object(&title)],
+            )?
+            .l()?;
+        Ok(env.convert_byte_array(JByteArray::from(bytes))?)
+    })
 }
 
 struct Session(GlobalRef);

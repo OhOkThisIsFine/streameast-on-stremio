@@ -38,6 +38,7 @@ type Gate = (mpsc::Sender<()>, mpsc::Receiver<()>);
 struct Fixture {
     hidden: AtomicBool,
     offline: AtomicBool,
+    schedule: Mutex<Option<Gate>>,
     empty: AtomicBool,
     first: Mutex<Option<Gate>>,
     gate: Mutex<Option<Gate>>,
@@ -47,6 +48,11 @@ struct Fixture {
 
 impl Source for Fixture {
     fn discover(&self) -> Result<(Vec<String>, Vec<Event>)> {
+        let schedule = self.schedule.lock().unwrap().take();
+        if let Some((started, release)) = schedule {
+            started.send(())?;
+            release.recv_timeout(SOCKET_TIMEOUT)?;
+        }
         if self.offline.load(Ordering::Relaxed) {
             bail!("upstream failure at {INDEX}")
         }
@@ -148,8 +154,16 @@ struct Local {
 
 impl Local {
     fn start() -> Self {
-        let fixture = Arc::new(Fixture::default());
+        Self::configured(Arc::new(Fixture::default()), false)
+    }
+
+    fn configured(fixture: Arc<Fixture>, background: bool) -> Self {
         let server = Server::with_source(0, fixture.clone(), fixture.clone()).unwrap();
+        let server = if background {
+            server.with_background_catalog()
+        } else {
+            server
+        };
         let worker = server.clone();
         let base = format!("http://127.0.0.1:{}", server.port());
         Self {
@@ -434,6 +448,33 @@ fn premium_and_unknown_requests_do_not_resolve_upstream_links() {
     let response = local.get("/catalog/tv/sports.json");
     assert_eq!(response.status(), 502);
     assert!(!response.text().unwrap().contains("private="));
+}
+
+#[test]
+fn background_schedule_preloads_and_serves_games_during_a_refresh() {
+    let fixture = Arc::new(Fixture::default());
+    let (started, seen) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    *fixture.schedule.lock().unwrap() = Some((started, wait));
+    let local = Local::configured(fixture, true);
+    seen.recv_timeout(SOCKET_TIMEOUT).unwrap();
+    assert_eq!(local.json("/diagnostics.json")["catalogRequests"], 0);
+    assert_eq!(local.json("/manifest.json")["name"], "StreamEast");
+    release.send(()).unwrap();
+    // A metadata request joins the initial fetch before the next one is held.
+    assert!(!local.json(META)["meta"].is_null());
+    let (started, seen) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    *local.fixture.schedule.lock().unwrap() = Some((started, wait));
+    let games = local.json("/catalog/tv/sports.json");
+    seen.recv_timeout(SOCKET_TIMEOUT).unwrap();
+    assert_eq!(games["metas"].as_array().unwrap().len(), 5);
+    let search = local.json("/catalog/tv/sports/search=blue+jays.json");
+    assert_eq!(search["metas"].as_array().unwrap().len(), 1);
+    let report = local.json("/diagnostics.json");
+    assert_eq!(report["games"], 5);
+    assert_eq!(report["catalogRequests"], 2);
+    release.send(()).unwrap();
 }
 
 #[test]

@@ -37,8 +37,8 @@ This builds just the selected CPU architecture, updates the app, launches it and
 Append `-DeviceTests` to the serial command to cross-compile and run the Rust server suite on the device with local HLS fixtures. It runs separately from the APK and removes its temporary binary afterward. The desktop subprocess test stays in the Windows suite. Check the app itself on both device types as follows.
 
 1. On a phone and TV, open **StreamEast** and check for **Ready on this device**. On TV, use the D-pad and center button to stop and restart the helper.
-2. Choose **Open in Stremio**. If the client ignores the link, add `http://127.0.0.1:7000/manifest.json` manually in Stremio. An existing account with this URL already installed can use it on each device running the helper.
-3. Switch to Stremio, browse **Discover → TV → StreamEast**, and try **Watch Live** on an authorized broadcast. Verify playback continues with the helper screen in the background.
+2. On phones, choose **Open in Stremio Web** and verify the install prompt shows `http://127.0.0.1:7000/manifest.json`. Check **Browse games** opens the StreamEast catalog. On TV check **Open in Stremio**. Use the same signed-in account on both devices.
+3. Switch to Stremio, browse **Discover → TV channel → StreamEast**, and try **Watch Live** on an authorized broadcast. Verify playback continues with the helper screen in the background.
 4. Return to StreamEast and select **Stop helper** when done. Reopen it after a reboot.
 
 For the combined Windows and Android checks run `pwsh -File scripts/verify.ps1 -Android`.

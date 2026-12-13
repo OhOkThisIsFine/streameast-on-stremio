@@ -20,6 +20,8 @@ On Windows, FFmpeg and FFprobe can compare motion and sound. For a confirmed par
 
 Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helper runs.
 
+- On Android, the helper loads the schedule at startup. `games` counts the events in the last successful schedule. `catalogRequests` counts local catalog requests, excluding startup. A zero count after opening Discover means no catalog request reached this helper. Browsing returns the loaded schedule while refreshing it for the next visit.
+
 - In `lookups`, compare `firstSourceSeconds` with `allSourcesSeconds`. These exclude schedule loading and video transfer.
 - In `playback`, check `activeSource`, `lastHandoffFromSource`, `lastHandoffReason` and `lastAlignment`. `overlapTrims` counts successful edits.
 - `lastHandoffGapSeconds` includes normal request spacing. `lastHandoffShortfallSeconds` estimates delivery time beyond the queued buffer. Neither measures what the viewer saw.

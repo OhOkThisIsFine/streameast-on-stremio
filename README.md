@@ -16,7 +16,7 @@ Mac previews are not notarized by Apple. macOS may block them.
 ## Windows Setup
 
 1. Install [Stremio Desktop](https://www.stremio.com/downloads) if you don’t have it.
-2. Run the installer matching your processor. Setup opens Stremio on install.
+2. Run the installer matching your processor. Choose **Yes** if asked to open Stremio.
 3. Select **Install** in Stremio.
 4. Open **Discover → TV → StreamEast**, choose a game and select **Watch Live**.
 
@@ -26,9 +26,9 @@ In **Add-ons → Add add-on**, paste `http://127.0.0.1:7000/manifest.json` and c
 ## Android Setup
 
 1. Install [Stremio](https://www.stremio.com/downloads) on your phone or Android TV if you don’t have it.
-2. Install the APK and open **StreamEast**.
-3. Select **Open in Stremio**, then **Install**.
-4. Open **Discover → TV → StreamEast**, choose a game and select **Watch Live**.
+2. Install the APK and open **StreamEast**. Wait for **Ready on this device**.
+3. Select **Open in Stremio Web** on your phone or **Open in Stremio** on TV. Use the same Stremio account and select **Install**.
+4. In Stremio, open **Discover → TV channel → StreamEast**, choose a live game and select **Watch Live**.
 
 Reopen **StreamEast** after restarting your device.
 

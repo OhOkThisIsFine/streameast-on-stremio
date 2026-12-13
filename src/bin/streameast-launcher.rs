@@ -124,7 +124,7 @@ fn launch(exe: &Path, install: bool) -> Result<()> {
     // Only offer an add-on from the local listener we just started.
     if install && supervisor.is_err() {
         anyhow::bail!(
-            "Could not start StreamEast on port 7000. Quit Stremio and reopen it from the Start menu."
+            "Could not start StreamEast on port 7000. After playback ends, quit Stremio from the system tray and run setup again."
         );
     }
     let mut app = player_command(exe, install)?.spawn()?;
@@ -179,11 +179,11 @@ fn main() {
 }
 
 #[test]
-fn only_initial_setup_opens_the_addon_prompt() {
+fn only_install_mode_opens_the_addon_prompt() {
     let exe = Path::new("Example Player/stremio-shell-ng.exe");
     assert_eq!(player_command(exe, false).unwrap().get_args().count(), 0);
-    let first = player_command(exe, true).unwrap();
-    let mut args = first.get_args();
+    let install = player_command(exe, true).unwrap();
+    let mut args = install.get_args();
     let arg = args.next().unwrap();
     assert!(args.next().is_none());
     let link = url::Url::parse(arg.to_str().unwrap()).unwrap();

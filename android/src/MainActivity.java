@@ -2,13 +2,14 @@ package local.streameast;
 
 import android.app.Activity;
 import android.content.*;
+import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Bundle;
 import android.widget.*;
 
 public final class MainActivity extends Activity {
     private static final String URL = "http://127.0.0.1:7000/manifest.json";
-    private Button open, toggle;
+    private Button open, browse, toggle;
     private TextView status;
     private Intent helper;
 
@@ -19,23 +20,42 @@ public final class MainActivity extends Activity {
         status = findViewById(R.id.status);
         toggle = findViewById(R.id.toggle);
         open = findViewById(R.id.open);
+        browse = findViewById(R.id.browse);
         ((TextView) findViewById(R.id.url)).setText(URL);
         findViewById(R.id.copy).setOnClickListener(v -> {
             getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("StreamEast", URL));
             Toast.makeText(this, "Add-on URL copied", Toast.LENGTH_SHORT).show();
         });
-        open.setOnClickListener(v -> {
-            try {
-                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(URL.replace("http:", "stremio:"))));
-            } catch (ActivityNotFoundException e) {
-                Toast.makeText(this, "Install Stremio or add the URL manually in Add-ons", Toast.LENGTH_LONG).show();
-            }
-        });
+        boolean tv = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK)
+                == Configuration.UI_MODE_TYPE_TELEVISION;
+        if (tv) {
+            open.setOnClickListener(v -> launch(URL.replace("http:", "stremio:"), "Install Stremio on your TV"));
+        } else {
+            // Stremio Mobile upgrades the HTTP manifest to HTTPS during installation.
+            String web = "https://web.stremio.com/#/";
+            String manifest = Uri.encode(URL);
+            String missing = "Install a browser to open Stremio Web";
+            open.setText("Open in Stremio Web");
+            open.setOnClickListener(v -> launch(web + "addons?addon=" + manifest, missing));
+            browse.setVisibility(android.view.View.VISIBLE);
+            browse.setOnClickListener(v -> launch(web + "discover/" + manifest + "/tv/sports", missing));
+            ((TextView) findViewById(R.id.instructions)).setText(
+                    "Use the same Stremio account in your browser and the app.");
+        }
         toggle.setOnClickListener(v -> {
             if (HelperService.state == HelperService.State.READY) stopService(helper);
             else startForegroundService(helper);
         });
         if (saved == null) startForegroundService(helper);
+    }
+
+    private void launch(String url, String missing) {
+        try {
+            // Keep the browser out of the helper's task when reopening from the launcher.
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, missing, Toast.LENGTH_LONG).show();
+        }
     }
 
     @Override protected void onStart() {
@@ -58,6 +78,7 @@ public final class MainActivity extends Activity {
             case STOPPED -> "Helper stopped";
         });
         open.setEnabled(state == HelperService.State.READY);
+        browse.setEnabled(open.isEnabled());
         toggle.setEnabled(state != HelperService.State.STARTING);
         toggle.setText(open.isEnabled() ? "Stop helper" : "Start helper");
         if (open.isEnabled()) open.requestFocus();

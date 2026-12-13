@@ -126,7 +126,7 @@ try {
         -Version $version -VersionCode $versionCode @options
     if ($Serial) {
         & $adb -s $Serial install -r $apk
-        & $adb -s $Serial shell am start -W -n local.streameast/.MainActivity
+        & $adb -s $Serial shell am start -W --activity-clear-top -n local.streameast/.MainActivity
         $port = (& $adb -s $Serial forward tcp:0 tcp:7000).Trim()
         try {
             $manifest = Invoke-RestMethod "http://127.0.0.1:$port/manifest.json" -NoProxy
