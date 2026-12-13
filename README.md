@@ -4,18 +4,25 @@ Browse live games and upcoming events from [StreamEast](https://gostreameast.lin
 
 ## Run on Windows
 
-Use Python 3.13 and Node.js 26 on your PATH. In PowerShell, run these commands from this folder once.
+The Windows release uses a Rust launcher and playback worker. It needs Stremio Desktop and Node.js 26 on PATH for the site's pinned native player adapter. The two Rust executables are ready to run in a release package. Building from source also needs current stable Rust with the MSVC build tools and Windows SDK.
+
+Unpack the Windows package and run this once in PowerShell from that directory. The same command in a source checkout builds the release first.
 
 ```powershell
-python -m pip install -r requirements.txt
 .\Install-Stremio.ps1
 ```
 
-Use your normal **Stremio** shortcut. The installer updates existing per-user Start menu, taskbar and desktop shortcuts for `stremio-shell-ng.exe` with no custom arguments. The launcher starts a windowless, loopback-only helper before opening Stremio. It exits when Stremio quits. If closing the window leaves Stremio in the tray, use **Quit** from the tray to stop both. Opening the executable directly or via a protocol link bypasses the shortcuts.
+Open **Stremio** as usual through its Start menu, taskbar or desktop shortcut. The launcher binds only to the local machine and follows the desktop process, including its tray lifetime. Opening the original executable directly or via a protocol link bypasses the shortcut. If Stremio replaces the shortcuts, run the installer again. Use `.\Install-Stremio.ps1 -Restore` to restore the original shortcuts.
 
-The installer copies the add-on and backs up the original shortcuts under `%LOCALAPPDATA%\StreamEast-on-Stremio`. Run it again after updating this project or if a Stremio update replaces a shortcut. Run `.\Install-Stremio.ps1 -Restore` to put the original shortcuts back. This leaves the local files and Stremio add-on entry in place.
+### Updating without interrupting a game
 
-For manual startup, run `python addon.py` or double-click **Start StreamEast.cmd**. A manually started helper stays open until you stop it with Ctrl+C. The launcher leaves an existing listener on port 7000 alone.
+The first migration from the Python launcher takes effect after **Quit** in the Stremio tray menu and one normal launch. Keep the existing manifest. The installer leaves an open game alone.
+
+For future updates run the installer from the new package. It copies a separate worker into `%LOCALAPPDATA%\StreamEast-on-Stremio\releases` under its SHA-256 digest and switches the local release pointer atomically. The launcher checks the worker's hash and manifest before directing a new catalog, detail or stream lookup to it. A failed candidate leaves the working process in place. Use `.\Install-Stremio.ps1 -Rollback` to reselect the preceding Rust worker once a second release has been installed.
+
+The launcher handles Stremio requests on port 7000. Each worker advertises its own private loopback port for video and posters. The media goes directly to the player. Previously used workers stay available until Stremio quits because the player can reuse cached links. This uses some extra memory per release. A fresh stream lookup can pick up new playback code. An open game retains its current code. A changed launcher takes effect at the next desktop start. Updates come from a locally installed package.
+
+For manual operation the package also includes `Start StreamEast.cmd`. This starts a single worker without automatic release switching. Stop it with Ctrl+C.
 
 ## Install once
 
@@ -31,7 +38,7 @@ Each catalog refresh reads the [current directory](https://gostreameast.link/). 
 
 When you open a game, the add-on compares its free server menus across the distinct working sites. It groups matching event paths, server numbers and labels and deduplicates playlist URLs. All available feeds share one Auto entry.
 
-If a server fails to supply a playable link, the add-on tries another mirror offering that choice. It keeps the remaining mirrors as backups for playlist and media failures. During playback it checks for a matching variant and segment before switching.
+If a server fails to supply a playable link, the add-on tries another mirror offering that choice. It keeps the remaining mirrors as backups for playlist and media failures. For a master playlist Auto follows its first advertised rendition. It checks segment identity before using another mirror for an existing request.
 
 ## Automatic playback recovery
 
@@ -39,23 +46,39 @@ With multiple feeds, Auto checks their playlists in parallel when playback start
 
 Stremio's bundled player started three segments from live in local tests. If those segments cover less than three HLS target durations and the playlist has enough history, the helper starts a little further behind live to absorb delivery gaps. It fetches one segment ahead and checks alternate playlists as you watch. The buffer expires after a full playlist window without segment requests.
 
-- The helper compares occasional samples by hash, then uses local FFmpeg and FFprobe when available to compare sound, motion, encoding and timing. It checks your PATH and the Windows Stremio installation. Without those tools, identical segments can still establish a match.
+- The helper compares occasional samples byte for byte, then uses local FFmpeg and FFprobe when available to compare sound, motion, encoding and timing. It checks your PATH and the Windows Stremio installation. Without those tools, identical segments can still establish a match.
 - If a download stalls, a verified, time-aligned source can supply the segment. The helper refreshes that source alongside the active playlist. Both requests share a deadline, and the losing transfer is cancelled when possible. A complete playlist switch can keep decoder continuity when the content match, expected next segment and transport clock all agree.
+- A playlist that falls behind by 1.5 target durations triggers a check. Auto defers an independent cut if the current feed has more playable segments or the estimated buffer covers a half-target retry and measured recovery time. A temporary playlist error can also reuse the last good window.
 - If the broadcast fails, the helper checks backup playlists in parallel and tries replacement video one feed at a time. It skips already played windows on a return to a previous feed. A measured offset, shared program dates or the estimated buffer guide where to resume.
 - For a different broadcast the helper marks the cut and shifts supported MPEG-TS audio, video and program clock timestamps together in memory. This keeps the player clock moving without transcoding. Commentary or camera angles may change, and playback can still pause, skip or repeat action. If Stremio stops requesting the playlist or all feeds fail, reopen the game.
 
 The helper budgets four bytes of optional comparison downloads per 188 bytes of unique MPEG-TS media served, about **2.13%**. That is one equal-size sample per 47 segments, shared across the alternatives. This design uses the [MPEG-TS header size](https://www.itu.int/epublications/publication/itu-t-j-1-2024-01-terms-definitions-and-acronyms-for-television-and-sound-transmission-and-integrated-broadband-cable-networks) as a yardstick. Matching can take several minutes. Playlist checks, recovery transfers, protocol overhead and an unused prefetched segment can add traffic beyond that budget.
 
-Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helper is running. Under `playback`, `activeSource` is the position in the deduplicated feed list. The report distinguishes aligned segment recoveries, seamless playlist switches and emergency switches. `lastHandoffGapSeconds` measures the interval between the last delivery on one feed and the first on the next. This includes normal spacing between requests and cannot measure a visible pause directly. Counts cover this process only. The report omits paths and private links.
+Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helper is running. Under `playback`, `activeSource` is the position in the deduplicated feed list. The report distinguishes aligned segment recoveries, seamless playlist switches and emergency switches. `lastHandoffGapSeconds` measures the interval between the last delivery on one feed and the first on the next. This includes normal spacing between requests and cannot measure a visible pause directly. Use `deferredSwitches` for retries that avoided an immediate cut, `timestampCorrections` for clock adjustments within a source and `estimatedBufferSeconds` for estimated queued video. A timestamp adjustment cannot restore missing action or synchronize different camera feeds. The launcher aggregates playback counters across running versions. The report omits paths and private links.
 
 ## Options and availability
 
-- To put a listed mirror first, use a command such as `python addon.py --mirror https://www.streameast.ga`. Other working mirrors still contribute choices.
-- If the port is busy, use `python addon.py --port PORT` with a free port and install the manifest URL printed on startup.
+- To put a listed mirror first, start a worker with `.\streameast.exe --mirror https://www.streameast.ga`. Other working mirrors still contribute choices.
+- For a different manual port, use `.\streameast.exe --port PORT` and install the URL printed on startup.
 - Games may appear before feeds go live. The add-on omits games marked Premium-only and skips protected or unsupported feeds.
-- `catalog.py` reads the public schedule and `provider.py` resolves the free choices. `native.cjs` accepts only the verified version of the site's native HLS client.
-- The native playlists can reference image-wrapped video packets. `playback.py` restores MPEG-TS and `addon.py` serves local HLS URLs. Video stays in memory without transcoding or recording. This is why the service must remain running.
+- `src/catalog.rs` merges schedules and `src/provider.rs` selects the free choices. The embedded `native.cjs` accepts only the verified version of the site's native player. Its Node process runs at link discovery and mirror resolution.
+- `src/media.rs` validates media and restores image-wrapped MPEG-TS packets. `src/engine.rs` manages playback and asks `src/timing.rs` to adjust transport clocks. Video stays in memory without transcoding or recording.
 
-## Verify changes
+## Android and verification
 
-Run `python -m unittest discover -v` for offline parser, media and HTTP tests and `node --check native.cjs` for JavaScript syntax. Use only streams you have permission to watch.
+The portable Rust library builds independently of the desktop HTTP client and player resolver. A host supplies playlist and segment reads through `buffer::Loader`. The Android ARM64 check covers the core, including HLS recovery and exact matching. It does not produce an Android application. A standalone phone or tablet still needs platform networking, a compatible player resolver and an Android service. A PC-hosted version would need a separate opt-in HTTPS address usable by the phone and access controls. The Windows installation keeps loopback-only access.
+
+From a checkout run the following offline tests after fetching dependencies and installing the Android target.
+
+```powershell
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo test --locked --lib --no-default-features
+cargo check --locked --lib --no-default-features --target aarch64-linux-android
+node --check native.cjs
+```
+
+On Windows with Stremio, FFmpeg, and Python 3 installed, `cargo test --locked --test mpv -- --ignored --nocapture` drives the bundled mpv engine through a simulated outage using generated H.264 and AAC. It uses a separate local port with no real broadcast requests.
+
+The previous Python implementation remains available for comparisons and as a fallback. Its tests use `python -m unittest discover -v` with `requirements.txt` installed. The Rust installation needs no Python runtime. Use only streams you have permission to watch.

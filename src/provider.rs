@@ -1,0 +1,492 @@
+//! Resolve only advertised free broadcasts. Keep matching mirrors in reserve.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backup {
+    pub origin: String,
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Broadcast {
+    pub name: String,
+    pub url: String,
+    pub backups: Vec<Backup>,
+}
+
+#[cfg(feature = "desktop")]
+pub use desktop::{broadcasts, resolve};
+
+#[cfg(feature = "desktop")]
+mod desktop {
+    use super::{Backup, Broadcast};
+    use crate::catalog::{AGENT, Visit};
+    use crate::diagnostics;
+    use crate::schedule::{Event, class, is_mirror, label};
+    use anyhow::{Result, ensure};
+    use rayon::prelude::*;
+    use regex::Regex;
+    use scraper::{Html, Selector};
+    use serde_json::{Value, json};
+    use std::collections::{HashMap, HashSet};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, LazyLock, Mutex};
+    use url::Url;
+
+    // This is the only desktop-specific step. The pinned adapter and its worker
+    // ship together, so replacing the installation cannot change a running worker.
+    fn run_player(library: &str, config: &Value, origin: &str) -> Result<Option<String>> {
+        let mut command = Command::new("node");
+        command
+            .args([
+                "--permission",
+                "--allow-net",
+                "--disallow-code-generation-from-strings",
+                "--input-type=commonjs",
+                "--eval",
+                include_str!("../native.cjs"),
+            ])
+            .env_clear();
+        for key in ["SystemRoot", "PATH"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let message =
+            json!({"library":library, "config":config, "origin":origin, "userAgent":AGENT});
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let sent = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(message.to_string().as_bytes());
+        let output = child.wait_with_output()?;
+        sent?;
+        ensure!(output.status.success(), "Player version or Node error");
+        let data: Value = serde_json::from_slice(&output.stdout)?;
+        Ok(data["url"].as_str().map(str::to_owned))
+    }
+
+    fn report_player(origin: &str, html: &str) {
+        static HIDDEN: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)display\s*:\s*none|live chat").unwrap());
+        let document = Html::parse_document(html);
+        for frame in document.select(&Selector::parse("iframe[src]").unwrap()) {
+            if frame.attr("hidden").is_some()
+                || frame.value().attrs().any(|(_, v)| HIDDEN.is_match(v))
+            {
+                continue;
+            }
+            let Ok(url) = Url::parse(origin).and_then(|base| base.join(frame.attr("src").unwrap()))
+            else {
+                continue;
+            };
+            if url.host_str() == Some("auth.streamea.st") {
+                continue;
+            }
+            let reason = if url
+                .path()
+                .to_ascii_lowercase()
+                .ends_with("/clearkeyembed.php")
+            {
+                "Unsupported protected player"
+            } else {
+                "Unsupported embedded player"
+            };
+            diagnostics::report(reason, url.as_str());
+            return;
+        }
+        diagnostics::report("Unsupported player", origin);
+    }
+
+    fn player_config(origin: &str, page: &str) -> Option<(String, Value)> {
+        static BOOT: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"var\s+_seEsBoot\s*=\s*(\{.*?\})\s*;").unwrap());
+        static SCRIPT: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"src="(/js/se-es-main\.js(?:\?[^"]*)?)""#).unwrap());
+        let (Some(boot), Some(script)) = (BOOT.captures(page), SCRIPT.captures(page)) else {
+            report_player(origin, page);
+            return None;
+        };
+        let config: Value = serde_json::from_str(&boot[1]).ok()?;
+        let endpoint = config["hs"].as_str();
+        if endpoint != Some("https://hs.embedse.com/v/hs") {
+            diagnostics::report("Unsupported player host", endpoint.unwrap_or(origin));
+            return None;
+        }
+        Some((
+            format!("{origin}{}", html_escape::decode_html_entities(&script[1])),
+            config,
+        ))
+    }
+
+    // Share a script download across parallel server choices on the same mirror.
+    // Scope the cache to discovery, so errors and obsolete scripts cannot persist.
+    type Library = Arc<Mutex<Option<Arc<String>>>>;
+    #[derive(Default)]
+    struct Player {
+        scripts: Mutex<HashMap<String, Library>>,
+    }
+
+    impl Player {
+        fn script(&self, url: &str) -> Result<Arc<String>> {
+            let slot = self
+                .scripts
+                .lock()
+                .unwrap()
+                .entry(url.to_owned())
+                .or_default()
+                .clone();
+            let mut cached = slot.lock().unwrap();
+            if let Some(script) = &*cached {
+                return Ok(script.clone());
+            }
+            let (_, library) = Visit::new(&[])?.page(url)?;
+            let library = Arc::new(library);
+            *cached = Some(library.clone());
+            Ok(library)
+        }
+
+        fn resolve(&self, option: &Backup, first: Option<&str>) -> Option<String> {
+            if !is_mirror(&option.origin) || !option.path.starts_with('/') {
+                return None;
+            }
+            let fresh;
+            let page = if let Some(html) = first {
+                html
+            } else {
+                let (host, html) = Visit::new(&[])
+                    .ok()?
+                    .page(&format!("{}{}", option.origin, option.path))
+                    .ok()?;
+                if host != option.origin {
+                    return None;
+                }
+                fresh = html;
+                &fresh
+            };
+            let (script, config) = player_config(&option.origin, page)?;
+            let library = self.script(&script).ok()?;
+            let url = match run_player(&library, &config, &option.origin) {
+                Ok(url) => url?,
+                Err(_) => {
+                    diagnostics::report("Player version or Node error", &option.origin);
+                    return None;
+                }
+            };
+            if url.starts_with("https://hs.embedse.com/") {
+                Some(url)
+            } else {
+                if !url.is_empty() {
+                    diagnostics::report("Unsupported playlist host", &url);
+                }
+                None
+            }
+        }
+    }
+
+    pub fn resolve(option: &Backup) -> Option<String> {
+        Player::default().resolve(option, None)
+    }
+
+    fn choices(game: &Event, html: &str) -> Vec<(String, String)> {
+        let document = Html::parse_document(html);
+        let menu = Selector::parse(r#"a[class*="stream-alt-item"]"#).unwrap();
+        let free = Selector::parse(".stream-alt-free-badge").unwrap();
+        let title = Selector::parse("span.stream-alt-name").unwrap();
+        let mut entries = document.select(&menu).peekable();
+        // A menu with only paid or malformed entries must not trigger the fallback.
+        if entries.peek().is_none() && html.contains("se-player-root") {
+            return vec![(format!("{}1", game.path), game.sport.clone())];
+        }
+        let mut result = Vec::new();
+        for link in entries {
+            if !class(link, "stream-alt-item")
+                || class(link, "stream-alt-item-pro")
+                || link.select(&free).next().is_none()
+            {
+                continue;
+            }
+            let Some(path) = link.attr("href") else {
+                continue;
+            };
+            if !path.strip_prefix(&game.path).is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+            }) {
+                continue;
+            }
+            let Some(name) = link
+                .select(&title)
+                .next()
+                .map(label)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if let Some((_, previous)) = result.iter_mut().find(|(p, _)| p == path) {
+                *previous = name;
+            } else {
+                result.push((path.to_owned(), name));
+            }
+        }
+        result
+    }
+
+    pub fn broadcasts(mirrors: &[String], game: &Event) -> Result<Vec<Broadcast>> {
+        let player = Player::default();
+        let menu = |mirror: &str| {
+            Visit::new(mirrors)
+                .ok()?
+                .page(&format!("{mirror}{}", game.path))
+                .ok()
+        };
+        Ok(collect(mirrors, game, menu, |option, page| {
+            player.resolve(option, page)
+        }))
+    }
+
+    fn collect(
+        mirrors: &[String],
+        game: &Event,
+        menu: impl Fn(&str) -> Option<(String, String)> + Sync,
+        select: impl Fn(&Backup, Option<&str>) -> Option<String> + Sync,
+    ) -> Vec<Broadcast> {
+        if game.premium {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        let unique: Vec<_> = mirrors.iter().filter(|m| seen.insert(*m)).collect();
+        let menus: Vec<_> = unique.par_iter().map(|mirror| menu(mirror)).collect();
+        let mut pages = HashMap::new();
+        let mut groups: Vec<Vec<Backup>> = Vec::new();
+        let mut indexes = HashMap::new();
+        for (origin, page) in menus.into_iter().flatten() {
+            if !is_mirror(&origin) || pages.contains_key(&origin) {
+                continue;
+            }
+            // Match both label and number. Mirrors sometimes reuse a number for
+            // different broadcasts, or a label for several independent feeds.
+            for (path, name) in choices(game, &page) {
+                let index = indexes
+                    .entry((path.clone(), name.to_lowercase()))
+                    .or_insert_with(|| {
+                        groups.push(Vec::new());
+                        groups.len() - 1
+                    });
+                groups[*index].push(Backup {
+                    origin: origin.clone(),
+                    path,
+                    name,
+                });
+            }
+            pages.insert(origin, page);
+        }
+        let primary = format!("{}1", game.path);
+        let working: Vec<_> = groups
+            .par_iter()
+            .map(|options| {
+                options.iter().enumerate().find_map(|(index, option)| {
+                    let first = (option.path == primary).then(|| pages[&option.origin].as_str());
+                    select(option, first).map(|url| (url, &options[index..]))
+                })
+            })
+            .collect();
+
+        let mut feeds: Vec<Broadcast> = Vec::new();
+        let mut labels = HashSet::new();
+        for (url, options) in working.into_iter().flatten() {
+            if let Some(feed) = feeds.iter_mut().find(|feed| feed.url == url) {
+                feed.backups.extend_from_slice(options);
+                continue;
+            }
+            let mut name = options[0].name.clone();
+            let mut suffix = 2;
+            while !labels.insert(name.to_lowercase()) {
+                name = format!("{} ({suffix})", options[0].name);
+                suffix += 1;
+            }
+            feeds.push(Broadcast {
+                name,
+                url,
+                backups: options[1..].to_owned(),
+            });
+        }
+        feeds
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const FIRST: &str = "https://www.streameast.ga";
+        const NEXT: &str = "https://www.streameast.ch";
+
+        fn game() -> Event {
+            Event::new("/nba/final/", "Blue vs Gold", "NBA", true)
+        }
+
+        fn entry(number: &str, name: &str) -> String {
+            format!(
+                "<a href='/nba/final/{number}' class='stream-alt-item'><span class='stream-alt-free-badge'></span><span class='stream-alt-name'>{name}</span></a>"
+            )
+        }
+
+        #[test]
+        fn preserve_preferred_order_and_defer_mirrored_backups() {
+            let preferred = entry("1", "Server 1") + &entry("2", "Blue");
+            let secondary =
+                entry("1", "  sERVER  1  ") + &entry("2", "Gold") + &entry("7", "Late addition");
+            let menu = |origin: &str| {
+                Some((
+                    origin.to_string(),
+                    if origin == FIRST {
+                        preferred.clone()
+                    } else {
+                        secondary.clone()
+                    },
+                ))
+            };
+            let feeds = collect(
+                &[FIRST.into(), NEXT.into()],
+                &game(),
+                menu,
+                |option, first| {
+                    if option.path.ends_with("/1") {
+                        assert_eq!(first, Some(preferred.as_str()));
+                    } else {
+                        assert!(first.is_none());
+                    }
+                    Some(option.name.clone())
+                },
+            );
+            assert_eq!(
+                feeds.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+                ["Server 1", "Blue", "Gold", "Late addition"]
+            );
+            assert_eq!(feeds[0].backups.len(), 1);
+            assert_eq!(feeds[0].backups[0].origin, NEXT);
+        }
+
+        #[test]
+        fn different_labels_can_share_a_playlist_or_reuse_a_number() {
+            let mirrors = [FIRST.into(), NEXT.into()];
+            let menu = |origin: &str| {
+                Some((
+                    origin.to_owned(),
+                    entry("1", if origin == FIRST { "Home" } else { "Away" }),
+                ))
+            };
+            let feeds = collect(&mirrors, &game(), menu, |_, _| Some("shared".into()));
+            assert_eq!(feeds.len(), 1);
+            assert_eq!(feeds[0].name, "Home");
+            assert_eq!(feeds[0].backups[0].origin, NEXT);
+
+            let feeds = collect(
+                &mirrors,
+                &game(),
+                |origin| {
+                    Some((
+                        origin.to_owned(),
+                        entry(if origin == FIRST { "1" } else { "2" }, "Local"),
+                    ))
+                },
+                |option, _| Some(option.origin.clone()),
+            );
+            assert_eq!(feeds.len(), 2);
+            assert_eq!(feeds[0].name, "Local");
+            assert_eq!(feeds[1].name, "Local (2)");
+        }
+
+        #[test]
+        fn retry_unavailable_choice_but_ignore_failed_unrelated_servers() {
+            let page = entry("1", "Primary") + &entry("4", "Offline");
+            let feeds = collect(
+                &[FIRST.into(), NEXT.into()],
+                &game(),
+                |s| Some((s.into(), page.clone())),
+                |option, _| {
+                    (option.origin == NEXT && option.path.ends_with("/1")).then(|| "live".into())
+                },
+            );
+            assert_eq!(
+                feeds,
+                [Broadcast {
+                    name: "Primary".into(),
+                    url: "live".into(),
+                    backups: vec![]
+                }]
+            );
+        }
+
+        #[test]
+        fn only_resolve_free_choices_belonging_to_the_requested_game() {
+            let paid =
+                entry("1", "Pro").replace("stream-alt-item", "stream-alt-item stream-alt-item-pro");
+            let root = "<div id='se-player-root'></div>";
+            assert!(choices(&game(), &format!("{root}{paid}")).is_empty());
+            let html = paid
+                + &entry("2", "TV &amp; HD")
+                + &entry("3", "Wrong game").replace("final/", "different/")
+                + &entry("4?foo", "Malformed")
+                + &entry("6", "No badge").replace("stream-alt-free-badge", "other");
+            assert_eq!(
+                choices(&game(), &html),
+                [("/nba/final/2".into(), "TV & HD".into())]
+            );
+            assert_eq!(
+                choices(&game(), root),
+                [("/nba/final/1".into(), "NBA".into())]
+            );
+            let mut locked = game();
+            locked.premium = true;
+            assert!(
+                collect(
+                    &[FIRST.into()],
+                    &locked,
+                    |_| unreachable!(),
+                    |_, _| unreachable!()
+                )
+                .is_empty()
+            );
+        }
+
+        #[test]
+        fn validate_endpoint_before_loading_any_script() {
+            let html = r#"<script src="/js/se-es-main.js?a=1&amp;b=2"></script>
+            <script>var _seEsBoot = {"hs":"https://hs.embedse.com/v/hs"};</script>"#;
+            let (script, _) = player_config(FIRST, html).unwrap();
+            assert_eq!(script, format!("{FIRST}/js/se-es-main.js?a=1&b=2"));
+            assert!(
+                player_config(FIRST, &html.replace("hs.embedse.com", "other.invalid")).is_none()
+            );
+            assert!(player_config(FIRST, &html.replace("se-es-main.js", "different.js")).is_none());
+        }
+
+        #[test]
+        fn diagnostics_ignore_private_frame_urls() {
+            let html = r#"<iframe src="https://auth.streamea.st/" style="display: none"></iframe>
+          <iframe title="Live chat" src="https://chat.example"></iframe>
+          <iframe src="https://video.example/ClearKeyEmbed.php?private=hidden"></iframe>"#;
+            assert!(player_config(NEXT, html).is_none());
+            let rows = diagnostics::snapshot();
+            assert!(
+                rows.as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["reason"] == "Unsupported protected player"
+                        && r["host"] == "video.example")
+            );
+            assert!(!rows.to_string().contains("private=hidden"));
+        }
+    }
+}

@@ -1,0 +1,61 @@
+//! Windows launcher child and standalone loopback worker.
+
+use anyhow::{Context, Result, bail};
+use std::io::{self, Write};
+use std::thread;
+use streameast::server::Server;
+
+fn main() -> Result<()> {
+    let mut port = 7000;
+    let mut preferred = String::new();
+    let mut parent_pipe = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let (flag, value) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        let mut take_value = || {
+            value
+                .map(str::to_owned)
+                .or_else(|| args.next())
+                .context("Missing option value")
+        };
+        match flag {
+            "--port" => port = take_value()?.parse::<u16>().context("Invalid local port")?,
+            "--mirror" => preferred = take_value()?.trim_end_matches('/').to_owned(),
+            "--parent-pipe" if value.is_none() => parent_pipe = true,
+            "--version" | "-V" => {
+                println!("streameast {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--help" | "-h" => {
+                println!(
+                    "streameast [--port PORT] [--mirror LISTED_ORIGIN] [--parent-pipe]\n\
+                    Use port 0 for a free local port. The default port is 7000.\n\
+                    With --parent-pipe the worker exits when the launching process closes stdin."
+                );
+                return Ok(());
+            }
+            _ => bail!("Unknown option. See --help for worker options."),
+        }
+    }
+
+    let server = Server::bind(port, preferred)?;
+    if parent_pipe {
+        let child = server.clone();
+        thread::Builder::new()
+            .name("parent-pipe".into())
+            .spawn(move || {
+                let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+                child.shutdown();
+            })?;
+        println!("PORT {}", server.port());
+    } else {
+        println!(
+            "Install in Stremio at http://127.0.0.1:{}/manifest.json",
+            server.port()
+        );
+    }
+    io::stdout().flush()?;
+    server.serve()
+}

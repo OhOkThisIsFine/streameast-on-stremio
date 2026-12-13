@@ -1,0 +1,43 @@
+[package]
+name = "streameast"
+version = "2.0.0"
+edition = "2024"
+publish = false
+default-run = "streameast"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:reqwest", "dep:tiny_http", "dep:rayon"]
+
+[[bin]]
+name = "streameast"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "streameast-launcher"
+path = "src/bin/streameast-launcher.rs"
+required-features = ["desktop"]
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+flate2 = "1"
+html-escape = "0.2"
+png = "0.18"
+rand = "0.9"
+rayon = { version = "1", optional = true }
+regex = "1"
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["blocking", "cookies", "rustls-tls", "gzip"] }
+scraper = "0.24"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tiny_http = { version = "0.12", optional = true }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+strip = "symbols"

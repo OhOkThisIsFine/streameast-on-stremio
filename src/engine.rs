@@ -1,0 +1,1066 @@
+//! Demand-driven Auto playback. One engine owns one game's local sequence.
+//! Network waits never hold the session state lock.
+#[cfg(test)]
+mod tests;
+use crate::{
+    alignment::{self, Evidence},
+    buffer::{Buffer, Clip, Loader, SampleSize},
+    catalog::SOCKET_TIMEOUT,
+    handoff::Switch,
+    media,
+    provider::{self, Broadcast},
+    timeline::{Segment, Window},
+    timing,
+    view::{Loaded, View, interval},
+};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+struct Peer {
+    url: String,
+    raw: Option<View>,
+    evidence: Option<Evidence>,
+    advanced: Option<Instant>,
+    checked: Option<Instant>,
+    sampled: Option<Instant>,
+    expected: u64,
+    latency: f64,
+    transfer: f64,
+    failures: u64,
+    departed: Option<u64>,
+}
+impl Peer {
+    fn update(&mut self, mut loaded: Loaded, now: Instant) {
+        if let Some(old) = &self.raw {
+            loaded.view.stabilize(old);
+            if loaded.view.window.get(&old.edge().name).is_none()
+                || old.edge().discontinuity != loaded.view.edge().discontinuity
+            {
+                self.evidence = None;
+            }
+        }
+        if self
+            .raw
+            .as_ref()
+            .is_none_or(|old| old.edge().name != loaded.view.edge().name)
+        {
+            self.advanced = Some(now);
+            self.failures = 0;
+        }
+        self.checked = Some(now);
+        self.latency = loaded.elapsed;
+        self.raw = Some(loaded.view);
+    }
+    fn age(&self) -> f64 {
+        self.advanced.map_or(0.0, |t| t.elapsed().as_secs_f64())
+    }
+    fn healthy(&self) -> bool {
+        self.failures == 0
+            && self
+                .raw
+                .as_ref()
+                .is_some_and(|v| v.window.live && self.age() < v.window.duration())
+    }
+    fn verified(&self) -> bool {
+        self.evidence.as_ref().is_some_and(Evidence::verified)
+    }
+    fn headroom(&self) -> f64 {
+        self.raw.as_ref().map_or(f64::NEG_INFINITY, |v| {
+            v.window.duration() - 3.0 * v.window.target - self.latency
+        })
+    }
+}
+
+#[derive(Default)]
+struct Counters {
+    startup: u64,
+    rejected: u64,
+    standby: u64,
+    delivered: u64,
+    sampled: u64,
+    missed: u64,
+    errors: u64,
+    rollbacks: u64,
+    stalls: u64,
+    deferred: u64,
+    repeats: u64,
+    rescues: u64,
+    seamless: u64,
+    emergency: u64,
+    resets: u64,
+    longest: f64,
+    gap: Option<f64>,
+}
+#[derive(Default)]
+struct State {
+    peers: Vec<Peer>,
+    active: Option<usize>,
+    view: Option<View>,
+    splice: Option<Switch>,
+    counters: Counters,
+    retired: HashMap<String, (String, Instant)>,
+    availability: HashMap<String, Duration>,
+    shifts: HashMap<String, i64>,
+    used: HashSet<String>,
+    last: String,
+    last_delivery: Option<Instant>,
+    last_access: Option<Instant>,
+    play_until: Option<Instant>,
+    next_pts: Option<i64>,
+    shift: i64,
+    awaiting_cut: bool,
+    pending: bool,
+    probing: bool,
+    preferred: Option<usize>,
+    generation: u64,
+}
+struct Plan {
+    url: String,
+    backup: Option<(String, Duration)>,
+    timeout: Duration,
+}
+impl Plan {
+    fn fetch(&self, buffer: &Buffer) -> Result<Clip> {
+        buffer.fetch(
+            &self.url,
+            self.backup.as_ref().map(|(url, t)| (url.as_str(), *t)),
+            self.timeout,
+        )
+    }
+}
+
+fn shifted(data: &[u8], offset: i64) -> (Vec<u8>, i64) {
+    let mut output = data.to_vec();
+    let applied = if offset != 0 && timing::translate(&mut output, offset) {
+        offset
+    } else {
+        0
+    };
+    (output, applied)
+}
+fn delta(expected: i64, raw: i64) -> i64 {
+    let half = (timing::MASK + 1) / 2;
+    ((expected - raw + half) & timing::MASK) - half
+}
+
+impl State {
+    fn runway(&self) -> f64 {
+        self.play_until.map_or(0.0, |t| {
+            t.saturating_duration_since(Instant::now()).as_secs_f64()
+        })
+    }
+    fn can_retry(&self, current: usize, target: f64) -> bool {
+        // Reserve the HLS half-target reload interval and the measured cost of
+        // checking the current feed and acquiring an alternate segment.
+        let primary = &self.peers[current];
+        let replacement = self
+            .peers
+            .iter()
+            .enumerate()
+            .filter(|(idx, p)| *idx != current && p.healthy())
+            .map(|(_, p)| p.latency + p.transfer.max(primary.transfer))
+            .min_by(f64::total_cmp)
+            .unwrap_or(primary.transfer);
+        self.runway() > target / 2.0 + primary.latency + replacement
+    }
+    fn plan(&self, segment: &Segment, url: &str, target: f64) -> Plan {
+        let current = self.active.expect("published playlist");
+        let primary = &self.peers[current];
+        let alternate = self
+            .peers
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| *i != current && p.healthy())
+            .filter_map(|(i, p)| {
+                let proof = p.evidence.as_ref()?;
+                let view = p.raw.as_ref()?;
+                let matched = proof.locate(segment, &view.window, false)?;
+                let other = &view.links[&matched.name];
+                (other != url).then_some((i, p, proof, other))
+            })
+            .min_by(|a, b| {
+                (Some(a.0) != self.preferred)
+                    .cmp(&(Some(b.0) != self.preferred))
+                    .then_with(|| a.1.transfer.total_cmp(&b.1.transfer))
+            });
+        if let Some((i, p, proof, other)) = alternate {
+            let favor = self.preferred == Some(i)
+                || primary.failures > 0
+                || (primary.transfer >= segment.duration
+                    && p.transfer < primary.transfer
+                    && proof.bitrate < proof.primary_rate);
+            let (url, backup, transfer) = if favor {
+                (other.as_str(), url, primary.transfer)
+            } else {
+                (url, other.as_str(), p.transfer)
+            };
+            let mut delay = target / 2.0;
+            if self.play_until.is_some() && p.transfer > 0.0 && primary.transfer > 0.0 {
+                delay = delay.min(self.runway().min(target).min(segment.duration) - transfer);
+            }
+            return Plan {
+                url: url.into(),
+                backup: Some((backup.into(), interval(delay))),
+                timeout: interval(target),
+            };
+        }
+        let standby = self
+            .peers
+            .iter()
+            .enumerate()
+            .any(|(i, p)| i != current && p.healthy());
+        let budget = if standby && !self.last.is_empty() {
+            target.min((target / 2.0).max(primary.transfer + primary.latency))
+        } else {
+            target
+        };
+        Plan {
+            url: url.into(),
+            backup: None,
+            timeout: interval(budget),
+        }
+    }
+    fn prune(&mut self) {
+        self.retired.retain(|name, (_, end)| {
+            if Instant::now() < *end {
+                return true;
+            }
+            self.shifts.remove(name);
+            false
+        });
+    }
+    fn publish(&mut self, view: View) -> String {
+        self.prune();
+        let now = Instant::now();
+        if let Some(old) = self.view.take() {
+            for (name, url) in old.links {
+                if !view.links.contains_key(&name)
+                    && let Some(available) = self.availability.remove(&name)
+                    && let Some(until) = now.checked_add(available)
+                {
+                    self.retired.insert(name, (url, until));
+                }
+            }
+        }
+        let duration = view.window.duration();
+        for item in &view.window.segments {
+            self.retired.remove(&item.name);
+            let span = interval(duration + item.duration);
+            let available = self.availability.entry(item.name.clone()).or_default();
+            *available = (*available).max(span);
+        }
+        self.used.retain(|s| view.links.contains_key(s));
+        if self.last_access.is_none() {
+            self.last_access = Some(now);
+        }
+        let body = view.body.clone();
+        self.view = Some(view);
+        body
+    }
+    fn deliver(&mut self, item: &Segment, view: &View, clip: &Clip) -> Vec<u8> {
+        let now = Instant::now();
+        let follows = view.window.following(&self.last) == Some(item);
+        let pts = timing::first_video(&clip.bytes);
+        if self.awaiting_cut {
+            self.shift = self
+                .next_pts
+                .zip(pts)
+                .map_or(0, |(expected, raw)| delta(expected, raw));
+        } else if follows && let (Some(expected), Some(raw)) = (self.next_pts, pts) {
+            // A PTS reset can occur within one source. Detect a whole missing
+            // segment on otherwise consecutive media, without chasing rounding jitter.
+            let error = delta(expected, raw + self.shift);
+            let prior = view.window.get(&self.last).unwrap();
+            if error.abs() >= (prior.duration * timing::HZ as f64).round() as i64
+                || prior.discontinuity != item.discontinuity
+            {
+                self.counters.resets += 1;
+                self.shift = delta(expected, raw);
+            }
+        }
+        let (output, shift) = shifted(&clip.bytes, self.shift);
+        self.shift = shift;
+        self.next_pts = pts.map(|t| {
+            (t + shift + ((item.duration * timing::HZ as f64).round() as i64 & timing::MASK))
+                & timing::MASK
+        });
+        self.shifts.insert(item.name.clone(), shift);
+        if let Some(last) = self.last_delivery
+            && (self.awaiting_cut || !self.last.is_empty())
+        {
+            let gap = now.duration_since(last).as_secs_f64();
+            self.counters.longest = self.counters.longest.max(gap);
+            if self.awaiting_cut {
+                self.counters.gap = Some(gap);
+            }
+        }
+        self.awaiting_cut = false;
+        let runway = if follows { self.runway() } else { 0.0 };
+        self.play_until = now.checked_add(interval(
+            (runway + item.duration).min(view.window.duration()),
+        ));
+        self.last_delivery = Some(now);
+        self.last_access = Some(now);
+        self.last.clone_from(&item.name);
+        self.used.insert(item.name.clone());
+        self.counters.delivered += clip.bytes.len() as u64;
+        self.preferred = None;
+        if clip.url != view.links[&item.name] {
+            self.counters.rescues += 1;
+            self.preferred = self.peers.iter().position(|p| {
+                p.raw
+                    .as_ref()
+                    .is_some_and(|v| v.links.values().any(|u| u == &clip.url))
+            });
+        }
+        if let Some(i) = self.preferred.or(self.active) {
+            self.peers[i].transfer = clip.elapsed;
+            self.peers[i].failures = 0;
+        }
+        output
+    }
+}
+
+type ProbeReference = (View, Segment, Option<Arc<Vec<u8>>>);
+
+pub struct Engine {
+    state: Mutex<State>,
+    reload: Mutex<()>,
+    buffer: Buffer,
+    backups: Vec<Mutex<std::vec::IntoIter<provider::Backup>>>,
+}
+impl Engine {
+    pub fn new(sources: Vec<Broadcast>, loader: Arc<dyn Loader>) -> Arc<Self> {
+        let mut state = State::default();
+        let mut backups = Vec::new();
+        for source in sources {
+            state.peers.push(Peer {
+                url: source.url,
+                ..Default::default()
+            });
+            backups.push(Mutex::new(source.backups.into_iter()));
+        }
+        Arc::new(Self {
+            state: Mutex::new(state),
+            buffer: Buffer::new(loader),
+            reload: Mutex::new(()),
+            backups,
+        })
+    }
+    pub fn active(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        s.last_access.is_some()
+    }
+    pub fn expire(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.prune();
+        if let (Some(last), Some(view)) = (s.last_access, &s.view)
+            && last.elapsed().as_secs_f64() >= view.window.duration()
+        {
+            s.last.clear();
+            s.last_access = None;
+            s.awaiting_cut = false;
+            s.next_pts = None;
+            s.play_until = None;
+            s.preferred = None;
+            s.generation += 1;
+            for p in &mut s.peers {
+                p.evidence = None;
+            }
+            self.buffer.retain(&[]);
+        }
+    }
+    pub fn status(&self) -> Value {
+        let s = self.state.lock().unwrap();
+        let c = &s.counters;
+        let alternatives:Vec<_>=s.peers.iter().enumerate().filter(|(i,_)|Some(*i)!=s.active)
+            .map(|(_,p)|{let e=p.evidence.as_ref();
+                json!({"state":if p.failures>0 || (p.raw.is_some()&&!p.healthy()){"unreliable"}else{e.map_or("unverified",|e|e.kind)},
+                    "codec":e.map_or("",|e|e.codec.as_str()),"bitrate":e.map_or(0,|e|e.bitrate),"offsetSeconds":e.map(|e|e.offset)})}).collect();
+        json!({"activeSource":s.active.map(|i|i+1),"sourceCount":s.peers.len(),
+            "startupPlaylistBytes":c.startup,"startupRejections":c.rejected,"deliveredBytes":c.delivered,
+            "mediaBytes":self.buffer.transferred.load(Ordering::Relaxed),"sampleBytes":c.sampled,
+            "standbyPlaylistBytes":c.standby,"alignedRecoveries":c.rescues,"emergencySwitches":c.emergency,
+            "seamlessSwitches":c.seamless,"skippedRepeatWindows":c.repeats,
+            "lastDeliverySecondsAgo":s.last_delivery.map(|t|t.elapsed().as_secs_f64()),
+            "longestDeliveryGapSeconds":c.longest,"lastHandoffGapSeconds":c.gap,
+            "playlistRegressions":c.rollbacks,"liveEdgeErrors":c.errors,"unknownSegments":c.missed,
+            "stalledPlaylists":c.stalls,"deferredSwitches":c.deferred,"timestampCorrections":c.resets,
+            "estimatedBufferSeconds":s.runway(),
+            "lastSequence":s.view.as_ref().and_then(|v|v.edge().sequence),"playlistAgeSeconds":s.active.map(|i|s.peers[i].age()),
+            "alternatives":alternatives})
+    }
+    pub fn expires_in(&self) -> Option<Duration> {
+        let s = self.state.lock().unwrap();
+        let now = Instant::now();
+        let release = s
+            .last_access
+            .zip(s.view.as_ref())
+            .map(|(last, v)| interval(v.window.duration()).saturating_sub(last.elapsed()));
+        s.retired
+            .values()
+            .map(|(_, end)| end.saturating_duration_since(now))
+            .chain(release)
+            .min()
+    }
+    fn race(&self, indices: &[usize]) -> mpsc::Receiver<(usize, Result<Loaded>)> {
+        let (tx, rx) = mpsc::channel();
+        let s = self.state.lock().unwrap();
+        for &i in indices {
+            let url = s.peers[i].url.clone();
+            let loader = self.buffer.loader.clone();
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let _ = tx.send((i, Loaded::load(loader.as_ref(), &url, i)));
+            });
+        }
+        rx
+    }
+
+    fn startup(&self) -> Result<String> {
+        let indices: Vec<_> = (0..self.state.lock().unwrap().peers.len()).collect();
+        let probes = self.race(&indices);
+        let mut ready = Vec::new();
+        let mut deadline = None::<Instant>;
+        loop {
+            let result = match deadline {
+                Some(end) => probes
+                    .recv_timeout(end.saturating_duration_since(Instant::now()))
+                    .ok(),
+                None => probes.recv().ok(),
+            };
+            let Some((i, result)) = result else { break };
+            let Ok(loaded) = result else { continue };
+            if !loaded.view.window.live && indices.len() > 1 {
+                continue;
+            }
+            if deadline.is_none() {
+                deadline = Instant::now().checked_add(interval(loaded.view.window.target / 2.0));
+            }
+            let mut s = self.state.lock().unwrap();
+            s.counters.startup += loaded.bytes;
+            s.peers[i].update(loaded, Instant::now());
+            ready.push((i, s.peers[i].headroom()));
+        }
+        ready.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        self.state.lock().unwrap().counters.rejected += (indices.len() - ready.len()) as u64;
+        for (i, _) in ready {
+            let view = self.state.lock().unwrap().peers[i]
+                .raw
+                .clone()
+                .unwrap()
+                .startup();
+            let first = &view.window.segments[view.window.segments.len().saturating_sub(3)];
+            let url = &view.links[&first.name];
+            self.buffer.retain(&[url]);
+            if let Ok(clip) = self.buffer.fetch(url, None, interval(view.window.target)) {
+                let mut s = self.state.lock().unwrap();
+                s.peers[i].transfer = clip.elapsed;
+                s.active = Some(i);
+                return Ok(s.publish(view));
+            }
+            let mut s = self.state.lock().unwrap();
+            s.counters.rejected += 1;
+            s.peers[i].failures += 1;
+        }
+        for i in indices {
+            if let Some(view) = self.mirror(i, None) {
+                let view = view.startup();
+                let first = &view.window.segments[view.window.segments.len().saturating_sub(3)];
+                if self
+                    .buffer
+                    .fetch(&view.links[&first.name], None, interval(view.window.target))
+                    .is_ok()
+                {
+                    let mut s = self.state.lock().unwrap();
+                    s.active = Some(i);
+                    return Ok(s.publish(view));
+                }
+            }
+        }
+        bail!("no playable source")
+    }
+
+    // A fresh mirror of the same feed may supply an existing URI only when
+    // its validated local identity matches the advertised sequence and timing.
+    fn mirror(&self, i: usize, required: Option<&str>) -> Option<View> {
+        let mut backups = self.backups[i].lock().unwrap();
+        for backup in backups.by_ref() {
+            let Some(url) = self.buffer.loader.resolve(&backup) else {
+                continue;
+            };
+            let Ok(loaded) = Loaded::load(self.buffer.loader.as_ref(), &url, i) else {
+                continue;
+            };
+            let mut s = self.state.lock().unwrap();
+            let peer = &mut s.peers[i];
+            if let Some(name) = required {
+                let before = peer.raw.as_ref()?.window.get(name)?;
+                if loaded.view.window.get(name) != Some(before) {
+                    continue;
+                }
+            }
+            peer.url = url;
+            peer.update(loaded, Instant::now());
+            return peer.raw.clone();
+        }
+        None
+    }
+    pub fn playlist(self: &Arc<Self>) -> Result<String> {
+        let _guard = self.reload.lock().unwrap();
+        let (current, pending, old) = {
+            let s = self.state.lock().unwrap();
+            (s.active, s.pending, s.view.clone())
+        };
+        let Some(i) = current else {
+            return self.startup();
+        };
+        let previous = old.context("no initial view")?;
+        if pending && let Ok(body) = self.handoff(i, &previous) {
+            return Ok(body);
+        }
+        self.probe(None);
+        // A master and media request share one reload deadline. Late results
+        // are dropped and cannot overwrite an already published transition.
+        let limit = {
+            let s = self.state.lock().unwrap();
+            if s.peers.len() > 1 && !s.last.is_empty() {
+                interval(previous.window.target).min(SOCKET_TIMEOUT)
+            } else {
+                SOCKET_TIMEOUT
+            }
+        };
+        let result = self
+            .race(&[i])
+            .recv_timeout(limit)
+            .map_err(anyhow::Error::from)
+            .and_then(|(_, loaded)| loaded);
+        let updated = match result {
+            Ok(loaded) => {
+                let mut s = self.state.lock().unwrap();
+                let raw = &s.peers[i].raw;
+                let regressed = raw
+                    .as_ref()
+                    .is_some_and(|old| loaded.view.edge().sequence < old.edge().sequence);
+                if regressed {
+                    s.counters.rollbacks += 1;
+                } else {
+                    s.peers[i].update(loaded, Instant::now());
+                }
+                let raw = s.peers[i].raw.clone().unwrap();
+                let same = raw.edge().name == previous.edge().name;
+                let mut next = if let Some(switch) = &mut s.splice {
+                    switch
+                        .rewrite(&raw.body)
+                        .and_then(|body| raw.rewritten(body))
+                } else if s.last.is_empty() {
+                    Ok(raw.startup())
+                } else {
+                    Ok(raw)
+                };
+                if same && regressed {
+                    next = Ok(previous.clone())
+                }
+                next
+            }
+            Err(err) => Err(err),
+        };
+        let next = match updated {
+            Ok(view) => view,
+            Err(err) => {
+                {
+                    let mut s = self.state.lock().unwrap();
+                    if s.peers.len() > 1
+                        && !s.pending
+                        && s.can_retry(i, previous.window.target)
+                        && !s
+                            .peers
+                            .iter()
+                            .enumerate()
+                            .any(|(other, p)| other != i && p.healthy() && p.verified())
+                    {
+                        s.counters.deferred += 1;
+                        return Ok(previous.body);
+                    }
+                }
+                if let Ok(body) = self.handoff(i, &previous) {
+                    return Ok(body);
+                }
+                let Some(view) = self.mirror(i, None) else {
+                    return Err(err);
+                };
+                let mut s = self.state.lock().unwrap();
+                if let Some(switch) = &mut s.splice {
+                    view.rewritten(switch.rewrite(&view.body)?)?
+                } else {
+                    view
+                }
+            }
+        };
+        let (stalled, plan) = {
+            let mut s = self.state.lock().unwrap();
+            let warning = s.peers.len() > 1
+                && next.window.live
+                && s.peers[i].age() >= 1.5 * next.window.target;
+            let mut cut = warning;
+            if warning {
+                s.counters.stalls += 1;
+                if s.can_retry(i, next.window.target) || next.window.following(&s.last).is_some() {
+                    s.counters.deferred += 1;
+                    cut = false;
+                }
+            }
+            let plan = if !cut
+                && s.peers.len() > 1
+                && s.last == previous.edge().name
+                && next.window.live
+            {
+                next.window
+                    .following(&s.last)
+                    .map(|item| s.plan(item, &next.links[&item.name], next.window.target))
+            } else {
+                None
+            };
+            (cut, plan)
+        };
+        if stalled && let Ok(body) = self.handoff(i, &previous) {
+            return Ok(body);
+        }
+        if let Some(plan) = plan
+            && plan.fetch(&self.buffer).is_err()
+        {
+            self.state.lock().unwrap().counters.errors += 1;
+            if let Ok(body) = self.handoff(i, &previous) {
+                return Ok(body);
+            }
+            // Keep the last good page when the successor isn't playable yet.
+            self.buffer
+                .retain(&[&previous.links[&previous.edge().name]]);
+            return Ok(previous.body);
+        }
+        let mut s = self.state.lock().unwrap();
+        s.pending = false;
+        if let Some(item) = next.window.following(&s.last) {
+            let plan = s.plan(item, &next.links[&item.name], next.window.target);
+            self.buffer
+                .retain(&[&next.links[&s.last], &plan.url, &next.links[&item.name]]);
+            self.buffer.prefetch(&plan.url);
+        }
+        Ok(s.publish(next))
+    }
+    pub fn segment(self: &Arc<Self>, name: &str) -> Result<Vec<u8>> {
+        let (i, view, item, plan) = {
+            let mut s = self.state.lock().unwrap();
+            s.prune();
+            let view = s.view.clone().context("no playlist")?;
+            let Some(item) = view.window.get(name).cloned() else {
+                if let Some((url, _)) = s.retired.get(name).cloned() {
+                    let shift = *s.shifts.get(name).unwrap_or(&0);
+                    drop(s);
+                    return Ok(shifted(
+                        &self.buffer.fetch(&url, None, SOCKET_TIMEOUT)?.bytes,
+                        shift,
+                    )
+                    .0);
+                }
+                s.counters.missed += 1;
+                bail!("unknown segment")
+            };
+            let i = s.active.context("no source")?;
+            let mut plan = s.plan(&item, &view.links[name], view.window.target);
+            if s.peers.len() == 1 || !view.window.live || s.last.is_empty() {
+                plan.timeout = SOCKET_TIMEOUT;
+            }
+            (i, view, item, plan)
+        };
+        let clip = match plan.fetch(&self.buffer) {
+            Ok(clip) => clip,
+            Err(err) => {
+                {
+                    let mut s = self.state.lock().unwrap();
+                    if s.active == Some(i)
+                        && s.peers.len() > 1
+                        && view.window.live
+                        && !s.last.is_empty()
+                    {
+                        // Let the next playlist refresh recover now. A chain of
+                        // mirror page requests would block it behind this URI.
+                        s.pending = true;
+                        s.counters.errors += 1;
+                        s.peers[i].failures += 1;
+                        return Err(err);
+                    }
+                }
+                let _guard = self.reload.lock().unwrap();
+                if self.state.lock().unwrap().active != Some(i) {
+                    return Err(err);
+                }
+                let retry = self
+                    .mirror(i, Some(name))
+                    .and_then(|v| self.buffer.fetch(&v.links[name], None, plan.timeout).ok());
+                let Some(clip) = retry else {
+                    let mut s = self.state.lock().unwrap();
+                    s.pending = true;
+                    s.counters.errors += 1;
+                    s.peers[i].failures += 1;
+                    return Err(err);
+                };
+                clip
+            }
+        };
+        let mut s = self.state.lock().unwrap();
+        if s.active != Some(i)
+            || s.used.contains(name)
+            || !s.view.as_ref().is_some_and(|v| v.links.contains_key(name))
+        {
+            return Ok(shifted(&clip.bytes, *s.shifts.get(name).unwrap_or(&0)).0);
+        }
+        let output = s.deliver(&item, &view, &clip);
+        let ahead = view
+            .window
+            .following(name)
+            .map(|n| s.plan(n, &view.links[&n.name], view.window.target));
+        let mut keep = vec![&*view.links[name], &clip.url];
+        if let Some(p) = &ahead {
+            keep.push(&p.url);
+        }
+        self.buffer.retain(&keep);
+        if let Some(p) = ahead {
+            self.buffer.prefetch(&p.url);
+        }
+        drop(s);
+        if view.window.live {
+            let reference = (clip.url == view.links[name]).then_some(clip.bytes);
+            self.probe(Some((view, item, reference)));
+        }
+        Ok(output)
+    }
+    fn probe(self: &Arc<Self>, reference: Option<ProbeReference>) {
+        let mut s = self.state.lock().unwrap();
+        if s.probing || s.last.is_empty() {
+            return;
+        }
+        let Some((i, peer)) = s
+            .peers
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                if Some(*i) == s.active || reference.is_none() && !p.verified() {
+                    return false;
+                }
+                let interval = p.raw.as_ref().map_or(0.0, |v| {
+                    v.window.target * if reference.is_some() { 1.0 } else { 0.5 }
+                });
+                p.checked
+                    .is_none_or(|t| t.elapsed().as_secs_f64() >= interval)
+            })
+            .min_by_key(|(_, p)| (p.checked, p.failures))
+        else {
+            return;
+        };
+        let url = peer.url.clone();
+        let generation = s.generation;
+        s.probing = true;
+        let this = self.clone();
+        thread::spawn(move || {
+            let result = Loaded::load(this.buffer.loader.as_ref(), &url, i);
+            let mut s = this.state.lock().unwrap();
+            if generation != s.generation {
+                s.probing = false;
+                return;
+            }
+            let Ok(loaded) = result else {
+                let peer = &mut s.peers[i];
+                peer.failures += 1;
+                peer.checked = Some(Instant::now());
+                peer.evidence = None;
+                s.probing = false;
+                return;
+            };
+            s.counters.standby += loaded.bytes;
+            s.peers[i].update(loaded, Instant::now());
+            s.probing = false;
+            let Some((main, item, Some(data))) = reference else {
+                return;
+            };
+            let peer = &s.peers[i];
+            if !peer.healthy() {
+                return;
+            }
+            let other = peer.raw.as_ref().unwrap();
+            let candidate = peer
+                .evidence
+                .as_ref()
+                .and_then(|proof| proof.locate(&item, &other.window, false))
+                .or_else(|| {
+                    alignment::sample_point(&main.window, &item, &other.window, main.held_back)
+                });
+            let Some(sample) = candidate.cloned() else {
+                return;
+            };
+            let alternate = other.links[&sample.name].clone();
+            let same = main.links[&item.name] == alternate;
+            let credit = (s.counters.delivered / 188 * 4).saturating_sub(s.counters.sampled);
+            let expected = if peer.expected != 0 {
+                peer.expected
+            } else {
+                (data.len() as f64 * sample.duration / item.duration).round() as u64
+            };
+            if !same && credit < expected {
+                return;
+            }
+            if s.peers
+                .iter()
+                .enumerate()
+                .any(|(j, p)| Some(j) != s.active && p.healthy() && p.sampled < peer.sampled)
+            {
+                return;
+            }
+            s.peers[i].sampled = Some(Instant::now());
+            s.probing = true;
+            drop(s);
+            let started = Instant::now();
+            let mut spent = 0;
+            let mut size = expected;
+            let mut transit = None;
+            let evidence = if same {
+                Some(alignment::identify(&item, &data, &sample, &data))
+            } else {
+                match this.buffer.loader.read(
+                    &alternate,
+                    &AtomicBool::new(false),
+                    Some(usize::try_from(credit).unwrap_or(usize::MAX)),
+                ) {
+                    Ok(raw) => {
+                        spent = raw.len() as u64;
+                        size = spent;
+                        transit = Some(started.elapsed().as_secs_f64());
+                        media::transport_stream(raw)
+                            .ok()
+                            .map(|bytes| alignment::identify(&item, &data, &sample, &bytes))
+                    }
+                    Err(err) => {
+                        // Charge uncertain partial reads conservatively.
+                        if let Some(limit) = err.downcast_ref::<SampleSize>() {
+                            spent = limit.spent;
+                            size = limit.required;
+                        } else {
+                            spent = credit;
+                        }
+                        None
+                    }
+                }
+            };
+            let mut s = this.state.lock().unwrap();
+            s.counters.sampled += spent;
+            if generation == s.generation
+                && s.view
+                    .as_ref()
+                    .is_some_and(|v| v.links.contains_key(&item.name))
+                && s.peers[i]
+                    .raw
+                    .as_ref()
+                    .is_some_and(|v| v.links.contains_key(&sample.name))
+            {
+                let peer = &mut s.peers[i];
+                peer.expected = size;
+                if let Some(t) = transit {
+                    peer.transfer = t;
+                }
+                if evidence.is_some() {
+                    peer.evidence = evidence;
+                }
+            }
+            s.probing = false;
+        });
+    }
+
+    fn handoff(&self, from: usize, old: &View) -> Result<String> {
+        let mut order: Vec<usize>;
+        let mut ready = HashMap::new();
+        {
+            let s = self.state.lock().unwrap();
+            order = (0..s.peers.len()).filter(|&i| i != from).collect();
+            order.sort_by(|&a, &b| {
+                let rank = |p: &Peer| {
+                    (
+                        !p.healthy(),
+                        !p.verified(),
+                        p.evidence.as_ref().is_none_or(|e| e.kind != "delayed"),
+                        p.failures,
+                    )
+                };
+                rank(&s.peers[a])
+                    .cmp(&rank(&s.peers[b]))
+                    .then_with(|| s.peers[b].headroom().total_cmp(&s.peers[a].headroom()))
+            });
+            // A known exact successor can go straight to validation even when
+            // an unrelated playlist would have answered the network race first.
+            let after = successor(old.window.get(&s.last).unwrap_or_else(|| old.edge()));
+            for &idx in &order {
+                let peer = &s.peers[idx];
+                if let (Some(view), Some(proof), Some(checked)) =
+                    (&peer.raw, &peer.evidence, peer.checked)
+                    && peer.healthy()
+                    && checked.elapsed().as_secs_f64() < view.window.target / 2.0
+                    && proof.locate(&after, &view.window, false).is_some()
+                {
+                    ready.insert(idx, None);
+                }
+            }
+        }
+        let probe: Vec<_> = order
+            .iter()
+            .copied()
+            .filter(|i| !ready.contains_key(i))
+            .collect();
+        let rx = self.race(&probe);
+        loop {
+            if ready.is_empty() {
+                let Ok((i, result)) = rx.recv() else { break };
+                ready.insert(i, Some(result));
+            }
+            ready.extend(rx.try_iter().map(|(i, r)| (i, Some(r))));
+            for &j in &order {
+                let Some(result) = ready.remove(&j) else {
+                    continue;
+                };
+                let (fresh, proof, last, next_pts, shift, floor, runway) = {
+                    let mut s = self.state.lock().unwrap();
+                    if let Some(result) = result {
+                        let Ok(loaded) = result else {
+                            s.peers[j].failures += 1;
+                            continue;
+                        };
+                        s.counters.standby += loaded.bytes;
+                        s.peers[j].update(loaded, Instant::now());
+                    }
+                    let last = old.window.get(&s.last).cloned();
+                    let p = &s.peers[j];
+                    let fresh = p.raw.as_ref().unwrap();
+                    if !fresh.window.live {
+                        continue;
+                    }
+                    let ended = last
+                        .as_ref()
+                        .zip(p.evidence.as_ref())
+                        .is_some_and(|(last, e)| {
+                            e.locate(last, &fresh.window, false) == Some(fresh.edge())
+                        });
+                    if ended
+                        || p.age() >= 1.5 * fresh.window.target
+                        || p.departed.is_some_and(|n| fresh.edge().sequence <= Some(n))
+                    {
+                        s.counters.repeats += 1;
+                        continue;
+                    }
+                    (
+                        fresh.clone(),
+                        p.evidence.clone(),
+                        last,
+                        s.next_pts,
+                        s.shift,
+                        s.peers[j].departed,
+                        s.runway(),
+                    )
+                };
+                let anchor = last.as_ref().unwrap_or_else(|| old.edge());
+                let after = successor(anchor);
+                let mut start = proof
+                    .as_ref()
+                    .and_then(|e| e.locate(&after, &fresh.window, false));
+                let mut seamless =
+                    start.is_some() && last.as_ref() == Some(old.edge()) && next_pts.is_some();
+                start = start
+                    .or_else(|| proof.as_ref()?.locate(&after, &fresh.window, true))
+                    .or_else(|| cut_position(last.as_ref()?, &fresh.window, runway));
+                if let Some(n) = floor
+                    && start.and_then(|s| s.sequence) <= Some(n)
+                {
+                    start = fresh.window.segments.iter().find(|s| s.sequence > Some(n));
+                    seamless = false;
+                }
+                let attempt = || -> Result<(Switch, View, bool)> {
+                    let mut switch =
+                        Switch::new(Some(&old.window), &fresh.window, start, seamless)?;
+                    let mut local = fresh.rewritten(switch.rewrite(&fresh.body)?)?;
+                    let first = &local.links[&local.window.segments[0].name];
+                    let clip = self
+                        .buffer
+                        .fetch(first, None, interval(fresh.window.target))?;
+                    let seamless = seamless
+                        && timing::first_video(&clip.bytes).map(|v| (v + shift) & timing::MASK)
+                            == next_pts;
+                    if !seamless {
+                        switch = Switch::new(Some(&old.window), &fresh.window, start, false)?;
+                        local = fresh.rewritten(switch.rewrite(&fresh.body)?)?;
+                    }
+                    Ok((switch, local, seamless))
+                };
+                let Ok((switch, local, seamless)) = attempt() else {
+                    self.state.lock().unwrap().peers[j].failures += 1;
+                    continue;
+                };
+                let mut s = self.state.lock().unwrap();
+                s.peers[from].departed = s.peers[from].raw.as_ref().and_then(|v| v.edge().sequence);
+                s.peers[j].departed = None;
+                s.active = Some(j);
+                s.splice = Some(switch);
+                s.awaiting_cut = s.last_delivery.is_some();
+                s.play_until = None;
+                s.last.clear();
+                s.pending = false;
+                s.preferred = None;
+                s.generation += 1;
+                for peer in &mut s.peers {
+                    peer.evidence = None;
+                    peer.sampled = None;
+                }
+                if seamless {
+                    s.counters.seamless += 1;
+                } else {
+                    s.counters.emergency += 1;
+                }
+                self.buffer
+                    .retain(&[&local.links[&local.window.segments[0].name]]);
+                return Ok(s.publish(local));
+            }
+        }
+        bail!("no advancing source")
+    }
+}
+
+fn successor(anchor: &Segment) -> Segment {
+    Segment {
+        name: String::new(),
+        duration: anchor.duration,
+        clock: anchor.clock.map(|c| c + anchor.duration),
+        sequence: anchor.sequence.and_then(|n| n.checked_add(1)),
+        discontinuity: anchor.discontinuity,
+    }
+}
+
+fn cut_position<'a>(last: &Segment, window: &'a Window, remaining: f64) -> Option<&'a Segment> {
+    if let Some(when) = last.clock
+        && let Some(item) = window.at(when + last.duration)
+    {
+        return Some(item);
+    }
+    let needed = window.target.max(3.0 * window.target - remaining);
+    let mut offered = 0.0;
+    window.segments.iter().rev().find(|s| {
+        offered += s.duration;
+        offered >= needed
+    })
+}

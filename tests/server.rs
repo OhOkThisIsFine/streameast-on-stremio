@@ -1,0 +1,282 @@
+//! Exercise Stremio's wire format via a private ephemeral listener and in-memory feeds.
+#![cfg(feature = "desktop")]
+
+use anyhow::{Result, bail};
+use reqwest::{
+    Method,
+    blocking::{Client, Response},
+};
+use serde_json::Value;
+use std::{
+    io::{BufRead, BufReader},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+};
+use streameast::{
+    buffer::Loader,
+    provider::Broadcast,
+    schedule::Event,
+    server::{Server, Source},
+};
+
+const ORIGIN: &str = "https://hs.embedse.com";
+const INDEX: &str = "https://hs.embedse.com/game.m3u8?private=playlist";
+const SEGMENT: &str = "https://media.tiktokcdn.com/one.image?private=segment";
+const PATH: &str = "/stream/tv/streameast%3Anba%3Afinals-1.json";
+
+#[derive(Default)]
+struct Fixture {
+    hidden: AtomicBool,
+    offline: AtomicBool,
+    lookups: AtomicUsize,
+    reads: AtomicUsize,
+}
+
+impl Source for Fixture {
+    fn discover(&self) -> Result<(Vec<String>, Vec<Event>)> {
+        if self.offline.load(Ordering::Relaxed) {
+            bail!("upstream failure at {INDEX}")
+        }
+        let mut games = vec![Event::new("/mlb/game-2/", "Upcoming", "Baseball", false)];
+        if !self.hidden.load(Ordering::Relaxed) {
+            games.push(Event::new(
+                "/nba/finals-1/",
+                "Blue Jays vs. A & B",
+                "NBA",
+                true,
+            ));
+        }
+        Ok((vec![ORIGIN.to_owned()], games))
+    }
+
+    fn broadcasts(&self, mirrors: &[String], game: &Event) -> Result<Vec<Broadcast>> {
+        assert_eq!(mirrors, [ORIGIN]);
+        assert_eq!(game.path, "/nba/finals-1/");
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        Ok(vec![Broadcast {
+            name: "Main".into(),
+            url: INDEX.into(),
+            backups: vec![],
+        }])
+    }
+}
+
+fn packet() -> Vec<u8> {
+    let mut data = vec![0; 188];
+    data[0] = 0x47;
+    data
+}
+
+impl Loader for Fixture {
+    fn read(&self, url: &str, _stop: &AtomicBool, _budget: Option<usize>) -> Result<Vec<u8>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        match url {
+            INDEX => Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:6,\n{SEGMENT}\n").into_bytes()),
+            SEGMENT => Ok(packet()),
+            _ => bail!("Unexpected resource"),
+        }
+    }
+}
+
+fn client() -> Client {
+    Client::builder().no_proxy().build().unwrap()
+}
+
+struct Local {
+    fixture: Arc<Fixture>,
+    server: Server,
+    worker: Option<thread::JoinHandle<Result<()>>>,
+    base: String,
+    client: Client,
+}
+
+impl Local {
+    fn start() -> Self {
+        let fixture = Arc::new(Fixture::default());
+        let server = Server::with_source(0, fixture.clone(), fixture.clone()).unwrap();
+        let worker = server.clone();
+        let base = format!("http://127.0.0.1:{}", server.port());
+        Self {
+            fixture,
+            server,
+            worker: Some(thread::spawn(move || worker.serve())),
+            base,
+            client: client(),
+        }
+    }
+
+    fn get(&self, path: &str) -> Response {
+        assert!(path.starts_with('/'));
+        self.client
+            .get(format!("{}{path}", self.base))
+            .send()
+            .unwrap()
+    }
+
+    fn json(&self, path: &str) -> Value {
+        let response = self.get(path).error_for_status().unwrap();
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        if path != "/diagnostics.json" {
+            assert_eq!(response.headers()["access-control-allow-origin"], "*");
+        }
+        serde_json::from_slice(&response.bytes().unwrap()).unwrap()
+    }
+
+    fn selection(&self) -> String {
+        let result = self.json(PATH);
+        let streams = result["streams"].as_array().unwrap();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0]["description"], "Auto");
+        assert_eq!(streams[0]["behaviorHints"]["notWebReady"], true);
+        assert!(streams[0].get("externalUrl").is_none());
+        assert!(!result.to_string().contains("private="));
+        streams[0]["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&self.base)
+            .unwrap()
+            .to_owned()
+    }
+}
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        self.server.shutdown();
+        self.worker.take().unwrap().join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn catalog_search_escaped_poster_and_one_auto_choice() {
+    let local = Local::start();
+    let manifest = local.json("/manifest.json");
+    assert_eq!(manifest["id"], "local.streameast.sports");
+    assert_eq!(
+        manifest["resources"],
+        serde_json::json!(["catalog", "meta", "stream"])
+    );
+    let catalog = local.json("/catalog/tv/sports/search=blue+jays.json");
+    let metas = catalog["metas"].as_array().unwrap();
+    assert_eq!(metas.len(), 1);
+    assert_eq!(metas[0]["name"], "LIVE · Blue Jays vs. A & B");
+    let meta = local.json("/meta/tv/streameast%3Anba%3Afinals-1.json");
+    assert_eq!(meta["meta"], metas[0]);
+    let poster = local.get(
+        metas[0]["poster"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&local.base)
+            .unwrap(),
+    );
+    assert_eq!(poster.headers()["content-type"], "image/svg+xml");
+    assert!(poster.text().unwrap().contains("A &amp; B"));
+    let stream = local.selection();
+    assert_eq!(stream, local.selection());
+    assert_eq!(local.fixture.reads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn unknown_requests_do_not_resolve_upstream_links() {
+    let local = Local::start();
+    assert!(local.json("/meta/tv/streameast:nba:gone.json")["meta"].is_null());
+    assert_eq!(
+        local.json("/stream/tv/streameast:nba:gone.json")["streams"],
+        serde_json::json!([])
+    );
+    for path in [
+        "/live/abc/index.m3u8",
+        "/live/abc/outside.ts",
+        "/stream/tv/streameast%3Anba%2Felsewhere.json",
+        "/unknown.json",
+    ] {
+        assert_eq!(local.get(path).status(), 404);
+    }
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 0);
+    assert_eq!(local.fixture.reads.load(Ordering::Relaxed), 0);
+    local.fixture.offline.store(true, Ordering::Relaxed);
+    let response = local.get("/catalog/tv/sports.json");
+    assert_eq!(response.status(), 502);
+    assert!(!response.text().unwrap().contains("private="));
+}
+
+#[test]
+fn head_preflight_and_private_diagnostics() {
+    let local = Local::start();
+    let url = format!("{}/manifest.json", local.base);
+    let head = local.client.head(&url).send().unwrap();
+    let get = local.get("/manifest.json");
+    assert_eq!(
+        head.headers()["content-length"],
+        get.headers()["content-length"]
+    );
+    assert!(head.bytes().unwrap().is_empty());
+    let preflight = local.client.request(Method::OPTIONS, url).send().unwrap();
+    assert_eq!(preflight.status(), 204);
+    assert_eq!(preflight.headers()["access-control-allow-origin"], "*");
+    let diag = local.get("/diagnostics.json?x=2");
+    assert!(!diag.headers().contains_key("access-control-allow-origin"));
+    let report = local.json("/diagnostics.json");
+    assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(report["workerPort"], local.server.port());
+    assert_eq!(report["playback"], serde_json::json!([]));
+}
+
+#[test]
+fn native_hls_keeps_playing_across_catalog_changes() {
+    let local = Local::start();
+    let stream = local.selection();
+    let response = local.get(&stream).error_for_status().unwrap();
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/vnd.apple.mpegurl"
+    );
+    let body = response.text().unwrap();
+    assert!(!body.contains("private="));
+    assert!(body.starts_with("#EXTM3U\n"));
+    let name = body.lines().find(|line| line.ends_with(".ts")).unwrap();
+    let path = stream.replace("index.m3u8", name);
+    let clip = local.get(&path).error_for_status().unwrap();
+    assert_eq!(clip.headers()["content-type"], "video/mp2t");
+    assert_eq!(clip.bytes().unwrap(), packet());
+    assert_eq!(local.selection(), stream);
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
+    local.fixture.hidden.store(true, Ordering::Relaxed);
+    local.json("/catalog/tv/sports.json");
+    assert_eq!(local.get(&path).bytes().unwrap(), packet());
+    let report = local.json("/diagnostics.json");
+    assert_eq!(report["playback"][0]["activeSource"], 1);
+    assert!(!report.to_string().contains("private="));
+}
+
+#[test]
+fn supervised_worker_reports_port_and_stops_on_pipe_close() {
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_streameast"))
+        .args(["--port", "0", "--parent-pipe"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(worker.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port = line
+        .trim()
+        .strip_prefix("PORT ")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    assert_ne!(port, 0);
+    let response = client()
+        .get(format!("http://127.0.0.1:{port}/manifest.json"))
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    drop(worker.stdin.take());
+    assert!(worker.wait().unwrap().success());
+}

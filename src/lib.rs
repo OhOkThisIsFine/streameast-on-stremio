@@ -1,0 +1,16 @@
+//! Local Stremio add-on. Platform-specific process management lives in the binary.
+pub mod alignment;
+pub mod buffer;
+pub mod catalog;
+pub mod diagnostics;
+pub mod engine;
+pub mod fingerprint;
+pub mod handoff;
+pub mod media;
+pub mod provider;
+pub mod schedule;
+#[cfg(feature = "desktop")]
+pub mod server;
+pub mod timeline;
+pub mod timing;
+mod view;

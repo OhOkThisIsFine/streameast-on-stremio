@@ -1,0 +1,305 @@
+//! Coalesce demand with one segment of lookahead. Losing jobs stop on last release.
+#[cfg(any(feature = "desktop", test))]
+use crate::catalog::SOCKET_TIMEOUT;
+use crate::{diagnostics, media};
+#[cfg(feature = "desktop")]
+use anyhow::ensure;
+use anyhow::{Result, bail};
+#[cfg(feature = "desktop")]
+use std::io::Read;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub trait Loader: Send + Sync {
+    fn resolve(&self, _backup: &crate::provider::Backup) -> Option<String> {
+        None
+    }
+    fn read(&self, url: &str, stop: &AtomicBool, budget: Option<usize>) -> Result<Vec<u8>>;
+    fn playlist(&self, url: &str) -> Result<Vec<u8>> {
+        self.read(url, &AtomicBool::new(false), None)
+    }
+}
+#[cfg(feature = "desktop")]
+pub struct Http(reqwest::blocking::Client);
+#[cfg(feature = "desktop")]
+impl Http {
+    pub fn new() -> Result<Self> {
+        Ok(Self(
+            reqwest::blocking::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(SOCKET_TIMEOUT)
+                .build()?,
+        ))
+    }
+}
+#[cfg(feature = "desktop")]
+impl Loader for Http {
+    fn resolve(&self, backup: &crate::provider::Backup) -> Option<String> {
+        crate::provider::resolve(backup)
+    }
+    fn read(&self, url: &str, stop: &AtomicBool, budget: Option<usize>) -> Result<Vec<u8>> {
+        let mut response = self.0.get(url).send()?;
+        ensure!(response.status().is_success(), "upstream unavailable");
+        let size = response.content_length();
+        if let (Some(allowed), Some(expected)) = (budget, size)
+            && expected > allowed as u64
+        {
+            return Err(SampleSize {
+                spent: 0,
+                required: expected,
+            }
+            .into());
+        }
+        let mut data = Vec::new();
+        let mut chunk = [0; 8192]; // Same granularity as std::io::copy.
+        loop {
+            ensure!(!stop.load(Ordering::Relaxed), "cancelled");
+            let available = budget.map_or(chunk.len(), |b| {
+                b.saturating_sub(data.len()).min(chunk.len())
+            });
+            if available == 0 && size != Some(data.len() as u64) {
+                return Err(SampleSize {
+                    spent: data.len() as u64,
+                    required: data.len() as u64 + 1,
+                }
+                .into());
+            }
+            let read = response.read(&mut chunk[..available])?;
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&chunk[..read]);
+        }
+        ensure!(
+            size.is_none_or(|n| n == data.len() as u64),
+            "truncated media"
+        );
+        Ok(data)
+    }
+}
+
+#[derive(Debug)]
+pub struct SampleSize {
+    pub spent: u64,
+    pub required: u64,
+}
+impl std::fmt::Display for SampleSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sample exceeds remaining credit")
+    }
+}
+impl std::error::Error for SampleSize {}
+
+#[derive(Clone)]
+pub struct Clip {
+    pub bytes: Arc<Vec<u8>>,
+    pub url: String,
+    pub elapsed: f64,
+}
+type Outcome = Option<Clip>;
+#[derive(Default)]
+struct Slot {
+    result: Option<Outcome>,
+    listeners: Vec<mpsc::Sender<Outcome>>,
+}
+struct Job {
+    stop: Arc<AtomicBool>,
+    slot: Arc<Mutex<Slot>>,
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+impl Job {
+    fn subscribe(&self, tx: &mpsc::Sender<Outcome>) {
+        let mut slot = self.slot.lock().unwrap();
+        if let Some(done) = &slot.result {
+            let _ = tx.send(done.clone());
+        } else {
+            slot.listeners.push(tx.clone());
+        }
+    }
+    fn finish(slot: &Mutex<Slot>, result: Outcome) {
+        let mut state = slot.lock().unwrap();
+        for tx in state.listeners.drain(..) {
+            let _ = tx.send(result.clone());
+        }
+        state.result = Some(result);
+    }
+}
+
+pub struct Buffer {
+    pub loader: Arc<dyn Loader>,
+    cache: Mutex<HashMap<String, Arc<Job>>>,
+    pub transferred: Arc<AtomicU64>,
+}
+impl Buffer {
+    pub fn new(loader: Arc<dyn Loader>) -> Self {
+        Self {
+            loader,
+            cache: Mutex::default(),
+            transferred: Arc::default(),
+        }
+    }
+    pub fn retain(&self, keep: &[&str]) {
+        self.cache
+            .lock()
+            .unwrap()
+            .retain(|url, _| keep.contains(&url.as_str()));
+    }
+    fn get(&self, url: &str) -> Arc<Job> {
+        let mut jobs = self.cache.lock().unwrap();
+        if let Some(job) = jobs.get(url)
+            && !matches!(job.slot.lock().unwrap().result, Some(None))
+        {
+            return job.clone();
+        }
+        let slot = Arc::new(Mutex::new(Slot::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let job = Arc::new(Job {
+            slot: slot.clone(),
+            stop: stop.clone(),
+        });
+        jobs.insert(url.to_string(), job.clone());
+        let url = url.to_owned();
+        let loader = self.loader.clone();
+        let bytes = self.transferred.clone();
+        thread::spawn(move || {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let began = Instant::now();
+            let result = loader
+                .read(&url, &stop, None)
+                .ok()
+                .and_then(|raw| {
+                    bytes.fetch_add(raw.len() as u64, Ordering::Relaxed);
+                    media::transport_stream(raw)
+                        .inspect_err(|_| {
+                            diagnostics::report("Unsupported or invalid segment", &url)
+                        })
+                        .ok()
+                })
+                .map(|bytes| Clip {
+                    url,
+                    bytes: Arc::new(bytes),
+                    elapsed: began.elapsed().as_secs_f64(),
+                });
+            Job::finish(&slot, result);
+        });
+        job
+    }
+    pub fn prefetch(&self, url: &str) {
+        self.get(url);
+    }
+    pub fn fetch(
+        &self,
+        url: &str,
+        backup: Option<(&str, Duration)>,
+        timeout: Duration,
+    ) -> Result<Clip> {
+        let start = Instant::now();
+        let remaining = || timeout.saturating_sub(start.elapsed());
+        let (tx, rx) = mpsc::channel();
+        let first = self.get(url);
+        first.subscribe(&tx);
+        let alt = backup.filter(|(other, _)| *other != url);
+        let wait = alt
+            .map_or(timeout, |(_, delay)| delay.min(timeout))
+            .saturating_sub(start.elapsed());
+        let response = rx.recv_timeout(wait);
+        if let Ok(Some(clip)) = response {
+            return Ok(clip);
+        }
+        let Some((other, _)) = alt.filter(|_| !remaining().is_zero()) else {
+            self.forget(url, &first);
+            bail!("segment unavailable")
+        };
+        let second = self.get(other);
+        second.subscribe(&tx);
+        let pending = if response.is_ok() { 1 } else { 2 };
+        for _ in 0..pending {
+            match rx.recv_timeout(remaining()) {
+                Ok(Some(clip)) => {
+                    let mut cache = self.cache.lock().unwrap();
+                    if clip.url == other {
+                        // A subsequent demand for the primary reuses the validated rescue.
+                        if cache.get(url).is_some_and(|j| Arc::ptr_eq(j, &first)) {
+                            cache.insert(url.to_owned(), second.clone());
+                        }
+                    } else if cache.get(other).is_some_and(|j| Arc::ptr_eq(j, &second)) {
+                        cache.remove(other);
+                    }
+                    return Ok(clip);
+                }
+                Ok(None) => continue,
+                Err(_) => break,
+            }
+        }
+        self.forget(url, &first);
+        self.forget(other, &second);
+        bail!("segment missed the playback deadline")
+    }
+    fn forget(&self, url: &str, job: &Arc<Job>) {
+        let mut cache = self.cache.lock().unwrap();
+        if cache.get(url).is_some_and(|j| Arc::ptr_eq(j, job)) {
+            cache.remove(url);
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Mock(AtomicU64, mpsc::Sender<&'static str>);
+    impl Loader for Mock {
+        fn read(&self, url: &str, stop: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            if url == "bad" {
+                bail!("failed")
+            }
+            if url == "slow" {
+                let _ = self.1.send("started");
+                while !stop.load(Ordering::Relaxed) {
+                    thread::yield_now();
+                }
+                let _ = self.1.send("cancelled");
+                bail!("stopped")
+            }
+            Ok(vec![0x47; 188])
+        }
+    }
+    #[test]
+    fn speculative_download_is_shared_and_rescue_is_cached() {
+        let (tx, rx) = mpsc::channel();
+        let mock = Arc::new(Mock(AtomicU64::default(), tx));
+        let buffer = Buffer::new(mock.clone());
+        buffer.prefetch("slow");
+        assert_eq!(rx.recv_timeout(SOCKET_TIMEOUT).unwrap(), "started");
+        let clip = buffer
+            .fetch("slow", Some(("other", Duration::ZERO)), SOCKET_TIMEOUT)
+            .unwrap();
+        assert_eq!(clip.url, "other");
+        assert_eq!(rx.recv_timeout(SOCKET_TIMEOUT).unwrap(), "cancelled");
+        let reused = buffer.fetch("slow", None, SOCKET_TIMEOUT).unwrap();
+        assert!(Arc::ptr_eq(&reused.bytes, &clip.bytes));
+        assert_eq!(mock.0.load(Ordering::Relaxed), 2);
+    }
+    #[test]
+    fn failed_first_request_skips_hedge_delay() {
+        let buffer = Buffer::new(Arc::new(Mock(AtomicU64::default(), mpsc::channel().0)));
+        assert!(
+            buffer
+                .fetch("bad", Some(("good", SOCKET_TIMEOUT)), SOCKET_TIMEOUT)
+                .is_ok()
+        );
+    }
+}
