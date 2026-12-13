@@ -1,5 +1,5 @@
 #requires -Version 7.0
-# Run from a Windows checkout with the dependencies in README.md installed.
+# Windows prerequisites are in docs/development.md.
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 

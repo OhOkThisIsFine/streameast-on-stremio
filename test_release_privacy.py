@@ -1,14 +1,16 @@
 """Exercise the release privacy check with synthetic paths only."""
 
 import io
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from urllib.parse import quote
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZipFile
 
-from scripts.check_paths import BINARIES, check, package
+from scripts import check_paths
 
 HOME = str(PurePosixPath("/", "home", "example-person"))
 
@@ -25,21 +27,80 @@ class ReleasePrivacyTests(unittest.TestCase):
                 with self.subTest(encoding=encoding):
                     output = io.StringIO()
                     with redirect_stdout(output), redirect_stderr(output):
-                        result = check([("binary", example.encode(encoding))])
+                        result = check_paths.check(
+                            [("binary", example.encode(encoding))]
+                        )
                     self.assertEqual(result, 1)
                     self.assertNotIn("example-person", output.getvalue())
 
-    def test_zip_checks_metadata_and_compressed_contents(self):
-        home = HOME.encode()
-        with TemporaryDirectory() as temp:
-            path = Path(temp) / "release.zip"
-            for leak in ("none", "metadata", "contents"):
-                with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
-                    if leak == "metadata":
-                        archive.comment = home
-                    archive.writestr(BINARIES[0], b"/build/src/main.rs")
-                    archive.writestr(BINARIES[1], home if leak == "contents" else b"ok")
-                output = io.StringIO()
-                with redirect_stdout(output), redirect_stderr(output):
-                    self.assertEqual(check(package(path)), int(leak != "none"))
-                self.assertNotIn("example-person", output.getvalue())
+
+class WindowsPackageTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.enterContext(patch.object(check_paths, "ROOT", root))
+        self.output = io.StringIO()
+        self.enterContext(redirect_stdout(self.output))
+        self.enterContext(redirect_stderr(self.output))
+        (root / "README.md").write_text("**Setup**\n\n---\n\n[Build](docs/build.md)")
+        for script in ("Install-Stremio.ps1", "Start StreamEast.cmd"):
+            (root / script).write_bytes(b"script")
+        release = root / "target" / "release"
+        release.mkdir(parents=True)
+        for name in check_paths.BINARIES:
+            (release / name).write_bytes(b"worker")
+        self.path = root / "test.zip"
+
+    def run_cli(self, *args):
+        with patch.object(sys, "argv", ["check_paths.py", *args, str(self.path)]):
+            return check_paths.main()
+
+    def test_package_includes_only_the_windows_setup_files(self):
+        self.assertEqual(self.run_cli("--build"), 0)
+        self.assertEqual(self.run_cli(), 0)
+        with ZipFile(self.path) as archive:
+            self.assertCountEqual(
+                archive.namelist(),
+                [
+                    "README.txt",
+                    "Install-Stremio.ps1",
+                    "Start StreamEast.cmd",
+                    "streameast.exe",
+                    "streameast-launcher.exe",
+                ],
+            )
+            self.assertEqual(
+                archive.read("README.txt").decode("utf-8-sig"), "Setup\r\n"
+            )
+        with self.assertRaises(FileExistsError):
+            self.run_cli("--build")
+
+    def test_rejects_modified_files_and_metadata(self):
+        files = check_paths.release_files(check_paths.ROOT)
+        for change in ("missing", "extra", "modified", "comment", "duplicate"):
+            with self.subTest(change=change):
+                changed = files.copy()
+                if change == "missing":
+                    del changed["Install-Stremio.ps1"]
+                elif change == "extra":
+                    changed["example-person.log"] = b"debug"
+                elif change == "modified":
+                    changed["streameast.exe"] = b"other"
+                self.path.write_bytes(check_paths.package(changed))
+                with ZipFile(self.path, "a") as archive:
+                    if change == "comment":
+                        archive.comment = HOME.encode()
+                    elif change == "duplicate":
+                        with self.assertWarns(UserWarning):
+                            archive.writestr("streameast.exe", b"worker")
+                with self.assertRaisesRegex(SystemExit, "ZIP differs"):
+                    self.run_cli()
+        self.assertNotIn("example-person", self.output.getvalue())
+
+    def test_refuses_to_package_a_local_path(self):
+        binary = check_paths.ROOT / "target" / "release" / "streameast.exe"
+        binary.write_bytes(HOME.encode())
+        self.assertEqual(self.run_cli("--build"), 1)
+        self.assertFalse(self.path.exists())
+        self.assertNotIn("example-person", self.output.getvalue())

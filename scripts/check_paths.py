@@ -1,11 +1,13 @@
 """Check tracked files and Windows deliverables for local paths without printing matches."""
 
+import argparse
+import io
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARIES = ("streameast.exe", "streameast-launcher.exe")
@@ -62,21 +64,54 @@ def checkout():
         yield name, (ROOT / "target" / "release" / name).read_bytes()
 
 
-def package(path: Path):
-    with ZipFile(path) as archive:
-        if not set(BINARIES).issubset(archive.namelist()):
-            raise ValueError("Missing Windows release binaries")
-        yield "ZIP comment", archive.comment
-        for index, item in enumerate(archive.infolist(), 1):
-            # Archive names and comments may themselves contain personal data.
-            yield (
-                f"ZIP entry {index} metadata",
-                item.filename.encode() + item.extra + item.comment,
-            )
-            yield f"ZIP entry {index}", archive.read(item)
+def release_files(root: Path) -> dict[str, bytes]:
+    guide, separator, _ = (
+        (root / "README.md").read_text(encoding="utf-8").partition("\n---\n")
+    )
+    if not separator:
+        raise ValueError("Missing README divider before developer links")
+    text = guide.rstrip().replace("**", "").replace("`", "") + "\n"
+    return {
+        "README.txt": text.replace("\n", "\r\n").encode("utf-8-sig"),
+        "Install-Stremio.ps1": (root / "Install-Stremio.ps1").read_bytes(),
+        "Start StreamEast.cmd": (root / "Start StreamEast.cmd").read_bytes(),
+        **{
+            name: (root / "target" / "release" / name).read_bytes() for name in BINARIES
+        },
+    }
+
+
+def package(files: dict[str, bytes]) -> bytes:
+    # Fixed metadata keeps local paths, timestamps and extra fields out of the ZIP.
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        for name, data in files.items():
+            archive.writestr(ZipInfo(name), data, compress_type=ZIP_DEFLATED)
+    return buffer.getvalue()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build", action="store_true", help="create a new Windows ZIP")
+    parser.add_argument("archive", nargs="?", type=Path, help="ZIP to verify or create")
+    args = parser.parse_args()
+    if args.archive is None:
+        if args.build:
+            parser.error("--build requires a ZIP path")
+        return check(checkout())
+
+    files = release_files(ROOT)
+    if check(files.items()):
+        return 1
+    expected = package(files)
+    if args.build:
+        with args.archive.open("xb") as output:
+            output.write(expected)
+    if args.archive.read_bytes() != expected:
+        sys.exit("ZIP differs from the Windows package for this build.")
+    print("ZIP matches the verified files and metadata.")
+    return 0
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 2:
-        sys.exit("Usage: python scripts/check_paths.py [archive.zip]")
-    sys.exit(check(package(Path(sys.argv[1])) if len(sys.argv) == 2 else checkout()))
+    sys.exit(main())

@@ -38,7 +38,7 @@ function Copy-VerifiedBinary([string]$Source, [string]$Destination, [string]$Dig
         if ((Get-FileHash -LiteralPath $path).Hash -ne $Digest) { throw 'Staging failed' }
         [IO.File]::Move($path, $Destination)
     }
-    if ((Get-FileHash -LiteralPath $Destination).Hash -ne $Digest) { throw "File mismatch at $Destination" }
+    if ((Get-FileHash -LiteralPath $Destination).Hash -ne $Digest) { throw 'Installed binary failed verification.' }
 }
 
 if ($Rollback) {
@@ -49,7 +49,8 @@ if ($Rollback) {
 }
 
 if (!$Restore) {
-    $node = (Get-Command node.exe -ErrorAction Stop).Source
+    $node = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
+    if (!$node) { throw 'Install Node.js 26 on PATH, then reopen PowerShell.' }
     & $node --permission --allow-net --disallow-code-generation-from-strings --eval "void 0"
     if ($LASTEXITCODE -ne 0) {throw 'Install Node.js 26 or a compatible runtime'}
     if (!$BinaryDirectory) {
@@ -70,7 +71,6 @@ if (!$Restore) {
     Copy-VerifiedBinary $worker (Join-Path $release 'streameast.exe') $key
     Copy-VerifiedBinary $supervisor $launcher $launcherKey
     Set-WorkerRelease $key
-    Write-Output "Staged worker $key"
 }
 
 $matched = $false
@@ -85,10 +85,10 @@ foreach ($entry in $shortcuts.GetEnumerator()) {
     if ($Restore) {
         if (!$managed) { continue }
         Copy-Item -LiteralPath $backup -Destination $path
-        Write-Output "Restored $path"
+        Write-Output "Restored $($entry.Key) shortcut"
     } else {
         if ($managed) {
-            if (!(Test-Path -LiteralPath $backup)) {throw "Original shortcut missing at $backup"}
+            if (!(Test-Path -LiteralPath $backup)) {throw "Missing original $($entry.Key) shortcut."}
             $original = $shell.CreateShortcut($backup)
         } else {
             $original = $link
@@ -104,8 +104,11 @@ foreach ($entry in $shortcuts.GetEnumerator()) {
         $link.IconLocation = "$exe,0"
         $link.Description = 'Stremio with local StreamEast playback'
         $link.Save()
-        Write-Output "Configured $path"
+        Write-Output "Configured $($entry.Key) shortcut"
     }
     $matched = $true
 }
-if (!$matched) { throw 'No matching Stremio shortcuts found for this user.' }
+if (!$matched) {
+    if ($Restore) { throw 'No configured shortcuts found.' }
+    throw 'No compatible shortcut found. Run Start StreamEast.cmd and leave it open while using Stremio.'
+}

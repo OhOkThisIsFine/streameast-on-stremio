@@ -20,4 +20,4 @@ When goals conflict, favor the higher-ranked goal.
 7. **Proximity to live** — Stay close to the live broadcast when possible. Accept extra delay when it prevents interruptions.
 <!-- END philosophy-brief -->
 
-[Playback and platform details](../README.md) · [Closeout](closeout.md)
+[Playback](playback.md) · [Platforms](development.md) · [Closeout](closeout.md)
