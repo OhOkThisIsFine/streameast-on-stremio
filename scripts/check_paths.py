@@ -70,6 +70,8 @@ def release_files(root: Path) -> dict[str, bytes]:
     )
     if not separator:
         raise ValueError("Missing README divider before developer links")
+    # The reader already has the ZIP. Its download link belongs only on GitHub.
+    guide = re.sub(r"(?m)^\[.+\]\[windows-zip\]\n\n", "", guide)
     text = guide.rstrip().replace("**", "").replace("`", "") + "\n"
     return {
         "README.txt": text.replace("\n", "\r\n").encode("utf-8-sig"),

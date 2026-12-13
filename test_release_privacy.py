@@ -43,7 +43,10 @@ class WindowsPackageTests(unittest.TestCase):
         self.output = io.StringIO()
         self.enterContext(redirect_stdout(self.output))
         self.enterContext(redirect_stderr(self.output))
-        (root / "README.md").write_text("**Setup**\n\n---\n\n[Build](docs/build.md)")
+        (root / "README.md").write_text(
+            "[**Download**][windows-zip]\n\n**Setup**\n\n---\n\n"
+            "[windows-zip]: https://example.org/download.zip"
+        )
         for script in ("Install-Stremio.ps1", "Start StreamEast.cmd"):
             (root / script).write_bytes(b"script")
         release = root / "target" / "release"

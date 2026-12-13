@@ -3,6 +3,8 @@ StreamEast for Stremio
 
 Watch live sports in Stremio. A local helper finds streams and switches servers automatically.
 
+[**Download for Windows x64**][windows-zip]
+
 You’ll need Windows x64, Stremio Desktop and Node.js 26 on PATH.
 
 Setup
@@ -26,3 +28,5 @@ To update, extract the new ZIP and rerun the installer. To remove the add-on, un
 ---
 
 [Build from source](docs/development.md) · [Playback and diagnostics](docs/playback.md) · [Design goals](docs/project-philosophy.md)
+
+[windows-zip]: https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Windows-x64.zip

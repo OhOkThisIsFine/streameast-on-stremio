@@ -16,7 +16,9 @@ python scripts/check_paths.py StreamEast-Windows-x64.zip
 Get-FileHash StreamEast-Windows-x64.zip
 ```
 
-The check rebuilds the ZIP in memory from the same checkout, binaries and Python environment. Any byte difference fails, including extra files or comments. The ZIP includes the [README](../README.md) as plain text up to the divider above the developer links.
+The check rebuilds the ZIP in memory from the same checkout, binaries and Python environment. Any byte difference fails, including extra files or comments. The plain-text guide omits the [README](../README.md) download link and everything below the divider.
+
+For a public release, tag the verified commit and attach `StreamEast-Windows-x64.zip` to the latest GitHub release. Check that the README download works while signed out and matches the original SHA-256.
 
 ## Tests
 
