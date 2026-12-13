@@ -16,7 +16,7 @@ In **Add-ons → Add add-on**, paste `http://127.0.0.1:7000/manifest.json` and c
 
 ## Android phones and Android TV
 
-[Build and install the development APK](docs/android.md). Open StreamEast on the viewing device before opening Stremio. The helper runs locally, so your PC can stay off.
+[Build and install the development APK](docs/android.md). Open StreamEast on the viewing device before opening Stremio. The helper runs locally, so your PC can stay off. Catalog browsing works in emulator tests. Live playback is still under development.
 
 ## Windows updates and removal
 

@@ -4,10 +4,12 @@ param(
     [ValidateSet('arm64-v8a','armeabi-v7a','x86_64')]
     [string[]]$Abi = @('arm64-v8a','armeabi-v7a','x86_64'),
     [string]$Serial,
+    [switch]$DeviceTests,
     [switch]$Setup
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+if ($DeviceTests -and !$Serial) { throw '-DeviceTests requires -Serial.' }
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 if (!(Get-Command cargo -ErrorAction SilentlyContinue)) { $env:Path = "$HOME/.cargo/bin;$env:Path" }
@@ -41,10 +43,11 @@ if (!$env:JAVA_HOME) {
 }
 $jdk = "$env:JAVA_HOME/bin"
 if (!(Test-Path "$jdk/javac.exe")) { throw 'Set JAVA_HOME to a JDK. See docs/android.md.' }
-if ($Serial -and !$PSBoundParameters.ContainsKey('Abi')) {
+if ($Serial) {
     $deviceAbi = (& $adb -s $Serial shell getprop ro.product.cpu.abi).Trim()
     if (!$targets.ContainsKey($deviceAbi)) { throw "Unsupported Android ABI: $deviceAbi" }
-    $Abi = @($deviceAbi)
+    if (!$PSBoundParameters.ContainsKey('Abi')) { $Abi = @($deviceAbi) }
+    if ($DeviceTests -and $deviceAbi -notin $Abi) { throw "Include $deviceAbi to run device tests." }
 }
 
 $Abi = @($Abi | Select-Object -Unique)
@@ -138,6 +141,22 @@ try {
             Write-Output "Verified StreamEast $version on $Serial"
         } finally {
             & $adb -s $Serial forward --remove "tcp:$port"
+        }
+        if ($DeviceTests) {
+            # Run the real loopback server with deterministic, in-memory HLS feeds.
+            $artifacts = cargo test --locked --release --target $targets[$deviceAbi] --test server `
+                --no-run --message-format=json-render-diagnostics --target-dir "$root/target" | ConvertFrom-Json
+            $suite = $artifacts | Where-Object { $_.target.name -eq 'server' -and $_.executable }
+            if (!$suite.executable) { throw 'Missing server test binary' }
+            $remote = "/data/local/tmp/streameast-$([guid]::NewGuid())"
+            try {
+                & $adb -s $Serial push $suite.executable $remote
+                & $adb -s $Serial shell chmod 700 $remote
+                # The subprocess test expects a desktop worker at a host build path.
+                & $adb -s $Serial shell $remote --skip supervised_worker_reports_port_and_stops_on_pipe_close
+            } finally {
+                & $adb -s $Serial shell rm -f $remote
+            }
         }
     }
 } finally {

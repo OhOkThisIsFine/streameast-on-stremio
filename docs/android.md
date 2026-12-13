@@ -2,6 +2,8 @@
 
 One APK runs the local Rust add-on on Android phones and Android TV. Use Android 8.0 (API 26) or newer with an up-to-date Android System WebView and Stremio. The helper listens only at `127.0.0.1:7000` on the viewing device.
 
+**Development status.** The catalog works on phone and TV emulators. Live playback remains unverified. A provider returned HTTP 403 for a media playlist on Android. The local `/diagnostics.json` reports this as `Media request forbidden`. A successful catalog or stream lookup alone does not confirm playback.
+
 ## First build on Windows
 
 Install stable Rust with rustup, PowerShell 7.4+, a JDK (tested with 25) and the [Android SDK command-line tools](https://developer.android.com/tools/sdkmanager). Use the default SDK folder under `%LOCALAPPDATA%\Android\Sdk` or set `ANDROID_HOME`. Put `sdkmanager.bat` on PATH or under `cmdline-tools\latest\bin` in that SDK. Set `JAVA_HOME` if Java is missing from PATH.
@@ -24,7 +26,9 @@ Enable Android debugging on a development device or start an emulator. Select it
 pwsh -File scripts/build-android.ps1 -Serial emulator-5554
 ```
 
-This builds just the selected CPU architecture, updates the app, launches it and verifies its manifest through a temporary adb forward. Installation interrupts any active Android session. For an offline single-architecture build, use `-Abi arm64-v8a`, `-Abi armeabi-v7a` or `-Abi x86_64` without a serial. For a universal build, omit both flags.
+This builds just the selected CPU architecture, updates the app, launches it and verifies its manifest through a temporary adb forward. Installation interrupts any active Android session. For a single-architecture build without a device, use `-Abi arm64-v8a`, `-Abi armeabi-v7a` or `-Abi x86_64`. For a universal build, omit both flags.
+
+Append `-DeviceTests` to the serial command to cross-compile and run the Rust server suite on the device with local HLS fixtures. It runs separately from the APK and removes its temporary binary afterward. The desktop subprocess test stays in the Windows suite. Check the app itself on both device types as follows.
 
 1. On a phone and TV, open **StreamEast** and check for **Ready on this device**. On TV, use the D-pad and center button to stop and restart the helper.
 2. Choose **Open in Stremio**. If the client ignores the link, add `http://127.0.0.1:7000/manifest.json` manually in Stremio. An existing account with this URL already installed can use it on each device running the helper.

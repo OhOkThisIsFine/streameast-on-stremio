@@ -48,6 +48,9 @@ impl Loader for Http {
     }
     fn read(&self, url: &str, stop: &AtomicBool, budget: Option<usize>) -> Result<Vec<u8>> {
         let mut response = self.0.get(url).send()?;
+        if response.status() == reqwest::StatusCode::FORBIDDEN {
+            diagnostics::report("Media request forbidden", url);
+        }
         ensure!(response.status().is_success(), "upstream unavailable");
         let size = response.content_length();
         if let (Some(allowed), Some(expected)) = (budget, size)
@@ -285,6 +288,26 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn forbidden_media_is_reported_without_the_playlist_url() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/index.m3u8?private=media", server.server_addr());
+        let worker = thread::spawn(move || {
+            let request = server.recv_timeout(SOCKET_TIMEOUT).unwrap().unwrap();
+            request.respond(tiny_http::Response::empty(403)).unwrap();
+        });
+        assert!(Http::new().unwrap().playlist(&url).is_err());
+        worker.join().unwrap();
+        let issues = diagnostics::snapshot();
+        assert!(issues.as_array().unwrap().iter().any(|issue| {
+            // Only DNS names survive diagnostic redaction.
+            issue["reason"] == "Media request forbidden" && issue["host"] == ""
+        }));
+        assert!(!issues.to_string().contains("private=media"));
+    }
+
     struct Mock(AtomicU64, mpsc::Sender<&'static str>);
     impl Loader for Mock {
         fn read(&self, url: &str, stop: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
