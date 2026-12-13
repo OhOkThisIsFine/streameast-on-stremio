@@ -4,14 +4,12 @@ Watch StreamEast in Stremio. The local helper finds streams and switches servers
 
 ## Download
 
-Choose the installer for the device running [Stremio](https://www.stremio.com/downloads). The helper runs locally. Desktop packages include Node.js.
-
 | Platform | Installer |
 | --- | --- |
 | [Windows](#windows-setup) | [Windows x64](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Setup.exe) · [Windows ARM64](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Windows-arm64.exe) |
-| [Android](#android-phones-and-android-tv) | [Phones and Android TV (APK)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Android.apk) |
-| [Linux](#linux) | [Debian / Ubuntu x64](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Linux-x64.deb) · [Debian / Ubuntu ARM64](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Linux-arm64.deb) |
-| [macOS preview](#macos-preview) | [Apple Silicon](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-macOS-arm64.dmg) · [Intel](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-macOS-x64.dmg) |
+| [Android 8+](#android-setup) | [Phones and Android TV (APK)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Android.apk) |
+| [Linux](#linux-setup) (Debian 12+ / Ubuntu 22.04+) | [x64](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Linux-x64.deb) · [ARM64](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Linux-arm64.deb) |
+| [macOS 13.5+ (preview)](#macos-setup) | [Apple Silicon](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-macOS-arm64.dmg) · [Intel](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-macOS-x64.dmg) |
 
 Mac previews are not notarized by Apple. macOS may block them.
 
@@ -25,33 +23,30 @@ Mac previews are not notarized by Apple. macOS may block them.
 If the prompt doesn’t appear, open **StreamEast for Stremio** from the Start menu.
 In **Add-ons → Add add-on**, paste `http://127.0.0.1:7000/manifest.json` and choose **Install**.
 
-## Android phones and Android TV
+## Android Setup
 
-1. Install Stremio and the APK above on the same device (Android 8 or newer). If you previously installed a debug APK, uninstall that helper once because the release uses a different signing key.
-2. Open **StreamEast** and wait for **Ready on this device**. The helper runs locally, so your PC can stay off.
-3. Select **Open in Stremio**. If prompted, install the add-on. If the link doesn't open, add `http://127.0.0.1:7000/manifest.json` manually. On TV you can use a Stremio account that already has the add-on.
+1. Install [Stremio](https://www.stremio.com/downloads) on your phone or Android TV if you don’t have it.
+2. Install the APK and open **StreamEast**.
+3. Select **Open in Stremio**, then **Install**.
 4. Open **Discover → TV → StreamEast**, choose a game and select **Watch Live**.
 
-Open StreamEast again after restarting the device. To update, install the latest APK between games. To stop the helper, open StreamEast and select **Stop helper**.
+Reopen **StreamEast** after restarting your device.
 
-## Linux
+## Linux Setup
 
-1. Use Ubuntu 22.04 or newer or Debian 12 or newer with a compatible Stremio desktop client. Choose x64 for `amd64` or ARM64 for `arm64` as reported by `dpkg --print-architecture`.
-2. Open the downloaded package in your software installer, or run `sudo apt install ./StreamEast-Linux-x64.deb` from the download directory, substituting the ARM64 filename if needed.
-3. Start **StreamEast** from your applications menu once. The helper starts at subsequent desktop logins using XDG autostart.
-4. In Stremio, go to **Add-ons → Add add-on**, enter `http://127.0.0.1:7000/manifest.json` and install. Browse **Discover → TV → StreamEast**.
+1. Install [Stremio Desktop](https://www.stremio.com/downloads) if you don’t have it.
+2. Install the `.deb` package and open **StreamEast** from your applications menu.
+3. In Stremio, open **Add-ons → Add add-on**, paste `http://127.0.0.1:7000/manifest.json` and select **Install**.
+4. Open **Discover → TV → StreamEast**, choose a game and select **Watch Live**.
 
-Install updates between games and sign out and back in to restart the helper. To remove it, run `sudo apt purge streameast` and sign out.
+## macOS Setup
 
-## macOS preview
+1. Install [Stremio Desktop](https://www.stremio.com/downloads) if you don’t have it.
+2. Open the `.dmg`, drag **StreamEast** to **Applications** and open it.
+3. In the menu bar, select **StreamEast → Open in Stremio**, then **Install**.
+4. Open **Discover → TV → StreamEast**, choose a game and select **Watch Live**.
 
-Requires macOS 13.5 or later. These previews have local code signatures only. They lack Developer ID signing and Apple notarization, so they may be unavailable under your Mac's security policy.
-
-1. Open the disk image for your Mac, drag **StreamEast** to **Applications**, then launch it from Applications.
-2. Choose **StreamEast → Open in Stremio** in the menu bar. If needed, choose **Copy Add-on URL** and paste it in Stremio under **Add-ons → Add add-on**.
-3. For automatic startup, add **StreamEast** under **System Settings → General → Login Items → Open at Login**. Leave the helper running while watching.
-
-Quit StreamEast from its menu before replacing the app or moving it to Trash. Remove its login item when uninstalling.
+To start **StreamEast** automatically, add it to **Login Items**.
 
 ## Windows updates and removal
 
