@@ -132,11 +132,11 @@ class Channel:
         except ValueError:
             diagnostics.report("Unsupported or invalid playlist", url)
             raise
-        windows[name] = links
         if next(iter(links)).endswith(".ts"):
-            self.media = (name, body)
             if self.engine and windows is self.windows:
-                self.engine.observe(name, body, links)
+                body, links = self.engine.observe(name, body, links, refresh=True)
+            self.media = (name, body)
+        windows[name] = links
         return "application/vnd.apple.mpegurl", body
 
     def _handoff(self, name: str, *, refresh: bool = False) -> tuple[str, bytes]:

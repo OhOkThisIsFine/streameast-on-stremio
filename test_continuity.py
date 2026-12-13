@@ -62,6 +62,34 @@ class ContinuityTests(unittest.TestCase):
         self.assertIn(b"#EXT-X-MEDIA-SEQUENCE:37\n", body)
         self.assertEqual(list(updated)[:2], list(links)[1:])
 
+    def test_rolling_date_tag_preserves_segment_identity_only_for_the_same_resource(self):
+        def dated(seq, stamp):
+            tag = f"#EXT-X-PROGRAM-DATE-TIME:2026-12-12T17:00:{stamp}Z\n#EXTINF:".encode()
+            return feed("alt", seq).replace(b"#EXTINF:", tag, 1)
+
+        original = self.engine()
+        _, old = original.observe(PARENT, *playback.playlist(dated(100, "00.617"), MAIN, scope=PARENT))
+        _, new = original.observe(PARENT, *playback.playlist(dated(101, "04.618"), MAIN, scope=PARENT), refresh=True)
+        self.assertEqual(list(old)[1:], list(new)[:-1])
+        engine = self.engine(ALT)
+        self.pages[ALT] = dated(100, "00.617")
+        self.pages[ROOT + "alt-102.ts"] = PACKET
+        _, links = engine.emergency(PARENT)
+        for seq, stamp in ((101, "04.618"), (102, "08.617"), (103, "12.618")):
+            self.pages[ALT] = dated(seq, stamp)
+            _, current = engine.replacement(PARENT)
+            for name, url in links.items():
+                if url in current.values():
+                    self.assertEqual(current[name], url)
+            links = current
+        self.assertEqual(engine.switches, 1)
+        self.pages[ALT] = dated(104, "16.630")
+        with self.assertRaisesRegex(ValueError, "reused"):
+            engine.replacement(PARENT)
+        self.pages[ALT] = dated(104, "16.617").replace(b"alt-104.ts", b"different.ts")
+        with self.assertRaisesRegex(ValueError, "reused"):
+            engine.replacement(PARENT)
+
     def test_measured_offset_moves_emergency_cut_without_enabling_mid_segment_swap(self):
         engine = self.engine(ALT)
         peer = engine.peers[0]

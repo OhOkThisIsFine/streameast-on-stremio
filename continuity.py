@@ -41,6 +41,30 @@ class View:
     def edge(self) -> timeline.Segment:
         return self.window.segments[-1]
 
+    def stable_names(self, previous: "View | None") -> "View":
+        """A sliding playlist can move its first program-date tag onto an existing URI."""
+        if not previous:
+            return self
+        existing = {s.sequence: s for s in previous.window.segments if s.sequence is not None}
+        aliases = {}
+        for s in self.window.segments:
+            if s.sequence is None or not (old := existing.get(s.sequence)) or s.name == old.name:
+                continue
+            # The same NHL resource varied by one millisecond on a refresh.
+            # Never relax clock alignment across different media URLs.
+            if (s.clock is not None and old.clock is not None
+                    and abs(round(s.clock * 1000) - round(old.clock * 1000)) <= 1
+                    and s.duration == old.duration and s.discontinuity == old.discontinuity
+                    and self.links[s.name] == previous.links[old.name]):
+                aliases[s.name] = old.name
+        if not aliases:
+            return self
+        body = ("\n".join(aliases.get(line, line) for line in self.body.decode().splitlines()) + "\n").encode()
+        links = {aliases.get(key, key): value for key, value in self.links.items()}
+        window = timeline.parse(body)
+        assert window
+        return View(body, links, window)
+
 
 @dataclass
 class Peer:
@@ -138,7 +162,7 @@ class Engine:
             body, links = playback.playlist(raw, url, scope=peer.url)
             window = timeline.parse(body)
             if window:
-                return View(body, links, window)
+                return View(body, links, window).stable_names(peer.view)
             if master:
                 url = next(iter(links.values()))
         raise ValueError("Nested master playlist")
@@ -169,14 +193,19 @@ class Engine:
             owner.failures = 0
         return data
 
-    def observe(self, parent: str, body: bytes, links: dict[str, str]) -> None:
+    def observe(self, parent: str, body: bytes, links: dict[str, str], *,
+                refresh: bool = False) -> tuple[bytes, dict[str, str]]:
         window = timeline.parse(body)
         if window is None:
-            return
+            return body, links
         now = monotonic()
         with self.lock:
+            view = View(body, links, window)
+            if refresh and parent == self.parent:
+                view = view.stable_names(self.primary.view)
+                body, links, window = view.body, view.links, view.window
             self.parent = parent
-            if self.primary.update(View(body, links, window), now):
+            if self.primary.update(view, now):
                 self.preferred = None
                 for peer in self.peers:
                     peer.evidence = None
@@ -188,6 +217,7 @@ class Engine:
                 ahead = self._plan(following, links[following.name], now)[0]
                 self.buffer.retain({links[self.last], ahead})
                 self.buffer.prefetch(ahead)
+        return body, links
 
     def _choose_probe(self, now: float) -> Peer | None:
         eligible = [p for p in self.peers if p is not self.switched and
@@ -406,6 +436,8 @@ class Engine:
         peer = self.switched
         fresh = self._fetch_view(peer, standby=False)
         body = self.splice.rewrite(fresh.body)
+        with self.lock:
+            peer.update(fresh, monotonic())
         window = timeline.parse(body)
         assert window is not None
         links = {s.name: fresh.links[s.name] for s in window.segments}
