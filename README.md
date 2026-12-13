@@ -20,7 +20,13 @@ The first migration from the Python launcher takes effect after **Quit** in the 
 
 For future updates run the installer from the new package. It copies a separate worker into `%LOCALAPPDATA%\StreamEast-on-Stremio\releases` under its SHA-256 digest and switches the local release pointer atomically. The launcher checks the worker's hash and manifest before directing a new catalog, detail or stream lookup to it. A failed candidate leaves the working process in place. Use `.\Install-Stremio.ps1 -Rollback` to reselect the preceding Rust worker once a second release has been installed.
 
-The launcher handles Stremio requests on port 7000. Each worker advertises its own private loopback port for video and posters. The media goes directly to the player. Previously used workers stay available until Stremio quits because the player can reuse cached links. This uses some extra memory per release. A fresh stream lookup can pick up new playback code. An open game retains its current code. A changed launcher takes effect at the next desktop start. Updates come from a locally installed package.
+**Games opened on 2.1.0 or later pick up compatible playback updates automatically.** If a game was already playing on an older release, reopen it once and choose **Watch Live** to get a link that supports updates. You can also finish that game and use the new behavior on your next selection. Stremio can stay open.
+
+The launcher handles the catalog on port 7000. The worker that gave Stremio its video link keeps the same local address. After a playlist or segment request, it checks the locally installed release. When the release changes, it verifies the binary and starts a replacement engine in the background. It transfers the chosen feed, playlist, timestamps, buffer timing and completed cached segments through private process pipes. The replacement needs no new listening port or catalog lookup. An unfinished download may need to be fetched again.
+
+If playback advances during a transfer, the worker discards the stale copy and tries again with current state. A corrupt or incompatible update leaves the current stream running. Waiting for a quiet moment can delay the switch. An older release without this transfer protocol can still serve fresh lookups after a rollback. The new playback engine uses one additional local process per migrated channel. Each subsequent successful transfer replaces that process. Earlier catalog workers can stay available for cached links until Stremio quits. Changes to the launcher itself take effect on the next desktop start.
+
+In [diagnostics](http://127.0.0.1:7000/diagnostics.json) check `playback[].engineVersion` for the code serving the game. The top-level version belongs to the catalog worker. `updating` indicates a transfer in progress. `liveUpdates` and `rejectedUpdates` count accepted and rejected transfers for that channel. `enginePid` identifies the process serving its media.
 
 For manual operation the package also includes `Start StreamEast.cmd`. This starts a single worker without automatic release switching. Stop it with Ctrl+C.
 
@@ -94,5 +100,7 @@ node --check native.cjs
 On Windows with Stremio, FFmpeg, and Python 3 installed, `cargo test --locked --test mpv -- --ignored --nocapture` drives the bundled mpv engine through a simulated outage using generated H.264 and AAC. It uses a separate local port with no real broadcast requests.
 
 With FFmpeg, FFprobe and libx264, `cargo test --locked --release --test overlap -- --ignored --nocapture` generates independent feeds with one second of shared action. It checks the first retained picture, AAC packets, transport clocks, reloads and repeat reads.
+
+`cargo test --locked --release --test upgrade` uses local test processes with generated segments. It checks that a single playback URL survives a concurrent read, successive updates, rejected builds and rollback, then loads the desktop executable with the transferred state.
 
 The previous Python implementation remains available for comparisons and as a fallback. Its tests use `python -m unittest discover -v` with `requirements.txt` installed. The Rust installation needs no Python runtime. Use only streams you have permission to watch.

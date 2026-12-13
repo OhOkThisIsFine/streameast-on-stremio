@@ -1,6 +1,7 @@
 //! Resolve only advertised free broadcasts. Keep matching mirrors in reserve.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 pub struct Backup {
     pub origin: String,
     pub path: String,

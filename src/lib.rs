@@ -14,4 +14,6 @@ pub mod server;
 mod splice;
 pub mod timeline;
 pub mod timing;
+#[cfg(feature = "desktop")]
+pub mod upgrade;
 mod view;

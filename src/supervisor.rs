@@ -4,29 +4,23 @@
 use anyhow::{Context, Result, ensure};
 use reqwest::{blocking::Client, redirect::Policy};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
-    fs,
-    io::{self, BufRead, BufReader},
+    io::{BufRead, BufReader},
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::Child,
     sync::{Arc, mpsc},
     thread,
 };
-use streameast::catalog::SOCKET_TIMEOUT;
+use streameast::{
+    catalog::SOCKET_TIMEOUT,
+    upgrade::{selection, worker_command},
+};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const MANIFEST: &str = "/manifest.json";
 const DIAGNOSTICS: &str = "/diagnostics.json";
 const ADDON_ID: &str = "local.streameast.sports";
-
-fn selection(root: &Path, file: &str) -> Option<String> {
-    let data = fs::read_to_string(root.join(file)).ok()?;
-    let key = data.trim();
-    (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| key.to_ascii_lowercase())
-}
 
 fn endpoint(port: u16, path: &str) -> Result<url::Url> {
     // Never join a request target as a URL reference. The chosen loopback
@@ -56,28 +50,9 @@ impl Drop for Worker {
 
 impl Worker {
     fn start(root: &Path, release: &str, client: &Client) -> Result<Self> {
-        let dir = root.join("releases").join(release);
-        let exe = dir.join("streameast.exe");
-        let mut hash = Sha256::new();
-        io::copy(&mut fs::File::open(&exe)?, &mut hash)?;
-        ensure!(
-            format!("{:x}", hash.finalize()) == release,
-            "Release digest mismatch"
-        );
-        let mut cmd = Command::new(&exe);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
         // The worker observes stdin EOF if the launcher is terminated abruptly.
-        let child = cmd
-            .current_dir(&dir)
+        let child = worker_command(root, release)?
             .args(["--port", "0", "--parent-pipe"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
             .spawn()?;
         let mut worker = Self {
             release: release.to_owned(),

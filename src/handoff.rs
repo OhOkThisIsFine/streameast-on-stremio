@@ -20,6 +20,7 @@ fn initial(window: &Window) -> Option<&Segment> {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 pub struct Switch {
     start: u64,
     trim: f64,

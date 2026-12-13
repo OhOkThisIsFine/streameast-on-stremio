@@ -157,6 +157,31 @@ impl Buffer {
             .unwrap()
             .retain(|url, _| keep.contains(&url.as_str()));
     }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn completed(&self) -> HashMap<String, Clip> {
+        // Preserve primary-to-rescue aliases. No subscriptions, network reads
+        // or waits for prefetch jobs that are still in flight.
+        self.cache
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(url, job)| {
+                let slot = job.slot.lock().unwrap();
+                Some((url.clone(), slot.result.as_ref()?.as_ref()?.clone()))
+            })
+            .collect()
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn seed(&mut self, url: String, clip: Clip) {
+        let job = Job {
+            stop: Arc::default(),
+            slot: Arc::new(Mutex::new(Slot {
+                result: Some(Some(clip)),
+                ..Default::default()
+            })),
+        };
+        self.cache.get_mut().unwrap().insert(url, Arc::new(job));
+    }
     fn get(&self, url: &str) -> Arc<Job> {
         let mut jobs = self.cache.lock().unwrap();
         if let Some(job) = jobs.get(url)

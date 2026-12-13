@@ -1,6 +1,6 @@
 [package]
 name = "streameast"
-version = "2.0.4"
+version = "2.1.0"
 edition = "2024"
 publish = false
 default-run = "streameast"
@@ -19,6 +19,12 @@ name = "streameast-launcher"
 path = "src/bin/streameast-launcher.rs"
 required-features = ["desktop"]
 
+[[test]]
+name = "upgrade"
+path = "tests/upgrade.rs"
+harness = false
+required-features = ["desktop"]
+
 [dependencies]
 anyhow = "1"
 bytes = "1"
@@ -32,7 +38,7 @@ regex = "1"
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["blocking", "cookies", "rustls-tls", "gzip"] }
 scraper = "0.24"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 tiny_http = { version = "0.12", optional = true }
 url = "2"

@@ -3,9 +3,12 @@
 use anyhow::{Context, Result, bail};
 use std::io::{self, Write};
 use std::thread;
-use streameast::server::Server;
+use streameast::{buffer::Http, server::Server, upgrade};
 
 fn main() -> Result<()> {
+    if std::env::args().skip(1).eq(["--playback-worker"]) {
+        return upgrade::serve_worker(std::sync::Arc::new(Http::new()?));
+    }
     let mut port = 7000;
     let mut preferred = String::new();
     let mut parent_pipe = false;
@@ -40,8 +43,11 @@ fn main() -> Result<()> {
         }
     }
 
-    let server = Server::bind(port, preferred)?;
+    let mut server = Server::bind(port, preferred)?;
     if parent_pipe {
+        if let Some((root, release)) = upgrade::installed_release(&std::env::current_exe()?) {
+            server = server.with_updates(root, release);
+        }
         let child = server.clone();
         thread::Builder::new()
             .name("parent-pipe".into())

@@ -421,3 +421,105 @@ fn regressions_stay_hidden_and_idle_data_expires() {
     assert!(!e.active());
     assert!(e.expires_in().is_none());
 }
+
+#[cfg(feature = "desktop")]
+#[test]
+fn checkpoint_preserves_active_cut_cache_and_decoder_clock() {
+    let (feeds, e) = playing();
+    let old = e.state.lock().unwrap().view.clone().unwrap();
+    feeds.backup.store(501, Ordering::Relaxed);
+    let body = e.handoff(0, &old, "playlist").unwrap();
+    let name = body.lines().last().unwrap();
+    let first = e.segment(name).unwrap();
+    assert_eq!(timing::first_video(&first), Some(101 * TICKS));
+    let before = e.status();
+    let data = e.checkpoint().unwrap();
+    // The delivered frame and its cache entry share a single binary payload.
+    let offset = data.iter().position(|b| *b == b'\n').unwrap() + 1;
+    assert_eq!(&data[offset..], packet(501 * TICKS));
+    let resumed = Engine::restore(&data, feeds.clone()).unwrap();
+    assert!(resumed.active());
+    assert!(!resumed.state.lock().unwrap().probing);
+    assert_eq!(resumed.segment(name).unwrap(), first);
+    assert_eq!(feeds.backup_clips.load(Ordering::Relaxed), 1);
+    let after = resumed.status();
+    for key in [
+        "activeSource",
+        "mediaBytes",
+        "deliveredBytes",
+        "lastSequence",
+        "lastHandoffReason",
+        "lastAlignment",
+        "emergencySwitches",
+    ] {
+        assert_eq!(after[key], before[key], "{key}");
+    }
+    assert!(after["estimatedBufferSeconds"].as_f64().unwrap() > 0.0);
+    assert!(
+        after["lastHandoffSecondsAgo"].as_f64().unwrap()
+            >= before["lastHandoffSecondsAgo"].as_f64().unwrap()
+    );
+    feeds.backup.store(502, Ordering::Relaxed);
+    let next = resumed.playlist().unwrap();
+    let clip = resumed.segment(next.lines().last().unwrap()).unwrap();
+    assert_eq!(timing::first_video(&clip), Some(102 * TICKS));
+    assert_eq!(resumed.status()["lastSequence"], 102);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn checkpoint_keeps_mirrors_edits_and_probe_credit_across_repeated_updates() {
+    let (feeds, e) = playing();
+    let backup = provider::Backup {
+        origin: "https://hs.embedse.com".into(),
+        path: "/extra".into(),
+        name: "extra".into(),
+    };
+    *e.backups[0].lock().unwrap() = vec![backup.clone()].into_iter();
+    let clip = e.buffer.completed().into_values().next().unwrap();
+    {
+        let mut s = e.state.lock().unwrap();
+        let primary = s.view.as_ref().unwrap().edge();
+        let alternate = s.peers[1].raw.as_ref().unwrap().edge();
+        let proof = alignment::identify(primary, &clip.bytes, alternate, &clip.bytes);
+        s.peers[1].evidence = Some(proof);
+        s.sample_reserved = s.counters.delivered / 188 * 4;
+        s.retired.insert(
+            "prior".into(),
+            (clip.url.clone(), Instant::now() + interval(TARGET)),
+        );
+        s.edits.insert("prior".into(), clip.clone());
+        s.shifts.insert("prior".into(), TICKS);
+    }
+    let next = Engine::restore(&e.checkpoint().unwrap(), feeds.clone()).unwrap();
+    let resumed = Engine::restore(&next.checkpoint().unwrap(), feeds.clone()).unwrap();
+    assert_eq!(resumed.backups[0].lock().unwrap().next(), Some(backup));
+    let report = resumed.status();
+    assert_eq!(
+        report["sampleBytes"],
+        report["deliveredBytes"].as_u64().unwrap() / 188 * 4
+    );
+    assert_eq!(report["alternatives"][0]["state"], "identical");
+    feeds.fail.store(true, Ordering::Relaxed);
+    let retired = resumed.segment("prior").unwrap();
+    assert_eq!(timing::first_video(&retired), Some(101 * TICKS));
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn checkpoint_rejects_busy_mirror_wrong_schema_and_truncated_payload() {
+    let (feeds, e) = playing();
+    let guard = e.backups[0].lock().unwrap();
+    assert!(e.checkpoint().is_err());
+    drop(guard);
+    let mut data = e.checkpoint().unwrap();
+    assert!(Engine::restore(&data[..data.len() - 1], feeds.clone()).is_err());
+    let schema = br#""schema":"#;
+    let index = data
+        .windows(schema.len())
+        .position(|v| v == schema)
+        .unwrap()
+        + schema.len();
+    data[index] = b'0';
+    assert!(Engine::restore(&data, feeds).is_err());
+}

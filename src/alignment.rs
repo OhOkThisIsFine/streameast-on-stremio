@@ -5,15 +5,37 @@ use crate::{
     timeline::{Segment, Window},
 };
 
+// The checkpoint decoder maps names back to these static labels, never to
+// string slices borrowed from the input packet.
+type EvidenceKind = &'static str;
+
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 pub struct Evidence {
     pub primary: Segment,
     pub alternate: Segment,
-    pub kind: &'static str,
+    #[cfg_attr(feature = "desktop", serde(deserialize_with = "evidence_kind"))]
+    pub kind: EvidenceKind,
     pub bitrate: u64,
     pub primary_rate: u64,
     pub codec: String,
     pub offset: f64,
+}
+
+#[cfg(feature = "desktop")]
+fn evidence_kind<'de, D: serde::Deserializer<'de>>(de: D) -> Result<EvidenceKind, D::Error> {
+    let kind = <&str as serde::Deserialize>::deserialize(de)?;
+    [
+        "unverified",
+        "identical",
+        "independent",
+        "synchronized",
+        "delayed",
+        "incompatible",
+    ]
+    .into_iter()
+    .find(|value| *value == kind)
+    .ok_or_else(|| serde::de::Error::custom("unknown feed relationship"))
 }
 
 /// Keep the projection even when it falls outside the current sliding window.

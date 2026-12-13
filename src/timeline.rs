@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, NaiveDateTime};
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 pub struct Segment {
     pub name: String,
     pub duration: f64,
@@ -13,6 +14,7 @@ pub struct Segment {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 pub struct Window {
     pub segments: Vec<Segment>,
     pub target: f64,

@@ -7,6 +7,7 @@ use crate::{
     engine::Engine,
     provider::{self, Broadcast},
     schedule::Event,
+    upgrade::Playback,
 };
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
@@ -18,6 +19,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::Cursor,
     net::Ipv4Addr,
+    path::PathBuf,
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -119,7 +121,7 @@ fn poster(event: &Event) -> String {
 
 struct Channel {
     key: String,
-    engine: Arc<Engine>,
+    engine: Arc<Playback>,
 }
 
 impl Channel {
@@ -146,6 +148,7 @@ struct Catalog {
 }
 
 struct App {
+    installed: Option<(PathBuf, String)>,
     source: Arc<dyn Source>,
     loader: Arc<dyn Loader>,
     catalog: Mutex<Catalog>,
@@ -195,7 +198,7 @@ impl App {
         Ok(())
     }
 
-    fn engines(&self) -> Vec<Arc<Engine>> {
+    fn engines(&self) -> Vec<Arc<Playback>> {
         self.catalog
             .lock()
             .unwrap()
@@ -237,7 +240,10 @@ impl App {
             .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
         let channel = Arc::new(Channel {
             key,
-            engine: Engine::new(choices, self.loader.clone()),
+            engine: Playback::new(
+                Engine::new(choices, self.loader.clone()),
+                self.installed.clone(),
+            ),
         });
         let streams = channel.stream(&self.base, game);
         catalog.channels.insert(id, channel);
@@ -394,6 +400,7 @@ impl Server {
             .context("Expected local TCP listener")?
             .port();
         let app = App {
+            installed: None,
             source,
             loader,
             port,
@@ -405,6 +412,13 @@ impl Server {
             closed: Arc::new(AtomicBool::new(false)),
             app: Arc::new(app),
         })
+    }
+
+    pub fn with_updates(mut self, root: PathBuf, release: String) -> Self {
+        Arc::get_mut(&mut self.app)
+            .expect("configure before sharing")
+            .installed = Some((root, release));
+        self
     }
 
     pub fn port(&self) -> u16 {
@@ -427,10 +441,7 @@ impl Server {
                     let next = app
                         .engines()
                         .iter()
-                        .filter_map(|engine| {
-                            engine.expire();
-                            engine.expires_in()
-                        })
+                        .filter_map(|engine| engine.expire())
                         .min();
                     match next {
                         Some(delay) => {

@@ -1,5 +1,7 @@
 //! Demand-driven Auto playback. One engine owns one game's local sequence.
 //! Network waits never hold the session state lock.
+#[cfg(feature = "desktop")]
+mod checkpoint;
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -29,12 +31,16 @@ use std::{
 };
 
 #[derive(Default)]
+#[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 struct Peer {
     url: String,
     raw: Option<View>,
     evidence: Option<Evidence>,
+    #[cfg_attr(feature = "desktop", serde(with = "checkpoint::clock"))]
     advanced: Option<Instant>,
+    #[cfg_attr(feature = "desktop", serde(with = "checkpoint::clock"))]
     checked: Option<Instant>,
+    #[cfg_attr(feature = "desktop", serde(with = "checkpoint::clock"))]
     sampled: Option<Instant>,
     expected: u64,
     latency: f64,
@@ -85,6 +91,7 @@ impl Peer {
 }
 
 #[derive(Default)]
+#[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 struct Counters {
     startup: u64,
     rejected: u64,
@@ -104,36 +111,45 @@ struct Counters {
     longest: f64,
     gap: Option<f64>,
     shortfall: Option<f64>,
-    cause: Option<&'static str>,
+    cause: Option<String>,
+    #[cfg_attr(feature = "desktop", serde(with = "checkpoint::clock"))]
     switched_at: Option<Instant>,
     switched_from: Option<usize>,
     tail_seconds: Option<f64>,
     overlap_trims: u64,
     last_trim: Option<f64>,
-    alignment: Option<&'static str>,
+    alignment: Option<String>,
 }
 #[derive(Default)]
+#[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 struct State {
     peers: Vec<Peer>,
     active: Option<usize>,
     view: Option<View>,
     splice: Option<Switch>,
     counters: Counters,
+    #[cfg_attr(feature = "desktop", serde(skip))]
     retired: HashMap<String, (String, Instant)>,
     availability: HashMap<String, Duration>,
     shifts: HashMap<String, i64>,
+    #[cfg_attr(feature = "desktop", serde(skip))]
     edits: HashMap<String, Clip>,
+    #[cfg_attr(feature = "desktop", serde(skip))]
     last_media: Option<Bytes>,
     used: HashSet<String>,
     last: String,
+    #[cfg_attr(feature = "desktop", serde(with = "checkpoint::clock"))]
     last_delivery: Option<Instant>,
+    #[cfg_attr(feature = "desktop", serde(with = "checkpoint::clock"))]
     last_access: Option<Instant>,
+    #[cfg_attr(feature = "desktop", serde(with = "checkpoint::clock"))]
     play_until: Option<Instant>,
     next_pts: Option<i64>,
     shift: i64,
     awaiting_cut: bool,
     pending: bool,
     probing: bool,
+    sample_reserved: u64,
     preferred: Option<usize>,
     generation: u64,
 }
@@ -887,6 +903,7 @@ impl Engine {
             }
             s.peers[i].sampled = Some(Instant::now());
             s.probing = true;
+            s.sample_reserved = if same { 0 } else { credit };
             drop(s);
             let started = Instant::now();
             let mut spent = 0;
@@ -921,6 +938,7 @@ impl Engine {
                 }
             };
             let mut s = this.state.lock().unwrap();
+            s.sample_reserved = 0;
             s.counters.sampled += spent;
             if generation == s.generation
                 && s.view
@@ -1157,14 +1175,14 @@ impl Engine {
                 s.peers[j].departed = None;
                 s.active = Some(j);
                 s.splice = Some(switch);
-                s.counters.alignment = Some(alignment);
+                s.counters.alignment = Some(alignment.into());
                 s.counters.last_trim = removed;
                 if removed.is_some() {
                     s.counters.overlap_trims += 1;
                     s.edits.insert(local.window.segments[0].name.clone(), clip);
                 }
                 s.awaiting_cut = s.last_delivery.is_some();
-                s.counters.cause = Some(cause);
+                s.counters.cause = Some(cause.into());
                 s.counters.switched_at = Some(Instant::now());
                 s.counters.switched_from = Some(from + 1);
                 s.counters.tail_seconds = Some(

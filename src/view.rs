@@ -15,6 +15,7 @@ pub(crate) fn interval(seconds: f64) -> Duration {
     Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or(crate::catalog::SOCKET_TIMEOUT)
 }
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct View {
     pub body: String,
     pub links: HashMap<String, String>,
