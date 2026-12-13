@@ -42,7 +42,11 @@ Stremio may sync the add-on entry to another device. The loopback address always
 
 Each catalog refresh reads the [current directory](https://gostreameast.link/). The add-on checks listed HTTPS StreamEast and TheStreamEast domains, including bare, www and numbered versions and common country suffixes. Multiple addresses that lead to the same site count once. The catalog combines games from the directory and mirror homepages, merges the sport menus and reads each shared sport page once with fallback. A game listed only on a secondary copy of a shared sport page can still be missed.
 
-Opening a live game's details starts checking its free sources. The details and stream requests share that lookup. **Watch Live** can appear as soon as a supported playlist link resolves. If you start immediately, the first source can play while other mirrors are still responding. Later results become backups without resetting the running feed. If discovery finishes before you start, the helper ranks the complete list as usual. The helper groups matching paths, numbers and labels and deduplicates playlist URLs. A schedule refresh lets it recheck unplayed links. Browsing the catalog and loading posters do not start game discovery or download video.
+Once the schedule is loaded, opening a live game starts checking its free sources in the background. The helper returns **Watch Live** immediately using a local playback address. If you click while the lookup is running, the player waits for the first supported source. The details, button and player share one lookup. Browsing the catalog and loading posters do not start game discovery. Video downloads begin when you press play.
+
+The button can appear before the helper knows whether a source works. If none is available, an early playback request fails and later stream requests omit the button. Reopen the game or refresh the schedule to try again. A new helper may need to load the schedule first if Stremio shows a cached card.
+
+The helper groups matching paths, numbers and labels and deduplicates playlist URLs. If you start immediately, later results become backups without resetting the running feed. If discovery finishes before you start, the helper ranks the complete list as usual. A schedule refresh lets it recheck unplayed links.
 
 If a server fails to supply a playable link, the add-on tries another mirror offering that choice. It keeps the remaining mirrors as backups for playlist and media failures. For a master playlist the add-on follows its first advertised rendition. It checks segment identity before using another mirror for an existing request.
 
@@ -68,7 +72,7 @@ In [local diagnostics](http://127.0.0.1:7000/diagnostics.json), `overlapTrims` c
 
 ### Bandwidth and diagnostics
 
-In `lookups`, compare `firstSourceSeconds` with `allSourcesSeconds` to see how long source discovery took for a card. The first value measures time to a supported URL. It excludes the schedule lookup, Stremio's interface and the first video download.
+In `lookups`, `waitingForSource` indicates that a player has requested the playlist before the first source is ready. Compare `firstSourceSeconds` with `allSourcesSeconds` to see how long source discovery took for a card. These times exclude the schedule lookup, Stremio's interface and the first video download.
 
 When a live playlist fails, or a slow read puts the buffer at risk, the helper can retry the same feed once within the original deadline. It starts the retry early if waiting for the deadline would leave too little buffered video for the player's next reload and a replacement segment. It uses the playlist's target duration and measured transfer times to make that decision. A healthy, verified alternative can still take over immediately. The extra request fetches a playlist only. `playlistRetries`, `playlistRetryBytes` and `playlistRecoveries` count attempts, completed retry payload bytes and successful replacement reads. `playlistTimeouts`, `playlistReadFailures` and `playlistRewriteFailures` distinguish shared deadlines, failed reads and unusable playlist updates.
 

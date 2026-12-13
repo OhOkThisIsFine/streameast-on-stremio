@@ -147,7 +147,7 @@ struct Channel {
 #[derive(Default)]
 struct Discovery {
     engine: Option<Arc<Playback>>,
-    started: bool,
+    requested: bool,
     complete: bool,
     failed: bool,
     first: Option<f64>,
@@ -156,14 +156,14 @@ struct Discovery {
 
 impl Channel {
     fn stream(&self, base: &str, game: &Event) -> Result<Value> {
-        let state = self
-            .changed
-            .wait_while(self.state.lock().unwrap(), |s| {
-                s.engine.is_none() && !s.complete
-            })
-            .unwrap();
-        if state.engine.is_none() {
+        // The local URL already exists. Only upcoming events need a confirmed
+        // link before offering a selection.
+        let mut state = self.state.lock().unwrap();
+        if !game.live {
+            state = self.changed.wait_while(state, |s| !s.complete).unwrap();
             anyhow::ensure!(!state.failed, "Source lookup failed");
+        }
+        if state.complete && state.engine.is_none() {
             return Ok(json!([]));
         }
         Ok(json!([{
@@ -182,18 +182,32 @@ impl Channel {
         self.state.lock().unwrap().engine.clone()
     }
 
-    fn reusable(self: &Arc<Self>, generation: u64) -> bool {
-        if self.in_use() {
+    fn reusable(self: &Arc<Self>, generation: u64, retry_empty: bool) -> bool {
+        let s = self.state.lock().unwrap();
+        if !s.complete {
             return true;
         }
-        let s = self.state.lock().unwrap();
-        !s.complete || (self.generation == generation && s.engine.is_some() && !s.started)
+        let current = self.generation == generation;
+        // Repeated stream requests must not re-advertise a known empty result.
+        // Reopening the card or refreshing the schedule can try again.
+        if s.engine.is_none() {
+            return current && !retry_empty;
+        }
+        let prepared = current && !s.requested;
+        drop(s);
+        prepared || self.in_use()
     }
 
     fn playlist(&self) -> Result<String> {
         let (engine, early) = {
             let mut s = self.state.lock().unwrap();
-            s.started = true;
+            s.requested = true;
+            // Only the player waits. The condition variable releases the lock
+            // so discovery can publish its first result or signal failure.
+            let s = self
+                .changed
+                .wait_while(s, |s| s.engine.is_none() && !s.complete)
+                .unwrap();
             (
                 s.engine.clone().context("No supported source")?,
                 !s.complete,
@@ -234,9 +248,9 @@ impl Channel {
         let mut s = self.state.lock().unwrap();
         s.failed = result.is_err();
         let choices = result.unwrap_or_default();
-        if !choices.is_empty() && !s.started {
-            // No player request has used the fast candidate yet. Keep the
-            // normal full ranking, including preferred mirror ordering.
+        if !choices.is_empty() && (s.engine.is_none() || !s.requested) {
+            // A player waiting before the first callback still needs an
+            // engine if the provider only returns a final list.
             s.engine = Some(Playback::new(
                 Engine::new(choices, app.loader.clone()),
                 app.installed.clone(),
@@ -330,12 +344,12 @@ impl App {
             .collect()
     }
 
-    fn prepare(self: &Arc<Self>, game: &Event) -> Result<Arc<Channel>> {
+    fn prepare(self: &Arc<Self>, game: &Event, retry_empty: bool) -> Result<Arc<Channel>> {
         let id = event_id(game);
         let mut catalog = self.catalog.lock().unwrap();
         let previous = catalog.channels.get(&id);
         if let Some(channel) = previous
-            && channel.reusable(catalog.generation)
+            && channel.reusable(catalog.generation, retry_empty)
         {
             return Ok(channel.clone());
         }
@@ -380,7 +394,8 @@ impl App {
                 .collect();
             let lookups: Vec<_> = self.catalog.lock().unwrap().channels.values().map(|c| {
                 let s = c.state.lock().unwrap();
-                json!({"firstSourceSeconds":s.first,"allSourcesSeconds":s.total,"complete":s.complete})
+                json!({"firstSourceSeconds":s.first,"allSourcesSeconds":s.total,"complete":s.complete,
+                    "waitingForSource":s.requested && s.engine.is_none() && !s.complete})
             }).collect();
             return Ok(Some(json(
                 json!({"version":env!("CARGO_PKG_VERSION"),"workerPort":self.port,
@@ -458,7 +473,7 @@ impl App {
                     && game.live
                     && !game.premium
                 {
-                    let _ = self.prepare(game);
+                    let _ = self.prepare(game, true);
                 }
                 Ok(Some(json(
                     json!({"meta":event.map(|g|meta(&g,&self.base))}),
@@ -467,7 +482,7 @@ impl App {
             _ => {
                 let streams = match event {
                     Some(game) if !game.premium => {
-                        self.prepare(&game)?.stream(&self.base, &game)?
+                        self.prepare(&game, !game.live)?.stream(&self.base, &game)?
                     }
                     _ => json!([]),
                 };

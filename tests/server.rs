@@ -30,13 +30,17 @@ const ORIGIN: &str = "https://hs.embedse.com";
 const INDEX: &str = "https://hs.embedse.com/game.m3u8?private=playlist";
 const SEGMENT: &str = "https://media.tiktokcdn.com/one.image?private=segment";
 const PATH: &str = "/stream/tv/streameast%3Anba%3Afinals-1.json";
+const META: &str = "/meta/tv/streameast%3Anba%3Afinals-1.json";
+
+type Gate = (mpsc::Sender<()>, mpsc::Receiver<()>);
 
 #[derive(Default)]
 struct Fixture {
     hidden: AtomicBool,
     offline: AtomicBool,
     empty: AtomicBool,
-    gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    first: Mutex<Option<Gate>>,
+    gate: Mutex<Option<Gate>>,
     lookups: AtomicUsize,
     reads: AtomicUsize,
 }
@@ -46,7 +50,10 @@ impl Source for Fixture {
         if self.offline.load(Ordering::Relaxed) {
             bail!("upstream failure at {INDEX}")
         }
+        let mut premium = Event::new("/tennis/final/", "Premium final", "Tennis", true);
+        premium.premium = true;
         let mut games = vec![
+            premium,
             Event::new("/mlb/game-2/", "Upcoming", "Baseball", false),
             Event::new("/ufc/main/", "UFC Fight Night", "UFC", true),
             Event::new("/nba/game-2/", "Heat vs. Knicks", "NBA", true),
@@ -69,6 +76,14 @@ impl Source for Fixture {
             "/nba/finals-1/" | "/nba/game-2/" | "/ufc/main/" | "/mlb/game-2/"
         ));
         self.lookups.fetch_add(1, Ordering::Relaxed);
+        let first = self.first.lock().unwrap().take();
+        if let Some((started, release)) = first {
+            started.send(())?;
+            release.recv_timeout(SOCKET_TIMEOUT)?;
+        }
+        if self.offline.load(Ordering::Relaxed) {
+            bail!("broadcast failure at {INDEX}")
+        }
         if self.empty.load(Ordering::Relaxed) {
             return Ok(Vec::new());
         }
@@ -180,6 +195,37 @@ impl Local {
             .unwrap()
             .to_owned()
     }
+
+    fn hold_first_source(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (started, seen) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        *self.fixture.first.lock().unwrap() = Some((started, wait));
+        (seen, release)
+    }
+
+    fn wait_for_lookup(&self, ready: impl Fn(&Value) -> bool) {
+        let start = std::time::Instant::now();
+        loop {
+            let report = self.json("/diagnostics.json");
+            if ready(&report["lookups"][0]) {
+                return;
+            }
+            assert!(start.elapsed() < SOCKET_TIMEOUT, "{report}");
+        }
+    }
+
+    fn play_while_pending(&self, path: &str, release: mpsc::Sender<()>) -> Response {
+        thread::scope(|scope| {
+            let player = scope.spawn(|| self.get(path));
+            self.wait_for_lookup(|lookup| lookup["waitingForSource"] == true);
+            // The player must not hold the catalog lock or start a second lookup.
+            assert_eq!(self.selection(), path);
+            assert_eq!(self.fixture.lookups.load(Ordering::Relaxed), 1);
+            assert_eq!(self.fixture.reads.load(Ordering::Relaxed), 0);
+            release.send(()).unwrap();
+            player.join().unwrap()
+        })
+    }
 }
 
 impl Drop for Local {
@@ -202,7 +248,7 @@ fn catalog_search_escaped_poster_and_one_live_choice() {
     let metas = catalog["metas"].as_array().unwrap();
     assert_eq!(metas.len(), 1);
     assert_eq!(metas[0]["name"], "LIVE · Blue Jays vs. A & B");
-    let meta = local.json("/meta/tv/streameast%3Anba%3Afinals-1.json");
+    let meta = local.json(META);
     assert_eq!(meta["meta"], metas[0]);
     let poster = local.get(
         metas[0]["poster"]
@@ -215,8 +261,26 @@ fn catalog_search_escaped_poster_and_one_live_choice() {
     assert!(poster.text().unwrap().contains("A &amp; B"));
     let stream = local.selection();
     assert_eq!(stream, local.selection());
+    local.wait_for_lookup(|lookup| lookup["complete"] == true);
     assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
     assert_eq!(local.fixture.reads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn live_card_returns_a_playable_local_link_before_the_first_source() {
+    let local = Local::start();
+    let (seen, release) = local.hold_first_source();
+    local.json("/catalog/tv/sports.json");
+    local.json(META);
+    seen.recv_timeout(SOCKET_TIMEOUT).unwrap();
+    let path = local.selection();
+    let lookup = &local.json("/diagnostics.json")["lookups"][0];
+    assert!(lookup["firstSourceSeconds"].is_null());
+    assert_eq!(lookup["complete"], false);
+    let response = local.play_while_pending(&path, release);
+    let page = response.error_for_status().unwrap().text().unwrap();
+    assert!(page.starts_with("#EXTM3U\n"));
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -262,17 +326,46 @@ fn ufc_card_and_playback_do_not_wait_for_the_last_mirror() {
 }
 
 #[test]
-fn live_card_requires_a_supported_source_and_refreshes_unplayed_links() {
+fn pending_playback_ends_cleanly_when_discovery_is_empty_or_fails() {
+    for failed in [false, true] {
+        let local = Local::start();
+        local.json("/catalog/tv/sports.json");
+        local.fixture.offline.store(failed, Ordering::Relaxed);
+        local.fixture.empty.store(!failed, Ordering::Relaxed);
+        let (seen, release) = local.hold_first_source();
+        // Stremio can ask for streams without first fetching details.
+        let path = local.selection();
+        seen.recv_timeout(SOCKET_TIMEOUT).unwrap();
+        let response = local.play_while_pending(&path, release);
+        assert_eq!(response.status(), 502);
+        assert!(!response.text().unwrap().contains("private="));
+        assert_eq!(local.json(PATH)["streams"], serde_json::json!([]));
+        assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
+        local.fixture.offline.store(false, Ordering::Relaxed);
+        local.fixture.empty.store(false, Ordering::Relaxed);
+        local.json(META);
+        assert_eq!(local.selection(), path);
+        assert!(local.get(&path).status().is_success());
+        assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[test]
+fn schedule_refresh_rechecks_empty_and_unplayed_links() {
     let local = Local::start();
     local.fixture.empty.store(true, Ordering::Relaxed);
+    local.json(META);
+    local.wait_for_lookup(|lookup| lookup["complete"] == true);
     assert_eq!(local.json(PATH)["streams"], serde_json::json!([]));
     local.fixture.empty.store(false, Ordering::Relaxed);
     local.json("/catalog/tv/sports.json");
     let key = local.selection();
     assert_eq!(local.selection(), key);
+    local.wait_for_lookup(|lookup| lookup["complete"] == true);
     assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 2);
     local.json("/catalog/tv/sports.json");
     assert_eq!(local.selection(), key);
+    local.wait_for_lookup(|lookup| lookup["complete"] == true);
     assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 3);
 }
 
@@ -311,8 +404,17 @@ fn upcoming_game_with_a_link_is_not_labeled_live() {
 }
 
 #[test]
-fn unknown_requests_do_not_resolve_upstream_links() {
+fn premium_and_unknown_requests_do_not_resolve_upstream_links() {
     let local = Local::start();
+    local.json("/meta/tv/streameast:tennis:final.json");
+    assert_eq!(
+        local.json("/stream/tv/streameast:tennis:final.json")["streams"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        local.json("/diagnostics.json")["lookups"],
+        serde_json::json!([])
+    );
     assert!(local.json("/meta/tv/streameast:nba:gone.json")["meta"].is_null());
     assert_eq!(
         local.json("/stream/tv/streameast:nba:gone.json")["streams"],
