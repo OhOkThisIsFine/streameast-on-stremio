@@ -20,7 +20,7 @@ use std::{
 };
 
 pub trait Loader: Send + Sync {
-    fn resolve(&self, _backup: &crate::provider::Backup) -> Option<String> {
+    fn resolve(&self, _backup: &crate::provider::Backup) -> Option<crate::provider::PlaylistUrl> {
         None
     }
     fn read(&self, url: &str, stop: &AtomicBool, budget: Option<usize>) -> Result<Vec<u8>>;
@@ -43,7 +43,7 @@ impl Http {
 }
 #[cfg(feature = "desktop")]
 impl Loader for Http {
-    fn resolve(&self, backup: &crate::provider::Backup) -> Option<String> {
+    fn resolve(&self, backup: &crate::provider::Backup) -> Option<crate::provider::PlaylistUrl> {
         crate::provider::resolve(backup)
     }
     fn read(&self, url: &str, stop: &AtomicBool, budget: Option<usize>) -> Result<Vec<u8>> {

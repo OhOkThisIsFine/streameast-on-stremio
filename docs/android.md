@@ -2,8 +2,6 @@
 
 One APK runs the local Rust add-on on Android phones and Android TV. Use Android 8.0 (API 26) or newer with an up-to-date Android System WebView and Stremio. The helper listens only at `127.0.0.1:7000` on the viewing device.
 
-**Development status.** The catalog works on phone and TV emulators. Live playback remains unverified. A provider returned HTTP 403 for a media playlist on Android. The local `/diagnostics.json` reports this as `Media request forbidden`. A successful catalog or stream lookup alone does not confirm playback.
-
 ## First build on Windows
 
 Install stable Rust with rustup, PowerShell 7.4+, a JDK (tested with 25) and the [Android SDK command-line tools](https://developer.android.com/tools/sdkmanager). Use the default SDK folder under `%LOCALAPPDATA%\Android\Sdk` or set `ANDROID_HOME`. Put `sdkmanager.bat` on PATH or under `cmdline-tools\latest\bin` in that SDK. Set `JAVA_HOME` if Java is missing from PATH.
@@ -16,7 +14,13 @@ pwsh -File scripts/build-android.ps1 -Setup
 
 Setup requests SDK platform 36, Build Tools 36.0.0, NDK 28.2.13676358 and platform-tools if missing. Review any SDK prompts. It also adds the three Rust targets and builds `target/android/StreamEast-universal-debug.apk`. For subsequent builds omit `-Setup`.
 
-The script uses Cargo, javac and the SDK tools directly. It checks the native entry points, compiled Java classes, phone and TV launcher declarations, packaged CPU architectures, alignment and signature. The APK uses the Cargo version name and a fixed development version code. Keep `~/.android/streameast-debug.jks` local and reuse it for updates. This is a sideload build. Public distribution needs release signing and version codes.
+The script uses Cargo, javac and the SDK tools directly. It checks the native entry points, compiled Java classes, phone and TV launcher declarations, packaged CPU architectures, alignment and signature. Debug builds use `~/.android/streameast-debug.jks` and version code 1.
+
+## Release identity
+
+The [publish command](development.md#release) builds `StreamEast-Android.apk` with `-Release`. It uses the Cargo version name and full Git commit count for the integer version code, which increases on each fast-forward. The script checks the APK certificate against the pinned release fingerprint. Debug and release builds share the application ID. Uninstall the debug build before switching.
+
+The Windows publisher reads `~/.android/streameast-release/app.p12` and `password.dpapi`. The password file is bound to the Windows user and machine. Keep an encrypted, recoverable backup of the keystore and password outside the repository. On a new publisher, restore the original key and save its password locally using `Read-Host -AsSecureString | ConvertFrom-SecureString | Set-Content ~/.android/streameast-release/password.dpapi`. Replacing the key breaks upgrades.
 
 ## Device checks
 
@@ -39,6 +43,8 @@ For the combined Windows and Android checks run `pwsh -File scripts/verify.ps1 -
 
 ## Runtime
 
-`HelperService` owns the foreground service. `src/android.rs` binds the same Rust `Server` used on Windows and calls `Player.resolve` on provider workers. The existing Cargo feature named `desktop` includes the HTTP server. Only the library ships on Android. Rust checks the player script digest before either runtime runs it. Android executes the callback in a temporary WebView and leaves video decoding to Stremio.
+`HelperService` owns the foreground service. `src/android.rs` binds the shared Rust `Server` and calls `Player.resolve` on provider workers. Rust checks the player script digest before either runtime runs it.
+
+Android's player can return a playlist loader alongside the URL. A direct request to that URL can return HTTP 403. `android/player.js` retains the loader in a WebView for the master playlist, selected rendition and refreshes. `PlaylistUrl` keeps that session alive until the last feed reference is dropped. Rust validates playlists and downloads media segments. Stremio decodes the video.
 
 The Windows launcher, in-place engine handoffs, Node.js and optional FFmpeg overlap processing stay on Windows. Install Android updates between games. For local diagnostics, see [Playback](playback.md).

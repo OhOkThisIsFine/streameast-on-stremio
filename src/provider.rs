@@ -1,5 +1,60 @@
 //! Resolve only advertised free broadcasts. Keep matching mirrors in reserve.
 
+use std::sync::Arc;
+
+/// A player may supply a playlist loader alongside its URL. Its lifetime
+/// follows the feed, including any in-flight refresh or mirror selection.
+pub(crate) trait PlaylistReader: Send + Sync {
+    fn read(&self, url: &str, master: bool) -> anyhow::Result<Vec<u8>>;
+}
+
+#[derive(Clone, Default)]
+#[cfg_attr(
+    feature = "desktop",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(transparent)
+)]
+pub struct PlaylistUrl {
+    pub(crate) address: String,
+    #[cfg_attr(feature = "desktop", serde(skip))]
+    pub(crate) reader: Option<Arc<dyn PlaylistReader>>,
+}
+
+impl From<String> for PlaylistUrl {
+    fn from(address: String) -> Self {
+        Self {
+            address,
+            reader: None,
+        }
+    }
+}
+
+impl From<&str> for PlaylistUrl {
+    fn from(address: &str) -> Self {
+        address.to_owned().into()
+    }
+}
+
+impl std::fmt::Debug for PlaylistUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PlaylistUrl(..)")
+    }
+}
+
+impl PartialEq for PlaylistUrl {
+    fn eq(&self, other: &Self) -> bool {
+        self.address == other.address
+    }
+}
+impl Eq for PlaylistUrl {}
+
+#[cfg(test)]
+impl PartialEq<&str> for PlaylistUrl {
+    fn eq(&self, other: &&str) -> bool {
+        self.address == *other
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 pub struct Backup {
@@ -11,7 +66,7 @@ pub struct Backup {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Broadcast {
     pub name: String,
-    pub url: String,
+    pub url: PlaylistUrl,
     pub backups: Vec<Backup>,
 }
 
@@ -20,7 +75,7 @@ pub use desktop::{broadcasts, broadcasts_progressive, resolve};
 
 #[cfg(feature = "desktop")]
 mod desktop {
-    use super::{Backup, Broadcast};
+    use super::{Backup, Broadcast, PlaylistUrl};
     #[cfg(target_os = "android")]
     use crate::android::run_player;
     use crate::catalog::Visit;
@@ -50,7 +105,7 @@ mod desktop {
     }
 
     #[cfg(not(target_os = "android"))]
-    fn run_player(library: &str, config: &Value, origin: &str) -> Result<Option<String>> {
+    fn run_player(library: &str, config: &Value, origin: &str) -> Result<Option<PlaylistUrl>> {
         use crate::catalog::AGENT;
         use serde_json::json;
         use std::io::Write;
@@ -96,7 +151,7 @@ mod desktop {
         sent?;
         ensure!(output.status.success(), "Player version or Node error");
         let data: Value = serde_json::from_slice(&output.stdout)?;
-        Ok(data["url"].as_str().map(str::to_owned))
+        Ok(data["url"].as_str().map(Into::into))
     }
 
     fn report_player(origin: &str, html: &str) {
@@ -189,7 +244,7 @@ mod desktop {
             Ok(library)
         }
 
-        fn resolve(&self, option: &Backup, first: Option<&str>) -> Option<String> {
+        fn resolve(&self, option: &Backup, first: Option<&str>) -> Option<PlaylistUrl> {
             if !is_mirror(&option.origin) || !option.path.starts_with('/') {
                 return None;
             }
@@ -221,18 +276,18 @@ mod desktop {
                     return None;
                 }
             };
-            if url.starts_with("https://hs.embedse.com/") {
+            if url.address.starts_with("https://hs.embedse.com/") {
                 Some(url)
             } else {
-                if !url.is_empty() {
-                    diagnostics::report("Unsupported playlist host", &url);
+                if !url.address.is_empty() {
+                    diagnostics::report("Unsupported playlist host", &url.address);
                 }
                 None
             }
         }
     }
 
-    pub fn resolve(option: &Backup) -> Option<String> {
+    pub fn resolve(option: &Backup) -> Option<PlaylistUrl> {
         Player::default().resolve(option, None)
     }
 
@@ -316,7 +371,7 @@ mod desktop {
         mirrors: &[String],
         game: &Event,
         menu: impl Fn(&str) -> Option<(String, String)> + Sync,
-        select: impl Fn(&Backup, Option<&str>) -> Option<String> + Sync,
+        select: impl Fn(&Backup, Option<&str>) -> Option<PlaylistUrl> + Sync,
         ready: Option<&(dyn Fn(Broadcast) + Sync)>,
     ) -> Vec<Broadcast> {
         if game.premium {
@@ -466,7 +521,7 @@ mod desktop {
             mirrors: &[String],
             game: &Event,
             menu: impl Fn(&str) -> Option<(String, String)> + Sync,
-            select: impl Fn(&Backup, Option<&str>) -> Option<String> + Sync,
+            select: impl Fn(&Backup, Option<&str>) -> Option<PlaylistUrl> + Sync,
         ) -> Vec<Broadcast> {
             super::collect(mirrors, game, menu, select, None)
         }
@@ -625,7 +680,7 @@ mod desktop {
                     } else {
                         assert!(first.is_none());
                     }
-                    Some(option.name.clone())
+                    Some(option.name.clone().into())
                 },
             );
             assert_eq!(
@@ -659,7 +714,7 @@ mod desktop {
                         entry(if origin == FIRST { "1" } else { "2" }, "Local"),
                     ))
                 },
-                |option, _| Some(option.origin.clone()),
+                |option, _| Some(option.origin.clone().into()),
             );
             assert_eq!(feeds.len(), 2);
             assert_eq!(feeds[0].name, "Local");

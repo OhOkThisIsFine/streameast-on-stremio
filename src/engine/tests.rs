@@ -84,6 +84,43 @@ fn playing() -> (Arc<Feeds>, Arc<Engine>) {
     playing_with(&[PRIMARY, SECONDARY])
 }
 
+#[test]
+fn player_loader_follows_the_source_through_renditions_and_refreshes() {
+    struct Player(Mutex<Vec<bool>>);
+    impl provider::PlaylistReader for Player {
+        fn read(&self, url: &str, master: bool) -> Result<Vec<u8>> {
+            self.0.lock().unwrap().push(master);
+            if master {
+                assert_eq!(url, PRIMARY);
+                Ok(b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlevel.m3u8\n".to_vec())
+            } else {
+                assert_eq!(url, "https://hs.embedse.com/a/level.m3u8");
+                Ok(b"#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:4,\n1.ts\n".to_vec())
+            }
+        }
+    }
+    struct Direct;
+    impl Loader for Direct {
+        fn read(&self, _: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+            panic!("the URL alone is insufficient for this player")
+        }
+    }
+    let player = Arc::new(Player(Mutex::default()));
+    let source = provider::PlaylistUrl {
+        address: PRIMARY.into(),
+        reader: Some(player.clone()),
+    };
+    #[cfg(feature = "desktop")]
+    assert_eq!(serde_json::to_value(&source).unwrap(), PRIMARY);
+    let refresh = source.clone();
+    Loaded::load(&Direct, &source, 0).unwrap();
+    drop(source);
+    Loaded::load(&Direct, &refresh, 0).unwrap();
+    drop(refresh);
+    assert_eq!(Arc::strong_count(&player), 1);
+    assert_eq!(*player.0.lock().unwrap(), [true, false, true, false]);
+}
+
 fn playing_with(urls: &[&str]) -> (Arc<Feeds>, Arc<Engine>) {
     let feeds = Arc::new(Feeds {
         edge: 100.into(),
@@ -292,7 +329,9 @@ fn clockless_cut_keeps_undelivered_action_including_startup_holdback() {
             old.held_back = 2.0 * DURATION;
         } else {
             feeds.edge.store(102, Ordering::Relaxed);
-            old = Loaded::load(feeds.as_ref(), PRIMARY, 0).unwrap().view;
+            old = Loaded::load(feeds.as_ref(), &PRIMARY.into(), 0)
+                .unwrap()
+                .view;
         }
         late(&e, 0.0);
         let body = e.handoff(0, &old, "playlist").unwrap();
@@ -307,7 +346,7 @@ fn clockless_cut_keeps_undelivered_action_including_startup_holdback() {
 fn clockless_cut_matches_time_across_unequal_segment_lengths() {
     let (feeds, e) = playing();
     let next = successor(e.state.lock().unwrap().view.as_ref().unwrap().edge());
-    let mut other = Loaded::load(feeds.as_ref(), SECONDARY, 1)
+    let mut other = Loaded::load(feeds.as_ref(), &SECONDARY.into(), 1)
         .unwrap()
         .view
         .window;
@@ -346,7 +385,7 @@ fn depleted_buffer_switches_and_does_not_recycle_the_previous_window() {
 fn recent_verified_successor_can_rescue_a_failed_playlist_without_another_lookup() {
     let (feeds, e) = playing();
     feeds.backup.store(101, Ordering::Relaxed);
-    let fresh = Loaded::load(feeds.as_ref(), SECONDARY, 1).unwrap();
+    let fresh = Loaded::load(feeds.as_ref(), &SECONDARY.into(), 1).unwrap();
     {
         let mut s = e.state.lock().unwrap();
         let item = s.view.as_ref().unwrap().edge().clone();
@@ -548,7 +587,7 @@ fn merge_sources_while_resolving_a_mirror_does_not_repeat_it() {
         fn read(&self, _: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
             unreachable!("unresolved mirrors must not be loaded")
         }
-        fn resolve(&self, backup: &provider::Backup) -> Option<String> {
+        fn resolve(&self, backup: &provider::Backup) -> Option<provider::PlaylistUrl> {
             let e = self.0.lock().unwrap().take().unwrap().upgrade().unwrap();
             assert!(e.state.try_lock().is_ok());
             e.merge_sources(vec![Broadcast {

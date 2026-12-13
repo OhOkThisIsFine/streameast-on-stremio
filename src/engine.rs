@@ -34,7 +34,7 @@ use std::{
 #[derive(Default)]
 #[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 struct Peer {
-    url: String,
+    url: provider::PlaylistUrl,
     // Kept in a separate array in the 2.1.0 checkpoint format.
     #[cfg_attr(feature = "desktop", serde(skip))]
     backups: VecDeque<provider::Backup>,

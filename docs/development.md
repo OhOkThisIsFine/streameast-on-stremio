@@ -17,16 +17,22 @@ The suite checks the Android ARM64 core library, tests playback with generated m
 
 ## Release
 
-Use the installer produced by verification. The release build remaps local paths. A separate Cargo build can overwrite those files.
+Run from the clean task worktree with the [Android signing identity](android.md#release-identity), the Windows build prerequisites, the host lap and verification tools, and GitHub CLI authenticated for this repository. Use a new stable Cargo version for every merge. Keep the Windows and Android download links in the README pointed at the fixed latest-release filenames.
 
 ```powershell
-$setup = 'target/installer/StreamEast-Setup.exe'
-$zip = 'target/installer/StreamEast-Windows-x64.zip'
-pwsh -File scripts/check-paths.ps1 -Archive $zip -Build
-pwsh -File scripts/check-paths.ps1 -Archive $zip
-Get-FileHash $setup, $zip
+pwsh -File scripts/publish.ps1
 ```
 
-Use a new ZIP path for each build. The ZIP contains the same installer for older download links. A public release needs both filenames above. Tag the verified commit, publish it as the latest release and check the README download while signed out. Compare both downloads with the original hashes.
+The command runs the full Windows and signed Android gate. It stages the tested EXE, compatibility ZIP, universal APK and a SHA-256 receipt under `target/publish/<commit>`. It fast-forwards main, pushes it, checks the draft's asset digests before making it latest and compares all three anonymous downloads with the originals. The APK serves both phone and TV launchers.
+
+For Android changes, split the same command around the [device checks](android.md#device-checks).
+
+```powershell
+pwsh -File scripts/publish.ps1 -PrepareOnly
+# Install the staged APK on a phone and TV, then verify startup and playback.
+pwsh -File scripts/publish.ps1 -Resume
+```
+
+Use `-Notes '...'` at publication to include release highlights. After an interruption, use `-Resume` from the same clean worktree. It checks the receipt and the verified tree before continuing. Inspect a partial draft on GitHub before retrying. The command refuses to replace mismatched assets or tags.
 
 [Release checklist](closeout.md) · [Playback](playback.md)

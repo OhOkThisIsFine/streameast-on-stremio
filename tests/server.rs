@@ -108,7 +108,7 @@ impl Source for Fixture {
             finish.recv_timeout(SOCKET_TIMEOUT)?;
             choices.push(Broadcast {
                 name: "Backup".into(),
-                url: format!("{ORIGIN}/backup.m3u8"),
+                url: format!("{ORIGIN}/backup.m3u8").into(),
                 backups: vec![],
             });
         }

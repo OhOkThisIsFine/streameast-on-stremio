@@ -200,7 +200,7 @@ fn one_second_replay_is_removed_from_both_tracks() -> Result<()> {
     });
     let sources = ["first", "second"].map(|name| Broadcast {
         name: name.into(),
-        url: format!("https://hs.embedse.com/{name}/list.m3u8"),
+        url: format!("https://hs.embedse.com/{name}/list.m3u8").into(),
         backups: vec![],
     });
     let engine = Engine::new(sources.into(), feeds.clone());

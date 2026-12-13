@@ -111,7 +111,7 @@ impl Source for Fixture {
         Ok(["first", "second"]
             .map(|name| Broadcast {
                 name: name.into(),
-                url: format!("{BASE}{name}/live.m3u8"),
+                url: format!("{BASE}{name}/live.m3u8").into(),
                 backups: vec![],
             })
             .into())

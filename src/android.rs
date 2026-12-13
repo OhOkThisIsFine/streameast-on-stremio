@@ -1,5 +1,9 @@
 //! JNI boundary. Java serializes service lifetimes on one background executor.
-use crate::{catalog, server::Server};
+use crate::{
+    catalog,
+    provider::{PlaylistReader, PlaylistUrl},
+    server::Server,
+};
 use anyhow::{Context, Result};
 use jni::{
     JNIEnv, JavaVM,
@@ -52,18 +56,54 @@ pub extern "system" fn Java_local_streameast_HelperService_stopServer(
     }
 }
 
-pub fn run_player(library: &str, config: &Value, origin: &str) -> Result<Option<String>> {
+struct Session(GlobalRef);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some((vm, _)) = PLAYER.get()
+            && let Ok(mut env) = vm.attach_current_thread()
+        {
+            let _ = env.call_method(&self.0, "close", "()V", &[]);
+        }
+    }
+}
+
+impl PlaylistReader for Session {
+    fn read(&self, url: &str, master: bool) -> Result<Vec<u8>> {
+        let (vm, _) = PLAYER.get().context("Android player unavailable")?;
+        let mut env = vm.attach_current_thread()?;
+        env.with_local_frame(2, |env| {
+            let address = env.new_string(url)?;
+            let data = env
+                .call_method(
+                    &self.0,
+                    "playlist",
+                    "(Ljava/lang/String;Z)Ljava/lang/String;",
+                    &[JValue::Object(&address), JValue::Bool(master.into())],
+                )?
+                .l()?;
+            if data.is_null() {
+                crate::diagnostics::report("Player playlist failed", url);
+                anyhow::bail!("Player playlist failed");
+            }
+            let text: String = env.get_string(&JString::from(data))?.into();
+            Ok(text.into_bytes())
+        })
+    }
+}
+
+pub fn run_player(library: &str, config: &Value, origin: &str) -> Result<Option<PlaylistUrl>> {
     let (vm, player) = PLAYER.get().context("Android player unavailable")?;
     let mut env = vm.attach_current_thread()?;
-    env.with_local_frame(5, |env| {
-        let script = env.new_string(library)?;
+    env.with_local_frame(6, |env| {
+        let script = env.new_string(format!("{}\n{}", include_str!("../android/player.js"), library))?;
         let config = env.new_string(config.to_string())?;
         let origin = env.new_string(origin)?;
         let agent = env.new_string(catalog::AGENT)?;
         let result = env.call_method(
             player,
             "resolve",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)Ljava/lang/String;",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)Llocal/streameast/Player$Session;",
             &[
                 JValue::Object(&script),
                 JValue::Object(&config),
@@ -75,7 +115,9 @@ pub fn run_player(library: &str, config: &Value, origin: &str) -> Result<Option<
         if result.is_null() {
             anyhow::bail!("Android player failed");
         }
-        let url: String = env.get_string(&JString::from(result))?.into();
-        Ok((!url.is_empty()).then_some(url))
+        let reader = Session(env.new_global_ref(&result)?);
+        let address = env.get_field(&result, "url", "Ljava/lang/String;")?.l()?;
+        let address: String = env.get_string(&JString::from(address))?.into();
+        Ok(Some(PlaylistUrl { address, reader: Some(std::sync::Arc::new(reader)) }))
     })
 }

@@ -4,12 +4,14 @@ param(
     [ValidateSet('arm64-v8a','armeabi-v7a','x86_64')]
     [string[]]$Abi = @('arm64-v8a','armeabi-v7a','x86_64'),
     [string]$Serial,
+    [switch]$Release,
     [switch]$DeviceTests,
     [switch]$Setup
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 if ($DeviceTests -and !$Serial) { throw '-DeviceTests requires -Serial.' }
+if ($Release -and $PSBoundParameters.ContainsKey('Abi')) { throw 'Releases must include all architectures.' }
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 if (!(Get-Command cargo -ErrorAction SilentlyContinue)) { $env:Path = "$HOME/.cargo/bin;$env:Path" }
@@ -46,7 +48,7 @@ if (!(Test-Path "$jdk/javac.exe")) { throw 'Set JAVA_HOME to a JDK. See docs/and
 if ($Serial) {
     $deviceAbi = (& $adb -s $Serial shell getprop ro.product.cpu.abi).Trim()
     if (!$targets.ContainsKey($deviceAbi)) { throw "Unsupported Android ABI: $deviceAbi" }
-    if (!$PSBoundParameters.ContainsKey('Abi')) { $Abi = @($deviceAbi) }
+    if (!$Release -and !$PSBoundParameters.ContainsKey('Abi')) { $Abi = @($deviceAbi) }
     if ($DeviceTests -and $deviceAbi -notin $Abi) { throw "Include $deviceAbi to run device tests." }
 }
 
@@ -54,6 +56,19 @@ $Abi = @($Abi | Select-Object -Unique)
 $out = "$root/target/android"
 $label = if ($Abi.Count -eq $targets.Count) { 'universal' } else { $Abi -join '-' }
 $apk = "$out/StreamEast-$label-debug.apk"
+$versionCode = 1
+if ($Release) {
+    # Main advances by fast-forward. A full history gives each release a larger integer.
+    if ((git rev-parse --is-shallow-repository) -ne 'false') { throw 'Release builds require full Git history.' }
+    $versionCode = [int](git rev-list --count HEAD)
+    $apk = "$out/StreamEast-Android.apk"
+    $identity = "$HOME/.android/streameast-release"
+    $keyStore = "$identity/app.p12"
+    $passwordFile = "$identity/password.dpapi"
+    if (!(Test-Path $keyStore) -or !(Test-Path $passwordFile)) {
+        throw 'Restore the existing Android signing identity. See docs/android.md.'
+    }
+}
 $stage = Join-Path $out ([guid]::NewGuid().ToString())
 $classes = "$stage/classes"
 $payload = "$stage/payload"
@@ -91,7 +106,7 @@ try {
     $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages[0].version
     & "$tools/aapt2.exe" compile --dir android/res -o "$stage/res.zip"
     & "$tools/aapt2.exe" link -I $platform --manifest android/AndroidManifest.xml --java $stage `
-        --min-sdk-version $min --target-sdk-version $api --version-name $version --version-code 1 `
+        --min-sdk-version $min --target-sdk-version $api --version-name $version --version-code $versionCode `
         -o "$stage/base.apk" "$stage/res.zip"
     $sources = (Get-ChildItem android/src -Recurse -Filter '*.java').FullName
     & "$jdk/javac.exe" --release 17 -encoding UTF-8 -Xlint:all -Werror -cp $platform -d $classes `
@@ -106,17 +121,33 @@ try {
     & "$jdk/jar.exe" uf "$stage/base.apk" -C $payload .
     & "$tools/zipalign.exe" -f -P 16 4 "$stage/base.apk" "$stage/aligned.apk"
 
-    # Reuse only this developer's debug key across checkouts and devices.
-    $keyStore = "$HOME/.android/streameast-debug.jks"
-    if (!(Test-Path $keyStore)) {
-        New-Item -Type Directory -Force (Split-Path $keyStore) | Out-Null
-        & "$jdk/keytool.exe" -genkeypair -keystore $keyStore -storepass android -keypass android `
-            -alias androiddebugkey -keyalg RSA -dname 'CN=Android Debug,O=Android,C=US' -validity 10000
-    }
     $signer = "$tools/lib/apksigner.jar"
-    & "$jdk/java.exe" -jar $signer sign --ks $keyStore --ks-pass pass:android --v4-signing-enabled false `
-        --out "$stage/signed.apk" "$stage/aligned.apk"
-    & "$jdk/java.exe" -jar $signer verify --verbose "$stage/signed.apk"
+    if (!$Release) {
+        $keyStore = "$HOME/.android/streameast-debug.jks"
+        if (!(Test-Path $keyStore)) {
+            New-Item -Type Directory -Force (Split-Path $keyStore) | Out-Null
+            & "$jdk/keytool.exe" -genkeypair -keystore $keyStore -storepass android -keypass android `
+                -alias androiddebugkey -keyalg RSA -dname 'CN=Android Debug,O=Android,C=US' -validity 10000
+        }
+    }
+    $pass = 'pass:android'
+    try {
+        if ($Release) {
+            $protected = Get-Content -LiteralPath $passwordFile | ConvertTo-SecureString
+            $env:STREAMEAST_APKSIGNER_PASS = [Net.NetworkCredential]::new('', $protected).Password
+            $pass = 'env:STREAMEAST_APKSIGNER_PASS'
+        }
+        & "$jdk/java.exe" -jar $signer sign --ks $keyStore --ks-pass $pass --v4-signing-enabled false `
+            --out "$stage/signed.apk" "$stage/aligned.apk"
+    } finally {
+        if ($Release) { $env:STREAMEAST_APKSIGNER_PASS = $null }
+    }
+    $cert = & "$jdk/java.exe" -jar $signer verify --print-certs "$stage/signed.apk"
+    $fingerprint = '037e48204900112e9b4686e8e9fe2e609214430c230b03f79be495c9636d6acf'
+    if ($Release -and "Signer #1 certificate SHA-256 digest: $fingerprint" -notin $cert) {
+        throw 'The APK signer does not match the StreamEast release certificate.'
+    }
+    $cert | Select-String 'certificate SHA-256 digest' | ForEach-Object Line
     & "$tools/zipalign.exe" -c -P 16 4 "$stage/signed.apk"
     $info = & "$tools/aapt2.exe" dump badging "$stage/signed.apk"
     foreach ($launcher in 'launchable-activity','leanback-launchable-activity') {

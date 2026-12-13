@@ -28,13 +28,20 @@ pub(crate) struct Loaded {
     pub elapsed: f64,
 }
 impl Loaded {
-    pub fn load(loader: &dyn Loader, source: &str, source_index: usize) -> Result<Self> {
+    pub fn load(
+        loader: &dyn Loader,
+        source: &crate::provider::PlaylistUrl,
+        source_index: usize,
+    ) -> Result<Self> {
         let began = Instant::now();
-        let mut base = source.to_owned();
+        let mut base = source.address.clone();
         let mut bytes = 0;
         // One master and one media playlist at most. Preserve upstream order.
         for master in [true, false] {
-            let data = loader.playlist(&base)?;
+            let data = match &source.reader {
+                Some(reader) => reader.read(&base, master)?,
+                None => loader.playlist(&base)?,
+            };
             bytes += data.len() as u64;
             // A signed URL can rotate when the same broadcast moves to another mirror.
             let (body, links) = media::playlist(&data, &base, &source_index.to_string())?;

@@ -1,6 +1,6 @@
 #requires -Version 7.0
 # Windows prerequisites are in docs/development.md.
-param([switch]$Android)
+param([switch]$Android, [switch]$Release)
 
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
@@ -15,7 +15,13 @@ cargo fmt --all --check &&
     & "$PWD/tests/release.ps1" &&
     & "$PSScriptRoot/build-setup.ps1" -Fixture &&
     & "$PWD/target/setup-deps/node.exe" --check src/native.cjs &&
+    & "$PWD/target/setup-deps/node.exe" --test tests/player.cjs &&
     & "$PWD/tests/installer.ps1" &&
     & "$PSScriptRoot/build-setup.ps1"
-if (!$LASTEXITCODE -and $Android) { pwsh -File "$PSScriptRoot/build-android.ps1" }
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+if ($Release) {
+    pwsh -File "$PSScriptRoot/build-android.ps1" -Release
+} elseif ($Android) {
+    pwsh -File "$PSScriptRoot/build-android.ps1"
+}
 exit $LASTEXITCODE
