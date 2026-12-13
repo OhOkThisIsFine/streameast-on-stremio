@@ -7,3 +7,22 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 /target/
+
+# Local settings, diagnostics and distribution artifacts
+.env
+.env.*
+!.env.example
+.vs/
+.idea/
+.vscode/
+*.user
+*.code-workspace
+*.log
+*.har
+*.dmp
+*.lnk
+*.pdb
+*.exe
+*.zip
+.DS_Store
+Thumbs.db

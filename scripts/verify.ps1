@@ -8,10 +8,8 @@ cargo fmt --all --check &&
     cargo test --locked --all-targets &&
     cargo test --locked --no-default-features --lib &&
     cargo check --locked --no-default-features --lib --target aarch64-linux-android &&
-    cargo build --locked --release --bins &&
-    cargo test --locked --release --test upgrade &&
-    cargo test --locked --release --test overlap -- --ignored --nocapture &&
-    cargo test --locked --release --test mpv -- --ignored --nocapture &&
+    & "$PSScriptRoot/build-windows.ps1" -Test &&
+    python scripts/check_paths.py &&
     node --check native.cjs &&
     python -m compileall -q . &&
     uvx ruff check . &&

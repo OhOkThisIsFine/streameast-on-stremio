@@ -56,11 +56,8 @@ if (!$Restore) {
         if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'streameast.exe')) {
             $BinaryDirectory = $PSScriptRoot
         } else {
-            $cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
-            $tool = if ($cargo) { $cargo.Source } else { Join-Path $HOME '.cargo\bin\cargo.exe' }
+            & (Join-Path $PSScriptRoot 'scripts\build-windows.ps1')
             $BinaryDirectory = Join-Path $PSScriptRoot 'target\release'
-            & $tool build --locked --release --bins --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml') --target-dir (Join-Path $PSScriptRoot 'target')
-            if ($LASTEXITCODE -ne 0) { throw 'Could not build the local Rust binaries' }
         }
     }
     $worker = Join-Path $BinaryDirectory 'streameast.exe'
