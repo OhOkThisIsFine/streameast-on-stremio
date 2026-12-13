@@ -2,10 +2,6 @@
 .claude/lap-end.json
 .claude/lap-records/
 .claude/verify-green/
-__pycache__/
-.venv/
-.ruff_cache/
-.mypy_cache/
 /target/
 
 # Local settings, diagnostics and distribution artifacts

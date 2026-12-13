@@ -1,0 +1,60 @@
+#requires -Version 7.0
+param([switch]$Fixture)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$deps = [IO.Directory]::CreateDirectory("$root/target/setup-deps").FullName
+
+function Get-SetupArchive([string]$Name, [string]$Uri, [string]$Digest) {
+    $path = Join-Path $deps $Name
+    $source = $path
+    if (!(Test-Path -LiteralPath $path)) {
+        $source = "$path.download"
+        Invoke-WebRequest -Uri $Uri -OutFile $source
+    }
+    if ((Get-FileHash -LiteralPath $source).Hash -ne $Digest) { throw "Unexpected SHA-256 for $Name" }
+    if ($source -ne $path) { Move-Item -LiteralPath $source -Destination $path }
+    return $path
+}
+
+$cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
+$tool = if ($cargo) { $cargo.Source } else { Join-Path $HOME '.cargo/bin/cargo.exe' }
+$metadata = & $tool metadata --locked --no-deps --format-version 1 --manifest-path "$root/Cargo.toml"
+if ($LASTEXITCODE) { throw 'Could not read Cargo package version' }
+$version = ($metadata | ConvertFrom-Json).packages[0].version
+$worker = (Get-FileHash -LiteralPath "$root/target/release/streameast.exe").Hash.ToLowerInvariant()
+$launcher = (Get-FileHash -LiteralPath "$root/target/release/streameast-launcher.exe").Hash.ToLowerInvariant()
+
+$node = 'node-v26.15.0-win-x64'
+$runtime = Get-SetupArchive "$node.zip" "https://nodejs.org/dist/v26.15.0/$node.zip" `
+    '879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53'
+$zip = [IO.Compression.ZipFile]::OpenRead($runtime)
+try {
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry("$node/node.exe"), "$deps/node.exe", $true)
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry("$node/LICENSE"), "$deps/Node-LICENSE.txt", $true)
+} finally {
+    $zip.Dispose()
+}
+# The standalone download and the signed copy inside the pinned ZIP differ.
+$nodeHash = (Get-FileHash -LiteralPath "$deps/node.exe").Hash.ToLowerInvariant()
+& "$deps/node.exe" --permission --allow-net --disallow-code-generation-from-strings --eval 'void 0'
+if ($LASTEXITCODE) { throw 'Bundled Node runtime check failed' }
+
+$archive = Get-SetupArchive 'compiler.zip' `
+    'https://api.nuget.org/v3-flatcontainer/tools.innosetup/6.7.3/tools.innosetup.6.7.3.nupkg' `
+    'f780898e402ff80612cc8d9fcb8c6e02932bd1cb4c900ffdaa31f9341cfb49f4'
+$defines = @("/DAppVersion=$version", "/DWorkerHash=$worker", "/DLauncherHash=$launcher", "/DNodeHash=$nodeHash")
+if ($Fixture) { $defines += '/DFixture' }
+
+# A fresh extraction prevents an old compiler or include file from affecting setup.
+$compiler = Join-Path $deps ([IO.Path]::GetRandomFileName())
+try {
+    Expand-Archive -LiteralPath $archive -DestinationPath $compiler
+    & "$compiler/tools/ISCC.exe" /Q @defines "$root/installer/windows.iss"
+    if ($LASTEXITCODE) { throw 'Inno Setup compilation failed' }
+} finally {
+    $resolved = (Resolve-Path -LiteralPath $compiler -ErrorAction SilentlyContinue).ProviderPath
+    if ($resolved -and (Split-Path -Parent $resolved) -eq $deps -and $resolved -eq $compiler) {
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
+}

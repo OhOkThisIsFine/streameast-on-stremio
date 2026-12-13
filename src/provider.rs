@@ -31,13 +31,27 @@ mod desktop {
     use serde_json::{Value, json};
     use std::collections::{HashMap, HashSet};
     use std::io::Write;
+    #[cfg(windows)]
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock};
     use url::Url;
 
-    // This is the only desktop-specific step. The pinned adapter and its worker
-    // ship together, so replacing the installation cannot change a running worker.
+    // Look beside this worker so a running game keeps its runtime across updates.
+    #[cfg(windows)]
+    fn node_executable(worker: &Path) -> PathBuf {
+        let bundled = worker.with_file_name("node.exe");
+        if bundled.is_file() {
+            bundled
+        } else {
+            "node".into()
+        }
+    }
+
     fn run_player(library: &str, config: &Value, origin: &str) -> Result<Option<String>> {
+        #[cfg(windows)]
+        let mut command = Command::new(node_executable(&std::env::current_exe()?));
+        #[cfg(not(windows))]
         let mut command = Command::new("node");
         command
             .args([
@@ -46,7 +60,7 @@ mod desktop {
                 "--disallow-code-generation-from-strings",
                 "--input-type=commonjs",
                 "--eval",
-                include_str!("../native.cjs"),
+                include_str!("native.cjs"),
             ])
             .env_clear();
         for key in ["SystemRoot", "PATH"] {
@@ -408,6 +422,23 @@ mod desktop {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_prefers_node_beside_the_worker_and_falls_back_to_path() {
+            use std::fs;
+
+            let dir =
+                std::env::temp_dir().join(format!("StreamEast test {}", rand::random::<u64>()));
+            fs::create_dir(&dir).unwrap();
+            let worker = dir.join("streameast.exe");
+            let node = dir.join("node.exe");
+            assert_eq!(node_executable(&worker), Path::new("node"));
+            fs::write(&node, []).unwrap();
+            assert_eq!(node_executable(&worker), node);
+            fs::remove_file(node).unwrap();
+            fs::remove_dir(dir).unwrap();
+        }
 
         fn collect(
             mirrors: &[String],

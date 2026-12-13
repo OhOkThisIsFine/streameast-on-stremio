@@ -1,5 +1,4 @@
-# Shared by the source installer and release verification. Keep this compatible
-# with Windows PowerShell so installing a prebuilt package needs no extra tools.
+# Remap build paths before running release tests or packaging the executables.
 param([switch]$Test)
 
 $ErrorActionPreference = 'Stop'

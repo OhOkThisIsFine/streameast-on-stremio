@@ -1,31 +1,28 @@
 # Windows build
 
-Install stable Rust with the MSVC build tools and Windows SDK, PowerShell 7, Node.js 26, Python 3.13, uv (for `uvx`), Stremio Desktop, FFmpeg with libx264 and FFprobe. Run from the checkout root.
+Use Windows x64, stable Rust with MSVC and the Windows SDK, Git, PowerShell 7, Stremio Desktop, FFmpeg with libx264 and FFprobe. From the checkout root, run
 
 ```powershell
-python -m pip install -r requirements.txt
 rustup target add aarch64-linux-android
 pwsh -File scripts/verify.ps1
 ```
 
-Verification builds both executables with local paths remapped. Package those exact files before another Cargo build can replace them. Use a new output path.
+The first build fetches pinned [Node.js](https://nodejs.org/dist/v26.15.0/) and [Inno Setup](https://www.nuget.org/packages/Tools.InnoSetup/6.7.3) archives into `target/setup-deps` and verifies their SHA-256 hashes. Only the Node executable and its license ship alongside the Rust binaries.
+
+The suite checks the Android ARM64 library, tests playback with generated media and Stremio’s player, and installs a fixture in a temporary folder with disposable shortcuts. The Android check covers the core library. The installer targets Windows.
+
+## Release
+
+Use the installer produced by verification. The release build remaps local paths. A separate Cargo build can overwrite those files.
 
 ```powershell
-python scripts/check_paths.py --build StreamEast-Windows-x64.zip
-python scripts/check_paths.py StreamEast-Windows-x64.zip
-Get-FileHash StreamEast-Windows-x64.zip
+$setup = 'target/installer/StreamEast-Setup.exe'
+$zip = 'target/installer/StreamEast-Windows-x64.zip'
+pwsh -File scripts/check-paths.ps1 -Archive $zip -Build
+pwsh -File scripts/check-paths.ps1 -Archive $zip
+Get-FileHash $setup, $zip
 ```
 
-The check rebuilds the ZIP in memory from the same checkout, binaries and Python environment. Any byte difference fails, including extra files or comments. The plain-text guide omits the [README](../README.md) download link and everything below the divider.
-
-For a public release, tag the verified commit and attach `StreamEast-Windows-x64.zip` to the latest GitHub release. Check that the README download works while signed out and matches the original SHA-256.
-
-## Tests
-
-The Windows suite uses generated media on loopback. The mpv test simulates an outage in Stremio’s player. The overlap test checks the retained picture, audio packets and timestamps. The upgrade test keeps one playback URL through updates, rejected builds and rollback. The Python fallback and its tests use `requirements.txt`. Windows users running the packaged add-on need neither Python nor Rust.
-
-## Android
-
-The ARM64 check builds the portable library. A phone app still needs networking, a player resolver and a service. A PC-hosted option would need an opt-in authenticated HTTPS endpoint. The current helper listens only on loopback, so a synced add-on entry works only on a device running its own helper.
+Use a new ZIP path for each build. The ZIP contains the same installer for older download links. A public release needs both filenames above. Tag the verified commit, publish it as the latest release and check the README download while signed out. Compare both downloads with the original hashes.
 
 [Release checklist](closeout.md) · [Playback](playback.md)

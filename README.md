@@ -1,32 +1,21 @@
-StreamEast for Stremio
-======================
+# StreamEast for Stremio
 
-Watch live sports in Stremio. A local helper finds streams and switches servers automatically.
+Watch live sports in Stremio. The local helper finds streams and switches servers automatically.
 
-[**Download for Windows x64**][windows-zip]
+**[Download the Windows x64 installer](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Setup.exe)**
 
-You’ll need Windows x64, Stremio Desktop and Node.js 26 on PATH.
+## Windows Setup
 
-Windows Setup
------
+1. Install [Stremio Desktop](https://www.stremio.com/downloads) if you don’t have it.
+2. Run `StreamEast-Setup.exe`. Setup includes Node.js and opens Stremio on first install.
+3. Select **Install** in Stremio.
 
-1. Extract the ZIP.
-2. Run `Install-Stremio.ps1` in PowerShell. Open Stremio from one of the shortcuts the installer lists as **Configured**.
-3. In Stremio, in **Add-ons → Add add-on**, paste the address below and choose **Install**.
+Open **Discover → TV → StreamEast**, choose a game and select **Watch Live**. Only watch streams you have permission to access.
 
-    `http://127.0.0.1:7000/manifest.json`
+If the prompt doesn’t appear, open **StreamEast for Stremio** from the Start menu. In **Add-ons → Add add-on**, paste `http://127.0.0.1:7000/manifest.json` and choose **Install**.
 
-If PowerShell blocks the script or no shortcut matches, double-click `Start StreamEast.cmd` before opening Stremio. Leave that window open while watching and continue with step 3.
+## Updates and removal
 
-Watching
---------
-
-Open **Discover → TV → StreamEast**, pick a game and choose **Watch Live**. Only watch streams you have permission to access.
-
-To update, extract the new ZIP and rerun the installer. To remove the add-on, uninstall it in Stremio and restore any changed shortcuts with `.\Install-Stremio.ps1 -Restore` in PowerShell.
-
----
+Run the latest installer to update. To remove StreamEast, uninstall the add-on in Stremio, quit Stremio from the tray, then remove **StreamEast for Stremio** from Windows **Installed apps**.
 
 [Build from source](docs/development.md) · [Playback and diagnostics](docs/playback.md) · [Design goals](docs/project-philosophy.md)
-
-[windows-zip]: https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Windows-x64.zip

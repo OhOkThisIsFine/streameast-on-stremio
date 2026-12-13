@@ -2,6 +2,9 @@
 //! only HTTP listener is a new loopback port. No installed add-on is contacted.
 #![cfg(all(windows, feature = "desktop"))]
 
+#[path = "support/mpv.rs"]
+mod mpv;
+
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
@@ -25,6 +28,7 @@ use streameast::{
 const WINDOW: usize = 7;
 const FPS: usize = 25;
 const BASE: &str = "https://hs.embedse.com/";
+const PROBE_URL: &str = "STREAMEAST_MPV_TEST_URL";
 
 fn generate() -> Result<Vec<Vec<u8>>> {
     // Materialize the original timeline and a second one a whole window ahead.
@@ -183,15 +187,16 @@ fn play(port: u16) -> Result<()> {
         url.starts_with(&format!("{base}/live/")),
         "unexpected player destination"
     );
-    let status = Command::new("python")
+    // Run libmpv in an isolated process so proxy settings and DLL state are
+    // local to the player, leaving the test server's environment unchanged.
+    let status = Command::new(std::env::current_exe()?)
         .args([
-            "-B",
-            "-I",
-            "tests/mpv_probe.py",
-            url,
-            &WINDOW.to_string(),
-            &FPS.to_string(),
+            "--ignored",
+            "--nocapture",
+            "--exact",
+            "independent_source_change_preserves_mpv_clock",
         ])
+        .env(PROBE_URL, url)
         .env("NO_PROXY", "127.0.0.1")
         .env_remove("http_proxy")
         .env_remove("https_proxy")
@@ -220,8 +225,11 @@ fn play(port: u16) -> Result<()> {
 }
 
 #[test]
-#[ignore = "Requires Windows Stremio libmpv-2.dll, Python 3 and FFmpeg with libx264"]
+#[ignore = "Requires Windows Stremio libmpv-2.dll and FFmpeg with libx264"]
 fn independent_source_change_preserves_mpv_clock() -> Result<()> {
+    if let Ok(url) = std::env::var(PROBE_URL) {
+        return mpv::playback(&url);
+    }
     let fixture = Arc::new(Fixture {
         clips: generate()?,
         start: OnceLock::new(),

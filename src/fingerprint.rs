@@ -4,7 +4,7 @@
 const HZ: usize = 10;
 const SIDE: usize = 8;
 const PIXELS: usize = SIDE * SIDE;
-// The two-second overlap fixture in test_fingerprint.py measured a minimum
+// The two-second overlap fixture measured a minimum
 // positive correlation of 0.9670 across two versions of FFmpeg.
 const MIN_OVERLAP: usize = 2 * HZ;
 const MIN_CORRELATION: f64 = 0.96;

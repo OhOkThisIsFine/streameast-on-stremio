@@ -9,10 +9,10 @@ cargo fmt --all --check &&
     cargo test --locked --no-default-features --lib &&
     cargo check --locked --no-default-features --lib --target aarch64-linux-android &&
     & "$PSScriptRoot/build-windows.ps1" -Test &&
-    python scripts/check_paths.py &&
-    node --check native.cjs &&
-    python -m compileall -q . &&
-    uvx ruff check . &&
-    uvx ty check --python (Get-Command python).Source &&
-    python -m unittest discover -v
+    & "$PSScriptRoot/check-paths.ps1" &&
+    & "$PWD/tests/release.ps1" &&
+    & "$PSScriptRoot/build-setup.ps1" -Fixture &&
+    & "$PWD/target/setup-deps/node.exe" --check src/native.cjs &&
+    & "$PWD/tests/installer.ps1" &&
+    & "$PSScriptRoot/build-setup.ps1"
 exit $LASTEXITCODE

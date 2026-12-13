@@ -6,7 +6,7 @@ The catalog combines games and sports from the [mirror directory](https://gostre
 
 Opening a live card starts a background lookup. **Watch Live** points to the local helper while it checks sources. Playback waits for the first supported feed. Later results become backups. If none work, reopen the game after the feed goes live.
 
-The helper groups matching paths, numbers and labels, removes duplicate playlists and tries other mirrors for the same server. It uses the first rendition of a master playlist. For manual operation, `Start StreamEast.cmd` accepts `--mirror URL` to prefer a listed mirror or `--port PORT` to change the local port. Install the address it prints.
+The helper groups matching paths, numbers and labels, removes duplicate playlists and tries other mirrors for the same server. It uses the first rendition of a master playlist. For a manual source build, run `target\release\streameast.exe` with Node.js 26 on PATH. Use `--mirror URL` to prefer a listed mirror or `--port PORT` to change the local port. Install the address it prints.
 
 ## Recovery
 
@@ -26,10 +26,10 @@ Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helpe
 
 ## Updates
 
-Run the new installer as described in [setup](../README.md#setup). It stages a separate worker. The launcher checks its hash and manifest before sending new lookups to it. Use `.\Install-Stremio.ps1 -Rollback` to reselect the previous worker. The manual starter runs a single worker without automatic updates.
+The Windows installer stages a separate worker and private Node runtime for each build. The launcher checks the selected worker’s hash and manifest before sending new lookups to it. If startup fails it can use the previous worker.
 
 Since 2.1.0, the worker keeps the same local playback URL and transfers the feed, playlist, clocks and cached segments to a compatible replacement through private process pipes. If playback advances during transfer, it retries with fresh state. A failed transfer leaves the current stream running. The launcher itself updates on the next desktop start.
 
 In diagnostics, `playback[].engineVersion` identifies the code serving the game. The top-level version belongs to the catalog worker. `updating` indicates a transfer in progress. `liveUpdates` and `rejectedUpdates` count accepted and rejected transfers.
 
-For games opened before 2.1.0, reopen the game once. When migrating from the Python launcher, quit Stremio from the tray and relaunch from a configured shortcut. Keep the existing manifest. If Stremio replaces your shortcuts, run the installer again.
+Setup updates compatible Stremio shortcuts in your Start menu, on the desktop and on the taskbar. If Stremio replaces them, rerun setup or open **StreamEast for Stremio** from the Start menu. Launching the original executable directly skips the helper.

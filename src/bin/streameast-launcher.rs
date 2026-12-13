@@ -104,15 +104,30 @@ fn wait_for_tray_instance(exe: &Path) {
     }
 }
 
-fn launch(exe: &Path) -> Result<()> {
+fn player_command(exe: &Path, install: bool) -> Result<Command> {
+    let mut app = Command::new(exe);
+    app.current_dir(exe.parent().context("Missing player directory")?);
+    if install {
+        // Stremio converts host-based links to HTTPS. The Add-ons screen
+        // accepts the exact HTTP URL of the loopback listener instead.
+        app.arg("stremio:///addons?addon=http%3A%2F%2F127.0.0.1%3A7000%2Fmanifest.json");
+    }
+    Ok(app)
+}
+
+fn launch(exe: &Path, install: bool) -> Result<()> {
     let root = env::current_exe()?
         .parent()
         .context("Missing launcher directory")?
         .to_owned();
     let supervisor = supervisor::Supervisor::bind(root, 7000);
-    let mut app = Command::new(exe)
-        .current_dir(exe.parent().context("Missing player directory")?)
-        .spawn()?;
+    // Only offer an add-on from the local listener we just started.
+    if install && supervisor.is_err() {
+        anyhow::bail!(
+            "Could not start StreamEast on port 7000. Quit Stremio and reopen it from the Start menu."
+        );
+    }
+    let mut app = player_command(exe, install)?.spawn()?;
     let _owner = match supervisor {
         Ok(owner) => owner,
         Err(error)
@@ -131,10 +146,16 @@ fn launch(exe: &Path) -> Result<()> {
 }
 
 fn main() {
-    let result = env::args_os()
-        .nth(1)
+    let mut args = env::args_os().skip(1);
+    let result = args
+        .next()
         .context("Specify the Stremio executable")
-        .and_then(|exe| launch(Path::new(&exe)));
+        .and_then(|exe| {
+            launch(
+                Path::new(&exe),
+                args.next().is_some_and(|arg| arg == "--install"),
+            )
+        });
     if let Err(error) = result {
         #[cfg(windows)]
         {
@@ -155,6 +176,23 @@ fn main() {
         eprintln!("{error:#}");
         std::process::exit(1);
     }
+}
+
+#[test]
+fn only_initial_setup_opens_the_addon_prompt() {
+    let exe = Path::new("Example Player/stremio-shell-ng.exe");
+    assert_eq!(player_command(exe, false).unwrap().get_args().count(), 0);
+    let first = player_command(exe, true).unwrap();
+    let mut args = first.get_args();
+    let arg = args.next().unwrap();
+    assert!(args.next().is_none());
+    let link = url::Url::parse(arg.to_str().unwrap()).unwrap();
+    assert_eq!(link.scheme(), "stremio");
+    assert!(!link.has_host());
+    assert_eq!(link.path(), "/addons");
+    let (key, value) = link.query_pairs().next().unwrap();
+    assert_eq!(key, "addon");
+    assert_eq!(value, "http://127.0.0.1:7000/manifest.json");
 }
 
 #[test]
