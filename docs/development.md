@@ -4,12 +4,14 @@ For Android phones and Android TV, use the [Android build and device loop](andro
 
 ## Windows build
 
-Use Windows x64, stable Rust with MSVC and the Windows SDK, Git, PowerShell 7, Stremio Desktop, FFmpeg with libx264 and FFprobe. From the checkout root, run
+For the full local suite, use Windows x64, stable Rust with MSVC and the Windows SDK, Git, PowerShell 7, Stremio Desktop, FFmpeg with libx264 and FFprobe. From the checkout root, run
 
 ```powershell
 rustup target add aarch64-linux-android
 pwsh -File scripts/verify.ps1
 ```
+
+On Windows ARM64 use native ARM64 Rust and MSVC with `pwsh -File scripts/verify.ps1 -Hosted` after installing the Android check target. This runs the same checks as the ARM64 runner. Setup checks the machine type of both Rust executables and Node so x64 emulation cannot hide a mixed package.
 
 The first build fetches pinned [Node.js](https://nodejs.org/dist/v26.15.0/) and [Inno Setup](https://www.nuget.org/packages/Tools.InnoSetup/6.7.3) archives into `target/setup-deps` and verifies their SHA-256 hashes. Only the Node executable and its license ship alongside the Rust binaries.
 
@@ -17,13 +19,13 @@ The suite checks the Android ARM64 core library, tests playback with generated m
 
 ## Linux and macOS builds
 
-Run `bash scripts/build-unix.sh` at the repository root on the target OS and architecture with stable Rust, curl, tar and shasum installed. Linux needs a C toolchain and dpkg-deb. macOS needs Xcode command line tools. The script builds the standalone Rust server and bundles the matching SHA-256-pinned Node runtime and license. FFmpeg and FFprobe are optional for overlap processing. The desktop launcher and live executable handoff remain Windows-specific.
+Run `bash scripts/build-unix.sh` at the repository root on the target OS and architecture with stable Rust, curl, tar and shasum installed. Linux needs a C toolchain and dpkg-deb. macOS needs Xcode command line tools. The script builds the standalone Rust server and bundles the matching SHA-256-pinned Node runtime and license. FFmpeg and FFprobe are optional for overlap processing. The Stremio tray integration and live executable handoff remain Windows-specific.
 
 Outputs land in `target/installer`. Linux uses a Debian package with XDG login startup. macOS uses a menu bar app that owns the server through its parent pipe. Quitting closes the pipe. Mac downloads are ad hoc signed previews without Apple notarization. The native jobs extract or mount the final package and exercise its loopback manifest using the bundled runtime with no system tools on the worker's PATH.
 
 ## Release
 
-Every push to `main`, including a merged pull request, starts [Release installers](https://github.com/OhOkThisIsFine/streameast-on-stremio/actions/workflows/release.yml). The push is the only trigger needed. A local merge reaches GitHub when pushed. Keep both README links on the fixed latest-release filenames.
+Every push to `main`, including a merged pull request, starts [Release installers](https://github.com/OhOkThisIsFine/streameast-on-stremio/actions/workflows/release.yml). The push is the only trigger needed. A local merge reaches GitHub when pushed. Keep every README installer link on its fixed latest-release filename.
 
 The [workflow](../.github/workflows/release.yml) builds Windows, Linux and macOS on native x64 and ARM64 runners in parallel with the universal Android phone and TV package. A push to a `codex/release-check/**` branch tests desktop packaging only, without production access. Hosted Windows runs the suite except the two playback integrations that require the local FFmpeg tools and Stremio DLL. Run the full suite locally before landing. The production job downloads this run's artifacts, checks the x64 ZIP, [signs Android](android.md#release-identity) and verifies both Windows installer versions and all seven download links. Only that job has release write access.
 
