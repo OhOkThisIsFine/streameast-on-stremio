@@ -90,7 +90,11 @@ class AddonTests(unittest.TestCase):
         self.assertNotIn("private=", json.dumps(stream))
         self.assertTrue(stream["url"].startswith(self.base))
         refreshed = self.get_json(f"stream/tv/{key}.json")["streams"]
-        self.assertEqual(refreshed[0]["url"], stream["url"])
+        self.assertEqual(refreshed, [stream])
+        upcoming, = self.get_json("stream/tv/streameast:nhl:round-2.json")["streams"]
+        self.assertEqual(upcoming["name"], "StreamEast")
+        self.assertEqual(upcoming["description"], "Lynx vs Wolves")
+        self.assertNotEqual(upcoming["url"], stream["url"])
         with urlopen(stream["url"]) as playlist:
             self.assertEqual(playlist.headers.get_content_type(), "application/vnd.apple.mpegurl")
             text = playlist.read().decode()
@@ -123,7 +127,8 @@ class AddonTests(unittest.TestCase):
         self.media.side_effect = lambda url, *args: pages.get(url, PACKET)
         path = f"stream/tv/{addon.event_id(self.game)}.json"
         stream, = self.get_json(path)["streams"]
-        self.assertEqual(stream["description"], "Auto")
+        self.assertEqual(stream["name"], "Watch Live")
+        self.assertEqual(stream["description"], self.game.name)
         self.media.assert_not_called()
         with urlopen(stream["url"]) as response:
             segments = [line for line in response.read().decode().splitlines() if line.endswith(".ts")]
@@ -203,7 +208,8 @@ class AddonTests(unittest.TestCase):
 
         self.media.side_effect = read
         first, = self.get_json(f"stream/tv/{addon.event_id(self.game)}.json")["streams"]
-        self.assertEqual(first["description"], "Auto")
+        self.assertEqual(first["name"], "Watch Live")
+        self.assertEqual(first["description"], self.game.name)
         with urlopen(first["url"]) as response:
             self.assertIn(b"SEQUENCE:30", response.read())
         del pages[PRIMARY]
@@ -217,6 +223,7 @@ class AddonTests(unittest.TestCase):
             report = json.load(response)
         self.assertEqual(report["playback"][0]["emergencySwitches"], 1)
         self.assertNotIn("fallback.ts", str(report))
+        self.assertEqual(self.get_json(f"stream/tv/{addon.event_id(self.game)}.json")["streams"], [first])
 
 
 class ChannelTests(unittest.TestCase):

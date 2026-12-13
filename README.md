@@ -1,6 +1,6 @@
 # StreamEast for Stremio
 
-Browse live games and upcoming events from [StreamEast](https://gostreameast.link/) in Stremio Desktop. Pick a game and choose **StreamEast · Auto**. Stremio plays the video itself. The add-on runs on the same computer and needs no browser, account cookies, FFmpeg installation or API key.
+Browse live games and upcoming events from [StreamEast](https://gostreameast.link/) in Stremio Desktop. Open a game and choose **Watch Live**. The stream shows the event name, and the add-on selects a server automatically. Stremio plays the video itself. The add-on runs on the same computer and needs no browser, account cookies, FFmpeg installation or API key.
 
 ## Run on Windows
 
@@ -28,7 +28,7 @@ For manual operation the package also includes `Start StreamEast.cmd`. This star
 
 1. Open **Add-ons** in Stremio Desktop and choose **Add add-on**.
 2. Paste `http://127.0.0.1:7000/manifest.json` and choose **Install**.
-3. Find **StreamEast** on the home screen or in Discover under TV. Search for a team, league or sport and select a live game.
+3. Find **StreamEast** on the home screen or in Discover under TV. Search for a team, league or sport. Each event has its own card, so if two NBA games are live, open the matchup you want and choose **Watch Live** on its details screen.
 
 Stremio may sync the add-on entry to another device. The loopback address always points to the device playing the video. Run the service there, too, if that device supports it.
 
@@ -36,19 +36,19 @@ Stremio may sync the add-on entry to another device. The loopback address always
 
 Each catalog refresh reads the [current directory](https://gostreameast.link/). The add-on checks listed HTTPS StreamEast and TheStreamEast domains, including bare, www and numbered versions and common country suffixes. Multiple addresses that lead to the same site count once. The catalog combines games from the directory and mirror homepages, merges the sport menus and reads each shared sport page once with fallback. A game listed only on a secondary copy of a shared sport page can still be missed.
 
-When you open a game, the add-on compares its free server menus across the distinct working sites. It groups matching event paths, server numbers and labels and deduplicates playlist URLs. All available feeds share one Auto entry.
+When you open a game, the add-on compares its free server menus across the distinct working sites. It groups matching event paths, server numbers and labels and deduplicates playlist URLs. Each live event has one **Watch Live** entry for all its feeds.
 
-If a server fails to supply a playable link, the add-on tries another mirror offering that choice. It keeps the remaining mirrors as backups for playlist and media failures. For a master playlist Auto follows its first advertised rendition. It checks segment identity before using another mirror for an existing request.
+If a server fails to supply a playable link, the add-on tries another mirror offering that choice. It keeps the remaining mirrors as backups for playlist and media failures. For a master playlist the add-on follows its first advertised rendition. It checks segment identity before using another mirror for an existing request.
 
 ## Automatic playback recovery
 
-With multiple feeds, Auto checks their playlists in parallel when playback starts. It favors more available video beyond the recommended live starting point and faster playlist responses. It tries the expected first segment of the highest-ranked feed and caches it for playback. If the segment fails validation or misses its deadline, the helper tries the next candidate. The initial ranking estimates resilience. It cannot predict outages or guarantee the highest resolution.
+With multiple feeds, the add-on checks their playlists in parallel when playback starts. It favors more available video beyond the recommended live starting point and faster playlist responses. It tries the expected first segment of the highest-ranked feed and caches it for playback. If the segment fails validation or misses its deadline, the helper tries the next candidate. The initial ranking estimates resilience. It cannot predict outages or guarantee the highest resolution.
 
 Stremio's bundled player started three segments from live in local tests. If those segments cover less than three HLS target durations and the playlist has enough history, the helper starts a little further behind live to absorb delivery gaps. It fetches one segment ahead and checks alternate playlists as you watch. The buffer expires after a full playlist window without segment requests.
 
 - The helper compares occasional samples byte for byte, then uses local FFmpeg and FFprobe when available to compare sound, motion, encoding and timing. It checks your PATH and the Windows Stremio installation. Without those tools, identical segments can still establish a match.
 - If a download stalls, a verified, time-aligned source can supply the segment. The helper refreshes that source alongside the active playlist. Both requests share a deadline, and the losing transfer is cancelled when possible. A complete playlist switch can keep decoder continuity when the content match, expected next segment and transport clock all agree.
-- A playlist that falls behind by 1.5 target durations triggers a check. Auto defers an independent cut if the current feed has more playable segments or the estimated buffer covers a half-target retry and measured recovery time. A temporary playlist error can also reuse the last good window.
+- A playlist that falls behind by 1.5 target durations triggers a check. The add-on defers an independent cut if the current feed has more playable segments or the estimated buffer covers a half-target retry and measured recovery time. A temporary playlist error can also reuse the last good window.
 - If the broadcast fails, the helper checks backup playlists in parallel and tries replacement video one feed at a time. It skips already played windows on a return to a previous feed. A measured offset, shared program dates or the estimated buffer guide where to resume.
 - For a different broadcast the helper marks the cut and shifts supported MPEG-TS audio, video and program clock timestamps together in memory. This keeps the player clock moving without transcoding. Commentary or camera angles may change, and playback can still pause, skip or repeat action. If Stremio stops requesting the playlist or all feeds fail, reopen the game.
 

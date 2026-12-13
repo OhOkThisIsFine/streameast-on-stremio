@@ -275,25 +275,25 @@ class Addon:
         with self.lock:
             current = self.channels.get(key)
         if current and current.engine and current.engine.last:
-            return self._stream(current, base)
+            return self._stream(current, base, game)
         sources = provider.broadcasts(self.mirrors, game)
         if not sources:
             return []
         with self.lock:
             previous = self.channels.get(key)
             if previous and previous.engine and (previous.engine.last or previous is not current):
-                return self._stream(previous, base)
+                return self._stream(previous, base, game)
             first = sources[0]
             channel = Channel(first.url, first.backups, choices=tuple(sources))
             channel.engine = continuity.Engine([s.url for s in sources[1:]], read_media, first.url)
             if previous:
                 channel.key = previous.key
             self.channels[key] = channel
-        return self._stream(channel, base)
+        return self._stream(channel, base, game)
 
     @staticmethod
-    def _stream(channel: Channel, base: str) -> list[dict]:
-        return [{"name": "StreamEast", "description": "Auto",
+    def _stream(channel: Channel, base: str, game: Event) -> list[dict]:
+        return [{"name": "Watch Live" if game.live else "StreamEast", "description": game.name,
                  "url": f"{base}/live/{channel.key}/index.m3u8",
                  "behaviorHints": {"notWebReady": True}}]
 

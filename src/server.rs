@@ -122,10 +122,13 @@ struct Channel {
 }
 
 impl Channel {
-    fn stream(&self, base: &str) -> Value {
-        json!([{"name":"StreamEast","description":"Auto",
-            "url":format!("{base}/live/{}/index.m3u8",self.key),
-            "behaviorHints":{"notWebReady":true}}])
+    fn stream(&self, base: &str, game: &Event) -> Value {
+        json!([{
+            "name": if game.live { "Watch Live" } else { "StreamEast" },
+            "description": game.name,
+            "url": format!("{base}/live/{}/index.m3u8", self.key),
+            "behaviorHints": {"notWebReady": true}
+        }])
     }
 
     fn in_use(self: &Arc<Self>) -> bool {
@@ -203,7 +206,7 @@ impl App {
             if let Some(channel) = previous
                 && channel.in_use()
             {
-                return Ok(channel.stream(&self.base));
+                return Ok(channel.stream(&self.base, game));
             }
             (catalog.mirrors.clone(), previous.map(Arc::downgrade))
         };
@@ -216,7 +219,7 @@ impl App {
                     .as_ref()
                     .is_none_or(|saved| !saved.ptr_eq(&Arc::downgrade(channel))))
         {
-            return Ok(channel.stream(&self.base));
+            return Ok(channel.stream(&self.base, game));
         }
         if choices.is_empty() {
             return Ok(json!([]));
@@ -229,7 +232,7 @@ impl App {
             key,
             engine: Engine::new(choices, self.loader.clone()),
         });
-        let streams = channel.stream(&self.base);
+        let streams = channel.stream(&self.base, game);
         catalog.channels.insert(id, channel);
         Ok(streams)
     }

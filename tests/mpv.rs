@@ -173,8 +173,10 @@ fn play(port: u16) -> Result<()> {
         .as_array()
         .context("missing selection")?;
     ensure!(
-        streams.len() == 1 && streams[0]["description"] == "Auto",
-        "expected one Auto selection"
+        streams.len() == 1
+            && streams[0]["name"] == "Watch Live"
+            && streams[0]["description"] == "Fixture",
+        "expected one Watch Live selection for Fixture"
     );
     let url = streams[0]["url"].as_str().context("missing playback URL")?;
     ensure!(

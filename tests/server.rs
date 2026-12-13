@@ -8,6 +8,7 @@ use reqwest::{
 };
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     io::{BufRead, BufReader},
     process::{Command, Stdio},
     sync::{
@@ -41,7 +42,11 @@ impl Source for Fixture {
         if self.offline.load(Ordering::Relaxed) {
             bail!("upstream failure at {INDEX}")
         }
-        let mut games = vec![Event::new("/mlb/game-2/", "Upcoming", "Baseball", false)];
+        let mut games = vec![
+            Event::new("/mlb/game-2/", "Upcoming", "Baseball", false),
+            Event::new("/ufc/main/", "UFC Fight Night", "UFC", true),
+            Event::new("/nba/game-2/", "Heat vs. Knicks", "NBA", true),
+        ];
         if !self.hidden.load(Ordering::Relaxed) {
             games.push(Event::new(
                 "/nba/finals-1/",
@@ -55,7 +60,10 @@ impl Source for Fixture {
 
     fn broadcasts(&self, mirrors: &[String], game: &Event) -> Result<Vec<Broadcast>> {
         assert_eq!(mirrors, [ORIGIN]);
-        assert_eq!(game.path, "/nba/finals-1/");
+        assert!(matches!(
+            game.path.as_str(),
+            "/nba/finals-1/" | "/nba/game-2/" | "/ufc/main/" | "/mlb/game-2/"
+        ));
         self.lookups.fetch_add(1, Ordering::Relaxed);
         Ok(vec![Broadcast {
             name: "Main".into(),
@@ -131,7 +139,8 @@ impl Local {
         let result = self.json(PATH);
         let streams = result["streams"].as_array().unwrap();
         assert_eq!(streams.len(), 1);
-        assert_eq!(streams[0]["description"], "Auto");
+        assert_eq!(streams[0]["name"], "Watch Live");
+        assert_eq!(streams[0]["description"], "Blue Jays vs. A & B");
         assert_eq!(streams[0]["behaviorHints"]["notWebReady"], true);
         assert!(streams[0].get("externalUrl").is_none());
         assert!(!result.to_string().contains("private="));
@@ -152,7 +161,7 @@ impl Drop for Local {
 }
 
 #[test]
-fn catalog_search_escaped_poster_and_one_auto_choice() {
+fn catalog_search_escaped_poster_and_one_live_choice() {
     let local = Local::start();
     let manifest = local.json("/manifest.json");
     assert_eq!(manifest["id"], "local.streameast.sports");
@@ -178,6 +187,40 @@ fn catalog_search_escaped_poster_and_one_auto_choice() {
     let stream = local.selection();
     assert_eq!(stream, local.selection());
     assert_eq!(local.fixture.reads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn one_named_stream_per_game_even_when_a_league_has_multiple_games() {
+    let local = Local::start();
+    let mut urls = HashSet::new();
+    for (sport, count) in [("UFC", 1), ("NBA", 2)] {
+        let catalog = local.json(&format!("/catalog/tv/sports/search={sport}.json"));
+        let games = catalog["metas"].as_array().unwrap();
+        assert_eq!(games.len(), count);
+        for game in games {
+            let id = game["id"].as_str().unwrap();
+            let title = game["name"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("LIVE · ")
+                .unwrap();
+            let response = local.json(&format!("/stream/tv/{id}.json"));
+            let streams = response["streams"].as_array().unwrap();
+            assert_eq!(streams.len(), 1);
+            assert_eq!(streams[0]["name"], "Watch Live");
+            assert_eq!(streams[0]["description"], title);
+            assert!(urls.insert(streams[0]["url"].as_str().unwrap().to_owned()));
+        }
+    }
+    assert_eq!(local.fixture.reads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn upcoming_game_with_a_link_is_not_labeled_live() {
+    let local = Local::start();
+    let response = local.json("/stream/tv/streameast:mlb:game-2.json");
+    assert_eq!(response["streams"][0]["name"], "StreamEast");
+    assert_eq!(response["streams"][0]["description"], "Upcoming");
 }
 
 #[test]
