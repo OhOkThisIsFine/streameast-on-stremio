@@ -2,7 +2,8 @@
 
 import json
 import unittest
-from threading import Thread
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Thread
 from unittest.mock import patch
 from urllib.parse import quote, urljoin
 from urllib.request import urlopen
@@ -10,6 +11,11 @@ from urllib.request import urlopen
 import addon
 import provider
 from schedule import Event
+
+BACKUP = provider.Option("https://v2.streameast.fi", "/nba/finals-1/1", "Main")
+PRIMARY = "https://hs.embedse.com/first.m3u8"
+SECONDARY = "https://hs.embedse.com/second.m3u8"
+PACKET = b"\x47" + bytes(187)
 
 
 class AddonTests(unittest.TestCase):
@@ -73,3 +79,88 @@ class AddonTests(unittest.TestCase):
         self.assertEqual(self.get_json("stream/tv/streameast:nba:gone.json")["streams"], [])
         self.broadcasts.assert_not_called()
         self.media.assert_not_called()
+
+    def test_http_recovers_from_unknown_host_and_reports_no_private_urls(self):
+        self.broadcasts.return_value = [provider.Broadcast("Main", PRIMARY, (BACKUP,))]
+        self.media.side_effect = {
+            PRIMARY: b"#EXTM3U\n#EXTINF:6,\nhttps://new-cdn.example/private?key=secret\n",
+            SECONDARY: b"#EXTM3U\n#EXTINF:6,\nhttps://media.tiktokcdn.com/play\n",
+            "https://media.tiktokcdn.com/play": PACKET,
+        }.__getitem__
+        stream, = self.get_json(f"stream/tv/{addon.event_id(self.game)}.json")["streams"]
+        with patch.object(provider, "resolve", return_value=SECONDARY) as resolve:
+            with urlopen(stream["url"]) as response:
+                segment = response.read().decode().splitlines()[-1]
+            with urlopen(urljoin(stream["url"], segment)) as response:
+                self.assertEqual(response.read(), PACKET)
+            resolve.assert_called_once_with(BACKUP)
+        with urlopen(self.base + "diagnostics.json") as response:
+            self.assertIsNone(response.headers.get("Access-Control-Allow-Origin"))
+            info = json.load(response)
+        self.assertIn("new-cdn.example", [i["host"] for i in info["issues"]])
+        self.assertNotIn("secret", str(info))
+
+
+class ChannelTests(unittest.TestCase):
+    def test_segment_retry_uses_matching_variant_and_sequence_in_sliding_window(self):
+        old = "https://hs.embedse.com/old.m3u8"
+        new = "https://hs.embedse.com/new.m3u8"
+        variant = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1234\n"
+        pages = {
+            PRIMARY: variant + old.encode(),
+            SECONDARY: variant + new.encode(),
+            old: b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:81\n#EXTINF:6,\na\n#EXTINF:6,\nb",
+            new: b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:82\n#EXTINF:6,\nc\n#EXTINF:6,\nd",
+            "https://hs.embedse.com/b": b"invalid",
+            "https://hs.embedse.com/c": PACKET,
+        }
+        channel = addon.Channel(PRIMARY, (BACKUP,))
+        with (
+            patch.object(addon, "read_media", side_effect=pages.__getitem__),
+            patch.object(provider, "resolve", return_value=SECONDARY),
+        ):
+            name = channel.get(addon.INDEX)[1].decode().splitlines()[-1]
+            segment = channel.get(name)[1].decode().splitlines()[-1]
+            self.assertEqual(channel.get(segment), ("video/mp2t", PACKET))
+            self.assertEqual(channel.url, SECONDARY)
+            self.assertEqual(channel.get(name)[1].decode().splitlines()[3], segment)
+
+    def test_refuses_to_substitute_wrong_segment_or_unknown_request(self):
+        for sequence in (b"", b"#EXT-X-MEDIA-SEQUENCE:20\n"):
+            channel = addon.Channel(PRIMARY, (BACKUP,))
+            pages = {
+                PRIMARY: b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:19\n#EXTINF:6,\na",
+                SECONDARY: b"#EXTM3U\n" + sequence + b"#EXTINF:6,\nb",
+                "https://hs.embedse.com/a": b"",
+            }
+            with (
+                self.subTest(sequence=sequence),
+                patch.object(addon, "read_media", side_effect=pages.__getitem__),
+                patch.object(provider, "resolve", return_value=SECONDARY) as resolve,
+            ):
+                with self.assertRaises(KeyError):
+                    channel.get("unknown.ts")
+                resolve.assert_not_called()
+                segment = channel.get(addon.INDEX)[1].decode().splitlines()[-1]
+                with self.assertRaises(ValueError):
+                    channel.get(segment)
+                self.assertEqual(channel.url, PRIMARY)
+
+    def test_simultaneous_failures_only_resolve_one_backup(self):
+        channel = addon.Channel(PRIMARY, (BACKUP,))
+        both = Barrier(2)
+
+        def read(url):
+            if url == PRIMARY:
+                both.wait()
+                raise TimeoutError
+            return b"#EXTM3U\n#EXTINF:6,\nhttps://media.tiktokcdn.com/a"
+
+        with (
+            patch.object(addon, "read_media", side_effect=read),
+            patch.object(provider, "resolve", return_value=SECONDARY) as resolve,
+            ThreadPoolExecutor() as pool,
+        ):
+            a, b = pool.map(channel.get, [addon.INDEX, addon.INDEX])
+            self.assertEqual(a, b)
+            resolve.assert_called_once_with(BACKUP)

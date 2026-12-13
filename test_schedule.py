@@ -4,6 +4,18 @@ from schedule import Event, parse_directory, parse_mirror
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_accepts_branded_aliases_on_directory_cards_only(self):
+        valid = ["https://streameast.co.uk", "https://v11.thestreameast.com.au", "https://www.streameast.live"]
+        invalid = [
+            "https://www.streameast.co.uk.invalid", "https://www.streameast.ga@unrelated.org",
+            "https://streameast.ga:9090", "https://anotherstreameast.ga", "https://v3.streameast.ga/path",
+            "http://streameast.ga", "https://streameast.ga//", "https://www.streameast.Kr",
+        ]
+        links = "".join(f'<a class="mirror-site-card" href="{url}"></a>' for url in valid + invalid)
+        links += f'<a class="mirror-site-card" href="{valid[0].upper()}/"></a>'
+        event = f'<div class="match-card"><a href="{valid[1]}/nhl/live/" class="match-title-link">Game</a></div>'
+        self.assertEqual(parse_directory(links + event), (valid, [Event("/nhl/live/", "Game", "NHL", False)]))
+
     def test_directory_tracks_sports_and_deduplicates_rotating_mirrors(self):
         live = """
             <div class="match-card" data-hot="1">

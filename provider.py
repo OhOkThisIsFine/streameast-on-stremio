@@ -1,4 +1,4 @@
-"""Discover games and request the site's native HLS output for free broadcasts."""
+"""Find each free server across the current mirrors and resolve it on demand."""
 
 import json
 import logging
@@ -6,89 +6,33 @@ import os
 import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from html import unescape
-from http.client import HTTPException
-from http.cookiejar import CookieJar
 from pathlib import Path
-from urllib.parse import urlsplit
-from urllib.request import HTTPCookieProcessor, build_opener
+from urllib.parse import urljoin, urlsplit
 
-from schedule import Event, parse_directory, parse_mirror
+import diagnostics
+from catalog import AGENT, DIRECTORY, FETCH_ERRORS, Visit, discover, is_mirror
+from schedule import Event
 
-DIRECTORY = "https://gostreameast.link/"
-AGENT = "StreamEast-on-Stremio/1.0"
-FETCH_ERRORS = (OSError, HTTPException, ValueError)
+__all__ = ["DIRECTORY", "FETCH_ERRORS", "Broadcast", "Option", "Visit", "broadcasts", "discover", "resolve"]
+
 _LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Option:
+    origin: str
+    path: str
+    name: str
 
 
 @dataclass(frozen=True)
 class Broadcast:
     name: str
     url: str
-
-
-class Visit:
-    """One anonymous visit. The directory and mirrors redirect to versioned hosts."""
-
-    def __init__(self) -> None:
-        self.http = build_opener(HTTPCookieProcessor(CookieJar()))
-        self.http.addheaders = [("User-Agent", AGENT)]
-
-    def page(self, url: str) -> tuple[str, str]:
-        with self.http.open(url) as response:
-            target = urlsplit(response.url)
-            if target.scheme != "https":
-                raise ValueError("Expected HTTPS")
-            return "https://" + target.netloc, response.read().decode("utf-8", "replace")
-
-
-def _try_pages(visit: Visit, mirrors: list[str], path: str):
-    for mirror in mirrors:
-        try:
-            origin, html = visit.page(mirror + path)
-            if re.fullmatch(r"https://(?:v\d+|www)\.(?:the)?streameast\.[a-z]+", origin):
-                yield origin, html
-        except FETCH_ERRORS as error:
-            _LOG.warning("Mirror %s unavailable (%s)", mirror, type(error).__name__)
-
-
-def discover(preferred: str = "") -> tuple[list[str], list[Event]]:
-    visit = Visit()
-    _, directory = visit.page(DIRECTORY)
-    mirrors, games = parse_directory(directory)
-    if preferred:
-        if preferred not in mirrors:
-            raise ValueError("Preferred mirror is not on the current directory")
-        mirrors.remove(preferred)
-        mirrors.insert(0, preferred)
-    if not mirrors:
-        raise ValueError("No mirrors in the StreamEast directory")
-
-    # Mirrors replicate the same site. Merge the directory with one complete sport menu.
-    events = {game.path: game for game in games}
-    sports = []
-    for origin, homepage in _try_pages(visit, mirrors, "/"):
-        sports, featured = parse_mirror(homepage)
-        if not sports and not featured:
-            continue
-        mirrors = [origin, *(m for m in mirrors if m.split(".", 1)[1] != origin.split(".", 1)[1])]
-
-        events.update((e.path, e) for e in featured)
-        break
-
-    def sport_events(path: str) -> list[Event]:
-        for _, page in _try_pages(visit, mirrors, path):
-            if "se-live-matches" in page or "data-mac-id" in page:
-                return parse_mirror(page)[1]
-        return []
-
-    with ThreadPoolExecutor() as pool:
-        for rows in pool.map(sport_events, sports):
-            events.update((e.path, e) for e in rows)
-    free = (event for event in events.values() if not event.premium)
-    return mirrors, sorted(free, key=lambda e: (not e.live, e.start or 0, e.sport))
+    backups: tuple[Option, ...] = ()
 
 
 @cache
@@ -97,13 +41,36 @@ def _library(url: str) -> str:
     return Visit().page(url)[1]
 
 
+def _report_player(origin: str, html: str) -> None:
+    # The site also embeds an invisible sign-in frame and an unrelated chat.
+    for frame in re.findall(r"<iframe\b[^>]*>", html, re.IGNORECASE):
+        if re.search(r"\shidden(?:\s|=|>)|display\s*:\s*none|live chat", frame, re.IGNORECASE):
+            continue
+        source = re.search(r"""\bsrc=["']([^"']+)""", frame, re.IGNORECASE)
+        if not source:
+            continue
+        url = urljoin(origin, unescape(source[1]))
+        host = urlsplit(url)
+        if host.hostname == "auth.streamea.st":
+            continue
+        if host.path.lower().endswith("/clearkeyembed.php"):
+            diagnostics.report("Unsupported protected player", url)
+        else:
+            diagnostics.report("Unsupported embedded player", url)
+        return
+    diagnostics.report("Unsupported player", origin)
+
+
 def _native_url(origin: str, html: str) -> str | None:
     boot = re.search(r"var\s+_seEsBoot\s*=\s*(\{.*?\})\s*;", html)
     script = re.search(r'src="(/js/se-es-main\.js(?:\?[^"]*)?)"', html)
     if not boot or not script:
+        _report_player(origin, html)
         return None
     config = json.loads(boot[1])
-    if config.get("hs") != "https://hs.embedse.com/v/hs":
+    endpoint = config.get("hs")
+    if endpoint != "https://hs.embedse.com/v/hs":
+        diagnostics.report("Unsupported player host", endpoint if isinstance(endpoint, str) else origin)
         return None
     message = {"library": _library(origin + unescape(script[1])), "config": config,
                "origin": origin, "userAgent": AGENT}
@@ -115,11 +82,13 @@ def _native_url(origin: str, html: str) -> str | None:
         env={k: os.environ[k] for k in ("SystemRoot", "PATH") if k in os.environ},
     )
     if process.returncode:
-        _LOG.warning("Player changed or Node.js failed. Check the player version and Node.js 26.")
+        diagnostics.report("Player version or Node error", origin)
         return None
     url = json.loads(process.stdout).get("url")
     if isinstance(url, str) and url.startswith("https://hs.embedse.com/"):
         return url
+    if isinstance(url, str) and url:
+        diagnostics.report("Unsupported playlist host", url)
     return None
 
 
@@ -134,35 +103,80 @@ def _choices(path: str, html: str) -> dict[str, str]:
         link = re.search(r'href="([^"]+)"', attrs)
         label = re.search(r'<span class="stream-alt-name">([^<]+)</span>', body)
         if link and label and re.fullmatch(re.escape(path) + r"\d+", link[1]):
-            choices[link[1]] = unescape(label[1]).strip()
+            name = " ".join(unescape(label[1]).split())
+            if name:
+                choices[link[1]] = name
     return choices
 
 
+def resolve(option: Option, page: str | None = None) -> str | None:
+    """Use a fresh page for a backup so its playback link has not aged."""
+    try:
+        if page is None:
+            host, page = Visit().page(option.origin + option.path)
+            if host != option.origin:
+                return None
+        return _native_url(option.origin, page)
+    except FETCH_ERRORS as error:
+        _LOG.warning("Broadcast unavailable on %s (%s)", option.origin, type(error).__name__)
+        return None
+
+
 def broadcasts(mirrors: list[str], game: Event) -> list[Broadcast]:
-    visit = Visit()
-    for origin, page in _try_pages(visit, mirrors, game.path):
-        choices = _choices(game.path, page)
-        if choices or "se-player-root" in page:
-            break
-    else:
+    if game.premium:
         return []
 
-    if not choices:
-        choices = {game.path + "1": game.sport}
-
-    def resolve(path: str) -> Broadcast | None:
+    def menu(mirror: str):
         try:
-            if path == game.path + "1":
-                host, html = origin, page
-            else:
-                host, html = visit.page(origin + path)
-                if host != origin:
-                    return None
-            url = _native_url(host, html)
-            return Broadcast(choices[path], url) if url else None
+            origin, page = Visit(mirrors).page(mirror + game.path)
+            if is_mirror(origin):
+                return origin, page
         except FETCH_ERRORS as error:
-            _LOG.warning("Could not load %s (%s)", choices[path], type(error).__name__)
+            _LOG.warning("Game unavailable on %s (%s)", mirror, type(error).__name__)
+        return None
+
+    # Keep both number and label. A mirror may use the same number for another feed.
+    groups: dict[tuple[str, str], list[Option]] = {}
+    pages: dict[str, str] = {}
+    with ThreadPoolExecutor() as pool:
+        for result in pool.map(menu, dict.fromkeys(mirrors)):
+            if not result:
+                continue
+            origin, page = result
+            if origin in pages:
+                continue
+            pages[origin] = page
+            choices = _choices(game.path, page)
+            if not choices and "se-player-root" in page and not re.search(r"<a\b[^>]*stream-alt-item", page):
+                choices = {game.path + "1": game.sport}
+            for path, name in choices.items():
+                key = (path, name.casefold())
+                groups.setdefault(key, []).append(Option(origin, path, name))
+
+        def select(options: list[Option]) -> tuple[str, list[Option]] | None:
+            for index, option in enumerate(options):
+                first = pages[option.origin] if option.path == game.path + "1" else None
+                url = resolve(option, first)
+                if url:
+                    return url, options[index:]
             return None
 
-    with ThreadPoolExecutor() as pool:
-        return [stream for stream in pool.map(resolve, choices) if stream]
+        # map preserves the preferred mirror's order even when it finishes last.
+        feeds: dict[str, Broadcast] = {}
+        labels: set[str] = set()
+        for selected in pool.map(select, groups.values()):
+            if not selected:
+                continue
+            url, working = selected
+            previous = feeds.get(url)
+            if previous:
+                feeds[url] = replace(previous, backups=previous.backups + tuple(working))
+                continue
+            name = working[0].name
+            suffix = 2
+            while name.casefold() in labels:
+                name = f"{working[0].name} ({suffix})"
+                suffix += 1
+            labels.add(name.casefold())
+            feeds[url] = Broadcast(name, url, tuple(working[1:]))
+    return list(feeds.values())

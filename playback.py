@@ -9,6 +9,8 @@ from urllib.parse import urljoin, urlsplit
 
 from PIL import Image
 
+import diagnostics
+
 _MEDIA_HOST = re.compile(
     r"(?:(?:[a-z0-9-]+\.)*(?:tiktokcdn(?:-us|-eu)?|embedse)\.com"
     r"|images-wixmp-7ef3383b5fd80a9f5a5cc686\.wixmp\.com)(?::443)?",
@@ -21,7 +23,7 @@ _TAGS = {
 }
 
 
-def playlist(data: bytes, base: str) -> tuple[bytes, dict[str, str]]:
+def playlist(data: bytes, base: str, *, scope: str = "") -> tuple[bytes, dict[str, str]]:
     """Return local relative paths and their upstream URLs, scoped to this playlist."""
     lines = data.decode("utf-8-sig").splitlines()
     if not lines or lines[0] != "#EXTM3U":
@@ -29,7 +31,9 @@ def playlist(data: bytes, base: str) -> tuple[bytes, dict[str, str]]:
     output = [lines[0]]
     links: dict[str, str] = {}
     suffix = ""
-    pending = False
+    pending = ""
+    sequence = None
+    timestamp = ""
     for line in lines[1:]:
         line = line.strip()
         if not line:
@@ -44,23 +48,41 @@ def playlist(data: bytes, base: str) -> tuple[bytes, dict[str, str]]:
                 kind = ".ts" if tag == "#EXTINF" else ".m3u8"
                 if not arg or pending or (suffix and suffix != kind):
                     raise ValueError("Invalid or mixed playlist")
-                suffix, pending = kind, True
+                suffix, pending = kind, line
+            elif tag == "#EXT-X-MEDIA-SEQUENCE":
+                if links or sequence is not None or not arg.isdecimal():
+                    raise ValueError("Invalid media sequence")
+                sequence = int(arg)
+            elif tag == "#EXT-X-PROGRAM-DATE-TIME":
+                timestamp = arg
             elif tag not in _TAGS:
                 raise ValueError("Unsupported HLS tag")
             output.append(line)
             continue
         url = urljoin(base, line)
         parsed = urlsplit(url)
-        if not pending or parsed.scheme != "https" or not _MEDIA_HOST.fullmatch(parsed.netloc):
+        if not pending:
+            raise ValueError("Missing segment or variant tag")
+        if parsed.scheme != "https" or not _MEDIA_HOST.fullmatch(parsed.netloc):
+            diagnostics.report("Unsupported media host", url)
             raise ValueError("Unexpected media URI")
         if suffix == ".m3u8" and parsed.hostname != "hs.embedse.com":
+            diagnostics.report("Unsupported playlist host", url)
             raise ValueError("Unexpected playlist host")
         if suffix == ".ts" and parsed.path.lower().endswith(".m3u8"):
             raise ValueError("Nested media playlist")
-        name = sha256(url.encode()).hexdigest() + suffix
+        # Keep local names stable when the same broadcast gets new signed URLs.
+        # Never guess a segment from its position in a moving live window.
+        identity = url
+        if scope and suffix == ".m3u8":
+            identity = f"{scope}:{len(links)}:{pending}"
+        elif scope and sequence is not None:
+            identity = f"{scope}:{sequence}:{timestamp}:{pending}"
+            sequence += 1
+        name = sha256(identity.encode()).hexdigest() + suffix
         links[name] = url
         output.append(name)
-        pending = False
+        pending = timestamp = ""
     if pending or not links:
         raise ValueError("Missing media URI")
     return ("\n".join(output) + "\n").encode(), links

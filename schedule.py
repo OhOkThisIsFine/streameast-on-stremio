@@ -15,8 +15,12 @@ class Event:
     premium: bool = False
 
 
-_ORIGIN = r"https://www\.(?:the)?streameast\.[a-z]+"
-_EVENT = re.compile(rf"(?:{_ORIGIN})?(/([a-z0-9-]+)/[a-z0-9_-]+/)", re.IGNORECASE)
+_ORIGIN = r"https://(?:(?:www|v[0-9]+)\.)?(?:the)?streameast\.(?:[a-z]+|(?:co|com|net|org)\.[a-z]{2})"
+_EVENT = re.compile(rf"(?:{_ORIGIN})?(/([a-z0-9-]+)/[a-z0-9_-]+/)", re.IGNORECASE | re.ASCII)
+
+
+def is_mirror(origin: str) -> bool:
+    return re.fullmatch(_ORIGIN, origin, re.IGNORECASE | re.ASCII) is not None
 
 
 def _timestamp(value: str) -> int | None:
@@ -59,7 +63,7 @@ class _Schedule(HTMLParser):
             self.reading = tag
         if tag == "a":
             href = attr.get("href", "")
-            if self.directory and re.fullmatch(_ORIGIN + "/?", href, re.IGNORECASE):
+            if self.directory and is_mirror(href.removesuffix("/")):
                 if any("mirror-site-card" in c or "mirror-link-content" in c for c in self.containers):
                     self.links[href.rstrip("/").lower()] = None
             elif not self.directory and re.fullmatch(r"/[a-z0-9-]+-streams/", href):

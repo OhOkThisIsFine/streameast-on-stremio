@@ -14,7 +14,9 @@ from threading import Lock
 from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 
+import diagnostics
 import provider
+from catalog import SOCKET_TIMEOUT
 from playback import playlist, transport_stream
 from schedule import Event
 
@@ -65,30 +67,73 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def read_media(url: str) -> bytes:
-    with build_opener(NoRedirect).open(url) as response:
+    with build_opener(NoRedirect).open(url, timeout=SOCKET_TIMEOUT) as response:
         return response.read()
+
+
+INDEX = "index.m3u8"
 
 
 @dataclass
 class Channel:
     url: str
+    backups: tuple[provider.Option, ...] = ()
     key: str = field(default_factory=lambda: secrets.token_urlsafe())
     # Keep only links advertised by the current upstream playlists.
     windows: dict[str, dict[str, str]] = field(default_factory=dict)
+    retry_lock: Lock = field(default_factory=Lock)
 
-    def get(self, name: str) -> tuple[str, bytes]:
-        if name == "index.m3u8":
-            url = self.url
-        else:
-            url = next((links[name] for links in self.windows.copy().values() if name in links), "")
-            if not url:
-                raise KeyError(name)
+    def _read(self, name: str, parent: str) -> tuple[str, bytes]:
+        # An in-flight old playlist must not overwrite the replacement's links.
+        windows = self.windows
+        url = self.url if name == INDEX else windows[parent][name]
         data = read_media(url)
         if name.endswith(".ts"):
-            return "video/mp2t", transport_stream(data)
-        body, links = playlist(data, url)
-        self.windows[name] = links
+            try:
+                return "video/mp2t", transport_stream(data)
+            except ValueError:
+                diagnostics.report("Unsupported or invalid segment", url)
+                raise
+        try:
+            body, links = playlist(data, url, scope=name)
+        except ValueError:
+            diagnostics.report("Unsupported or invalid playlist", url)
+            raise
+        windows[name] = links
         return "application/vnd.apple.mpegurl", body
+
+    def get(self, name: str) -> tuple[str, bytes]:
+        windows = self.windows
+        parent = ""
+        if name != INDEX:
+            parent = next((p for p, links in windows.copy().items() if name in links), "")
+            if not parent:
+                raise KeyError(name)
+        try:
+            return self._read(name, parent)
+        except provider.FETCH_ERRORS:
+            # Only serialize recovery. Normal media downloads can proceed concurrently.
+            with self.retry_lock:
+                if self.windows is not windows:
+                    return self._read(name, parent)
+                while self.backups:
+                    option, self.backups = self.backups[0], self.backups[1:]
+                    url = provider.resolve(option)
+                    if not url:
+                        continue
+                    candidate = Channel(url)
+                    try:
+                        if parent:
+                            candidate._read(INDEX, "")
+                            if parent != INDEX:
+                                candidate._read(parent, INDEX)
+                        response = candidate._read(name, parent)
+                    except (KeyError, *provider.FETCH_ERRORS):
+                        # A different variant or expired sequence cannot fill this request.
+                        continue
+                    self.url, self.windows = url, candidate.windows
+                    return response
+                raise
 
 
 class Addon:
@@ -111,8 +156,11 @@ class Addon:
         with self.lock:
             channels = self.channels.setdefault(event_id(game), {})
             for source in sources:
-                channel = channels.setdefault(source.name, Channel(source.url))
-                channel.url = source.url
+                channel = Channel(source.url, source.backups)
+                if previous := channels.get(source.name):
+                    channel.key = previous.key
+                    channel.windows = previous.windows.copy()
+                channels[source.name] = channel
         return [
             {"name": "StreamEast", "description": source.name,
              "url": f"{base}/live/{channels[source.name].key}/index.m3u8",
@@ -131,7 +179,9 @@ class Addon:
             }
 
         result: dict
-        if path == "/manifest.json":
+        if path == "/diagnostics.json":
+            result = {"issues": diagnostics.snapshot()}
+        elif path == "/manifest.json":
             result = MANIFEST
         elif match := re.fullmatch(r"/catalog/tv/sports(?:/([^/]+))?\.json", path):
             self.refresh()
@@ -189,7 +239,8 @@ def make_server(port: int, preferred: str = "") -> ThreadingHTTPServer:
             self.send_response(code)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
+            if urlsplit(self.path).path != "/diagnostics.json":
+                self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             if self.command != "HEAD":
