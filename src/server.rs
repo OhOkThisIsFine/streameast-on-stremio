@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Utc};
 use html_escape::encode_text;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -85,18 +85,45 @@ pub fn event_id(event: &Event) -> String {
     )
 }
 
-fn status(event: &Event) -> String {
+fn scheduled_start(event: &Event) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(event.start?, 0)
+}
+
+fn status(event: &Event, now: i64) -> String {
     if event.live {
-        "LIVE".into()
-    } else if let Some(stamp) = event.start.and_then(|t| DateTime::from_timestamp(t, 0)) {
-        stamp.with_timezone(&Local).format("%a %H:%M").to_string()
-    } else {
-        "Upcoming".into()
+        return "LIVE".into();
     }
+    let Some(start) = scheduled_start(event) else {
+        return "Upcoming".into();
+    };
+    if start.timestamp() <= now {
+        return "Starting soon".into();
+    }
+    // Round up so the final minute never appears as zero before kickoff.
+    let minutes = start.timestamp().abs_diff(now).div_ceil(60);
+    format!("in {:02}h {:02}m", minutes / 60, minutes % 60)
 }
 
 #[test]
-fn scheduled_title_shows_local_weekday_and_time_without_offset() {
+fn countdown_keeps_total_hours_and_waits_for_live_confirmation() {
+    let mut game = Event::new("/nfl/game/", "Bills vs Packers", "NFL", false);
+    game.start = Some(0);
+    for (seconds, expected) in [
+        (26 * 3600 + 10 * 60, "in 26h 10m"),
+        (3600, "in 01h 00m"),
+        (61, "in 00h 02m"),
+        (1, "in 00h 01m"),
+        (0, "Starting soon"),
+        (-1, "Starting soon"),
+    ] {
+        assert_eq!(status(&game, -seconds), expected);
+    }
+    game.live = true;
+    assert_eq!(status(&game, -60), "LIVE");
+}
+
+#[test]
+fn scheduled_card_shows_countdown_and_local_start_in_details() {
     use chrono::TimeZone;
 
     let mut game = Event::new("/nfl/game/", "Bills vs Packers", "NFL", false);
@@ -106,14 +133,24 @@ fn scheduled_title_shows_local_weekday_and_time_without_offset() {
             .unwrap()
             .timestamp(),
     );
-    let card = meta(&game, "http://localhost");
-    assert_eq!(card["name"], "NFL · Mon 09:00 · Bills vs Packers");
+    let now = game.start.unwrap() - 150 * 60;
+    let card = meta(&game, "http://localhost", now);
+    assert_eq!(card["name"], "NFL · in 02h 30m · Bills vs Packers");
+    assert!(poster(&game, now).contains("in 02h 30m"));
+    assert_eq!(card["description"], "NFL · Mon 09:00 · Bills vs Packers");
 }
 
-fn meta(game: &Event, base: &str) -> Value {
+fn meta(game: &Event, base: &str, now: i64) -> Value {
     let id = event_id(game);
-    let state = status(game);
+    let state = status(game, now);
     let title = format!("{} · {state} · {}", game.sport, game.name);
+    let description = match scheduled_start(game) {
+        Some(start) if !game.live => {
+            let local = start.with_timezone(&Local).format("%a %H:%M");
+            format!("{} · {local} · {}", game.sport, game.name)
+        }
+        _ => title.clone(),
+    };
     // Phone cards carry the artwork in the catalog. A rendering failure must
     // not hide a game or block clients that load artwork separately.
     #[cfg(target_os = "android")]
@@ -131,7 +168,7 @@ fn meta(game: &Event, base: &str) -> Value {
     json!({
         "id": id, "type":"tv", "name":title,
         "genres":[game.sport], "posterShape":shape, "poster":image,
-        "description":title,
+        "description":description,
         "behaviorHints":{"isLive":true},
     })
 }
@@ -145,7 +182,7 @@ fn poster_format() -> &'static str {
     "svg"
 }
 
-fn poster(event: &Event) -> String {
+fn poster(event: &Event, now: i64) -> String {
     static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i) - | vs\.? ").unwrap());
     let title: String = SEPARATOR
         .splitn(&event.name, 2)
@@ -168,7 +205,7 @@ fn poster(event: &Event) -> String {
     <text x="24" y="51" font-size="25" fill="#61ebc5">{}</text>
     <text x="24" y="86" font-size="20">{}</text>{title}</g></svg>"##,
         encode_text(&event.sport),
-        encode_text(&status(event))
+        encode_text(&status(event, now))
     )
 }
 
@@ -496,6 +533,7 @@ impl App {
                 .find_map(|(key, value)| (key == "search").then(|| value.to_lowercase()))
                 .unwrap_or_default();
             let games = self.catalog.lock().unwrap().games.clone();
+            let now = Utc::now().timestamp();
             let metas: Vec<_> = games
                 .iter()
                 .filter(|g| {
@@ -503,7 +541,7 @@ impl App {
                         .to_lowercase()
                         .contains(&query)
                 })
-                .map(|game| meta(game, &self.base))
+                .map(|game| meta(game, &self.base, now))
                 .collect();
             return Ok(Some(json(json!({"metas":metas}))));
         }
@@ -539,11 +577,17 @@ impl App {
             .find(|g| event_id(g) == id)
             .cloned();
         match kind {
-            "poster" => Ok(event.map(|game| body("image/svg+xml", poster(&game)))),
+            "poster" => {
+                Ok(event.map(|game| body("image/svg+xml", poster(&game, Utc::now().timestamp()))))
+            }
             #[cfg(target_os = "android")]
             "png" => event
                 .map(|game| {
-                    let image = crate::android::poster(&game.sport, &status(&game), &game.name)?;
+                    let image = crate::android::poster(
+                        &game.sport,
+                        &status(&game, Utc::now().timestamp()),
+                        &game.name,
+                    )?;
                     Ok(body("image/png", image))
                 })
                 .transpose(),
@@ -555,7 +599,7 @@ impl App {
                     let _ = self.prepare(game, true);
                 }
                 Ok(Some(json(
-                    json!({"meta":event.map(|g|meta(&g,&self.base))}),
+                    json!({"meta":event.map(|g|meta(&g,&self.base,Utc::now().timestamp()))}),
                 )))
             }
             _ => {
