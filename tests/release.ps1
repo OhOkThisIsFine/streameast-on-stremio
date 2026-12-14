@@ -24,7 +24,7 @@ try {
     Copy-Item -LiteralPath "$PSScriptRoot/../scripts/check-paths.ps1" -Destination $check
     $worker = Join-Path $root 'target/release/streameast.exe'
     $launcher = Join-Path $root 'target/release/streameast-launcher.exe'
-    $name = 'StreamEast-Setup.exe'
+    $name = 'StreamEast-Windows-x64.exe'
     $setup = Join-Path $root "target/installer/$name"
     $archive = Join-Path $root 'release.zip'
     $tracked = Join-Path $root 'tracked file'

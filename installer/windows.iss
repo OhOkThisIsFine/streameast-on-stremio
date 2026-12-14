@@ -24,7 +24,7 @@ AppId=StreamEastOnStremio
 SetupMutex=StreamEastOnStremioSetup
 DefaultDirName={localappdata}\StreamEast-on-Stremio
 Compression=lzma2
-OutputBaseFilename=StreamEast-Setup
+OutputBaseFilename=StreamEast-Windows-{#AppArch}
 #endif
 UsePreviousAppDir=no
 DisableDirPage=yes

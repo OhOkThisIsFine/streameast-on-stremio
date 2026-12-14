@@ -4,12 +4,12 @@ Watch StreamEast in Stremio. The local helper finds streams and switches servers
 
 ## Download
 
-| Platform | Installer |
-| --- | --- |
-| [Windows](#windows-setup) | [Windows x64](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Setup.exe) · [Windows ARM64](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Windows-arm64.exe) |
-| [Android 8+](#android-setup) | [Phones and Android TV (APK)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Android.apk) |
-| [Linux](#linux-setup) (Debian 12+ / Ubuntu 22.04+) | [x64](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Linux-x64.deb) · [ARM64](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Linux-arm64.deb) |
-| [macOS 13.5+ (preview)](#macos-setup) | [Apple Silicon](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-macOS-arm64.dmg) · [Intel](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-macOS-x64.dmg) |
+| Platform | Download | Instructions |
+| --- | --- | --- |
+| Windows | [x64 (EXE)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Windows-x64.exe) · [ARM64 (EXE)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Windows-arm64.exe) | [Windows setup](#windows-setup) |
+| Android 8+ | [Phone and TV (APK)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Android.apk) | [Android setup](#android-setup) |
+| Linux (Debian 12+ or Ubuntu 22.04+) | [x64 (DEB)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Linux-x64.deb) · [ARM64 (DEB)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Linux-arm64.deb) | [Linux setup](#linux-setup) |
+| macOS 13.5+ (preview) | [Apple silicon (DMG)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-macOS-arm64.dmg) · [Intel (DMG)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-macOS-x64.dmg) | [macOS setup](#macos-setup) |
 
 Mac previews are not notarized by Apple. macOS may block them.
 

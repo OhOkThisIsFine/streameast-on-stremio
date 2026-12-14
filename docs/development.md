@@ -25,6 +25,8 @@ Outputs land in `target/installer`. Linux uses a Debian package with XDG login s
 
 ## Release
 
+Desktop installers use `StreamEast-<platform>-<arch>` with `x64` or `arm64`. The universal Android package is `StreamEast-Android.apk`. Edit the README’s **Download** section to update both the latest links and the release notes. The publisher pins downloads and setup instructions to the release tag.
+
 Every push to `main`, including a merged pull request, starts [Release installers](https://github.com/OhOkThisIsFine/streameast-on-stremio/actions/workflows/release.yml). The push is the only trigger needed. A local merge reaches GitHub when pushed. Keep every README installer link on its fixed latest-release filename.
 
 The [workflow](../.github/workflows/release.yml) builds Windows, Linux and macOS on native x64 and ARM64 runners in parallel with the universal Android phone and TV package. A push to a `codex/release-check/**` branch tests desktop packaging only, without production access. Hosted Windows runs the suite except the two playback integrations that require the local FFmpeg tools and Stremio DLL. Run the full suite locally before landing. The production job downloads this run's artifacts, checks the x64 ZIP, [signs Android](android.md#release-identity) and verifies both Windows installer versions and all seven download links. Only that job has release write access.

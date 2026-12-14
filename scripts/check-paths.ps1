@@ -45,7 +45,7 @@ if (!$Archive) {
     return
 }
 
-$name = 'StreamEast-Setup.exe'
+$name = 'StreamEast-Windows-x64.exe'
 $setup = [IO.File]::ReadAllBytes((Join-Path $root "target/installer/$name"))
 if (!$setup.Length) { throw 'Empty installer.' }
 Assert-NoLocalPath $setup $name

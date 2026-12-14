@@ -10,7 +10,7 @@ if ($env:GITHUB_REPOSITORY -ne $repo -or $env:GITHUB_SHA -ne $head -or
 }
 $version = & "$PSScriptRoot/release-version.ps1"
 $tag = "v$version"
-$windows = 'StreamEast-Setup.exe','StreamEast-Windows-arm64.exe'
+$windows = 'StreamEast-Windows-x64.exe','StreamEast-Windows-arm64.exe'
 $installers = $windows + @(
     'StreamEast-Android.apk',
     'StreamEast-Linux-x64.deb', 'StreamEast-Linux-arm64.deb',
@@ -19,8 +19,9 @@ $installers = $windows + @(
 $names = $installers + 'StreamEast-Windows-x64.zip'
 $links = "https://github.com/$repo/releases"
 $readme = Get-Content README.md -Raw
+$downloads = [regex]::Match($readme, '(?ms)^## Download\r?\n(.+?)^## ').Groups[1].Value.Trim()
 foreach ($file in $installers) {
-    if (!$readme.Contains("]($links/latest/download/$file)")) { throw "Missing README link for $file" }
+    if (!$downloads.Contains("]($links/latest/download/$file)")) { throw "Missing README download for $file" }
 }
 $stage = "$PWD/target/installer"
 $hashes = @{}
@@ -45,7 +46,9 @@ $promote = [version]$version -gt [version]$latest.TrimStart('v')
 $existing = gh api --paginate "repos/$repo/releases" --jq '.[].tag_name'
 if ($existing -notcontains $tag) {
     if (git tag --list $tag) { throw "Refusing to reuse tag $tag." }
-    $notes = 'Choose the installer for your device below. StreamEast-Setup.exe and the ZIP are Windows x64. The APK supports phones and Android TV. Linux packages are for Debian and Ubuntu. Mac previews are not notarized by Apple. See the [setup instructions](https://github.com/OhOkThisIsFine/streameast-on-stremio#readme).'
+    $notes = $downloads.Replace("$links/latest/download/", "$links/download/$tag/").
+        Replace('](#', "](https://github.com/$repo/blob/$tag/README.md#")
+    $notes += "`n`nThe Windows x64 ZIP contains the same installer as the x64 EXE."
     gh release create $tag --repo $repo --target $head --draft --title "StreamEast $version" --notes $notes
 }
 
