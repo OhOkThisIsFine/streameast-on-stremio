@@ -101,11 +101,23 @@ fn status(event: &Event) -> String {
 fn meta(game: &Event, base: &str) -> Value {
     let id = event_id(game);
     let state = status(game);
-    let format = poster_format();
+    // Phone cards carry the artwork in the catalog. A rendering failure must
+    // not hide a game or block clients that load artwork separately.
+    #[cfg(target_os = "android")]
+    let phone_card =
+        crate::android::phone_card(&game.sport, &state, &game.name).unwrap_or_default();
+    #[cfg(not(target_os = "android"))]
+    let phone_card = None;
+    let (shape, image) = match phone_card {
+        Some(image) => ("square", image),
+        None => (
+            "landscape",
+            format!("{base}/poster/{id}.{}", poster_format()),
+        ),
+    };
     json!({
-        "id": id, "type":"tv", "name":format!("{state} · {}",game.name),
-        "genres":[game.sport], "posterShape":"landscape",
-        "poster":format!("{base}/poster/{id}.{format}"),
+        "id": id, "type":"tv", "name":format!("{} · {}",game.sport,game.name),
+        "genres":[game.sport], "posterShape":shape, "poster":image,
         "description":format!("{} · {state} · {}",game.sport,game.name),
         "behaviorHints":{"isLive":true},
     })

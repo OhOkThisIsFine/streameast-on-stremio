@@ -38,7 +38,7 @@ Append `-DeviceTests` to the serial command to cross-compile and run the Rust se
 
 1. On a phone and TV, open **StreamEast** and check for **Ready on this device**. On TV, use the D-pad and center button to stop and restart the helper.
 2. On phones, choose **Open in Stremio Web** and verify the install prompt shows `http://127.0.0.1:7000/manifest.json`. Check **Browse games** opens the StreamEast catalog. On TV check **Open in Stremio**. Use the same signed-in account on both devices.
-3. Switch to Stremio, browse **Discover → TV channel → StreamEast**, and try **Watch Live** on an authorized broadcast. Verify playback continues with the helper screen in the background.
+3. In the native Stremio app, open **Discover → TV channel → StreamEast**. Check for square cards with readable team names on phones and landscape cards on TV. Open a game and check the title starts with the sport. Try **Watch Live** on an authorized broadcast with the helper in the background.
 4. Return to StreamEast and select **Stop helper** when done. Reopen it after a reboot.
 
 For the combined Windows and Android checks run `pwsh -File scripts/verify.ps1 -Android`.

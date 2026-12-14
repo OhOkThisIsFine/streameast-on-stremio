@@ -60,6 +60,34 @@ pub(crate) fn has_player() -> bool {
     PLAYER.get().is_some()
 }
 
+pub(crate) fn phone_card(sport: &str, status: &str, name: &str) -> Result<Option<String>> {
+    let Some((vm, player)) = PLAYER.get() else {
+        return Ok(None);
+    };
+    let mut env = vm.attach_current_thread()?;
+    env.with_local_frame(4, |env| {
+        let sport = env.new_string(sport)?;
+        let status = env.new_string(status)?;
+        let name = env.new_string(name)?;
+        let image = env
+            .call_method(
+                player,
+                "phoneCard",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[
+                    JValue::Object(&sport),
+                    JValue::Object(&status),
+                    JValue::Object(&name),
+                ],
+            )?
+            .l()?;
+        if image.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(env.get_string(&JString::from(image))?.into()))
+    })
+}
+
 pub(crate) fn poster(sport: &str, status: &str, name: &str) -> Result<Vec<u8>> {
     let (vm, player) = PLAYER.get().context("Android player unavailable")?;
     let mut env = vm.attach_current_thread()?;

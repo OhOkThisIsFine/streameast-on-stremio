@@ -13,6 +13,11 @@ public final class MainActivity extends Activity {
     private TextView status;
     private Intent helper;
 
+    static boolean isTelevision(Context context) {
+        return (context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK)
+                == Configuration.UI_MODE_TYPE_TELEVISION;
+    }
+
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         setContentView(R.layout.main);
@@ -26,9 +31,7 @@ public final class MainActivity extends Activity {
             getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("StreamEast", URL));
             Toast.makeText(this, "Add-on URL copied", Toast.LENGTH_SHORT).show();
         });
-        boolean tv = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK)
-                == Configuration.UI_MODE_TYPE_TELEVISION;
-        if (tv) {
+        if (isTelevision(this)) {
             open.setOnClickListener(v -> launch(URL.replace("http:", "stremio:"), "Install Stremio on your TV"));
         } else {
             // Stremio Mobile upgrades the HTTP manifest to HTTPS during installation.

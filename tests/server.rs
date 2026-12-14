@@ -60,7 +60,7 @@ impl Source for Fixture {
         premium.premium = true;
         let mut games = vec![
             premium,
-            Event::new("/mlb/game-2/", "Upcoming", "Baseball", false),
+            Event::new("/mlb/game-2/", "Aces vs Owls", "Baseball", false),
             Event::new("/ufc/main/", "UFC Fight Night", "UFC", true),
             Event::new("/nba/game-2/", "Heat vs. Knicks", "NBA", true),
         ];
@@ -261,7 +261,8 @@ fn catalog_search_escaped_poster_and_one_live_choice() {
     let catalog = local.json("/catalog/tv/sports/search=blue+jays.json");
     let metas = catalog["metas"].as_array().unwrap();
     assert_eq!(metas.len(), 1);
-    assert_eq!(metas[0]["name"], "LIVE · Blue Jays vs. A & B");
+    assert_eq!(metas[0]["name"], "NBA · Blue Jays vs. A & B");
+    assert_eq!(metas[0]["description"], "NBA · LIVE · Blue Jays vs. A & B");
     let meta = local.json(META);
     assert_eq!(meta["meta"], metas[0]);
     let poster = local.get(
@@ -396,7 +397,7 @@ fn one_named_stream_per_game_even_when_a_league_has_multiple_games() {
             let title = game["name"]
                 .as_str()
                 .unwrap()
-                .strip_prefix("LIVE · ")
+                .strip_prefix(&format!("{sport} · "))
                 .unwrap();
             let response = local.json(&format!("/stream/tv/{id}.json"));
             let streams = response["streams"].as_array().unwrap();
@@ -412,9 +413,15 @@ fn one_named_stream_per_game_even_when_a_league_has_multiple_games() {
 #[test]
 fn upcoming_game_with_a_link_is_not_labeled_live() {
     let local = Local::start();
+    let card = local.json("/meta/tv/streameast:mlb:game-2.json");
+    assert_eq!(card["meta"]["name"], "Baseball · Aces vs Owls");
+    assert_eq!(
+        card["meta"]["description"],
+        "Baseball · Upcoming · Aces vs Owls"
+    );
     let response = local.json("/stream/tv/streameast:mlb:game-2.json");
     assert_eq!(response["streams"][0]["name"], "StreamEast");
-    assert_eq!(response["streams"][0]["description"], "Upcoming");
+    assert_eq!(response["streams"][0]["description"], "Aces vs Owls");
 }
 
 #[test]

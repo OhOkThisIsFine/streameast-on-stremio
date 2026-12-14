@@ -17,6 +17,12 @@ final class Player {
     // Called from the Rust poster route on a worker thread.
     byte[] poster(String label, String title) { return GamePoster.render(label, title); }
 
+    // Mobile can draw a data URI without a separate request for each thumbnail.
+    String phoneCard(String sport, String status, String title) {
+        if (MainActivity.isTelevision(context)) return null;
+        return GamePoster.phoneCard(sport, status, title);
+    }
+
     // Called from Rust workers. The last native owner schedules WebView teardown.
     Session resolve(String library, String config, String origin, String agent, long timeoutMs) {
         Session session = new Session(timeoutMs);
