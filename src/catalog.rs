@@ -225,11 +225,11 @@ mod desktop {
         }
         events.retain(|event| !event.premium);
         events.sort_by(|a, b| {
-            (!a.live, a.start.unwrap_or(0), &a.sport).cmp(&(
-                !b.live,
-                b.start.unwrap_or(0),
-                &b.sport,
-            ))
+            a.sport
+                .cmp(&b.sport)
+                .then_with(|| b.live.cmp(&a.live))
+                .then_with(|| a.start.is_none().cmp(&b.start.is_none()))
+                .then_with(|| a.start.cmp(&b.start))
         });
         Ok((homes, events))
     }
@@ -285,6 +285,28 @@ mod desktop {
             let same_site = Sites::new(&[]);
             assert!(same_site.permits(B, V));
             assert!(!same_site.permits(A, V));
+        }
+
+        #[test]
+        fn group_by_sport_then_live_then_start_with_unknown_times_last() {
+            let mut early = Event::new("/nba/early/", "Early", "NBA", false);
+            early.start = Some(100);
+            let mut late = Event::new("/nba/late/", "Late", "NBA", false);
+            late.start = Some(200);
+            let directory = vec![
+                Event::new("/nfl/live/", "Football", "NFL", true),
+                late,
+                Event::new("/nba/live/", "Basketball", "NBA", true),
+                early,
+            ];
+            let (_, games) = merge(vec![A.into()], directory, "", |_| {
+                Ok((A.into(), card("tbd", "Unknown")))
+            })
+            .unwrap();
+            assert_eq!(
+                games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+                ["Basketball", "Early", "Late", "Unknown", "Football"]
+            );
         }
 
         #[test]

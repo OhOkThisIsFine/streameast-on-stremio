@@ -89,18 +89,31 @@ fn status(event: &Event) -> String {
     if event.live {
         "LIVE".into()
     } else if let Some(stamp) = event.start.and_then(|t| DateTime::from_timestamp(t, 0)) {
-        stamp
-            .with_timezone(&Local)
-            .format("%a %H:%M %Z")
-            .to_string()
+        stamp.with_timezone(&Local).format("%a %H:%M").to_string()
     } else {
         "Upcoming".into()
     }
 }
 
+#[test]
+fn scheduled_title_shows_local_weekday_and_time_without_offset() {
+    use chrono::TimeZone;
+
+    let mut game = Event::new("/nfl/game/", "Bills vs Packers", "NFL", false);
+    game.start = Some(
+        Local
+            .with_ymd_and_hms(2026, 12, 14, 9, 0, 0)
+            .unwrap()
+            .timestamp(),
+    );
+    let card = meta(&game, "http://localhost");
+    assert_eq!(card["name"], "NFL · Mon 09:00 · Bills vs Packers");
+}
+
 fn meta(game: &Event, base: &str) -> Value {
     let id = event_id(game);
     let state = status(game);
+    let title = format!("{} · {state} · {}", game.sport, game.name);
     // Phone cards carry the artwork in the catalog. A rendering failure must
     // not hide a game or block clients that load artwork separately.
     #[cfg(target_os = "android")]
@@ -116,9 +129,9 @@ fn meta(game: &Event, base: &str) -> Value {
         ),
     };
     json!({
-        "id": id, "type":"tv", "name":format!("{} · {}",game.sport,game.name),
+        "id": id, "type":"tv", "name":title,
         "genres":[game.sport], "posterShape":shape, "poster":image,
-        "description":format!("{} · {state} · {}",game.sport,game.name),
+        "description":title,
         "behaviorHints":{"isLive":true},
     })
 }
