@@ -2,6 +2,8 @@
 
 Watch StreamEast in Stremio. The local helper finds streams and switches servers automatically. I am COMPLETELY unaffiliated with StreamEast.
 
+Install the helper on each viewing device for now. We’ll revisit home network sharing if Stremio [relaxes its HTTPS requirement](https://github.com/Stremio/stremio-features/issues/687).
+
 ## Download
 
 | Platform | Download | Instructions |
