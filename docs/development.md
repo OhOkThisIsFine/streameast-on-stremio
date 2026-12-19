@@ -31,7 +31,9 @@ Desktop installers use `StreamEast-<platform>-<arch>` with `x64` or `arm64`. The
 
 Every push to `main`, including a merged pull request, starts [Release installers](https://github.com/OhOkThisIsFine/streameast-on-stremio/actions/workflows/release.yml). The push is the only trigger needed. A local merge reaches GitHub when pushed. Keep every README installer link on its fixed latest-release filename.
 
-The [workflow](../.github/workflows/release.yml) builds Windows, Linux and macOS on native x64 and ARM64 runners in parallel with the universal Android phone and TV package. A push to a `codex/release-check/**` branch tests desktop packaging only, without production access. Hosted Windows runs the suite except the two playback integrations that require the local FFmpeg tools and Stremio DLL. Run the full suite locally before landing. The production job downloads this run's artifacts, checks the x64 ZIP, [signs Android](android.md#release-identity) and verifies both Windows installer versions and all seven download links. Only that job has release write access.
+On both `main` and `codex/release-check/**`, the [workflow](../.github/workflows/release.yml) builds Windows, Linux and macOS on native x64 and ARM64 runners alongside the universal Android phone and TV package. The `android` artifact contains `unsigned.apk`. Release-check runs stop after uploading the build artifacts.
+
+Hosted Windows runs the suite except the two playback integrations that require the local FFmpeg tools and Stremio DLL. Run the full suite locally before landing. Only the production job on `main` has release write access. It downloads this run's artifacts, checks the x64 ZIP, [signs Android](android.md#release-identity) and verifies both Windows installer versions and all seven download links.
 
 ### Versioning
 

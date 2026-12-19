@@ -96,7 +96,6 @@ jobs:
           if-no-files-found: error
 
   android:
-    if: github.ref == 'refs/heads/main'
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
