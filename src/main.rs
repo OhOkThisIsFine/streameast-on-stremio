@@ -10,7 +10,8 @@ fn main() -> Result<()> {
         return upgrade::serve_worker(std::sync::Arc::new(Http::new()?));
     }
     let mut port = 7000;
-    let mut preferred = String::new();
+    let mut allow_fallback = false;
+    let mut mirror = String::new();
     let mut parent_pipe = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -24,8 +25,11 @@ fn main() -> Result<()> {
                 .context("Missing option value")
         };
         match flag {
-            "--port" => port = take_value()?.parse::<u16>().context("Invalid local port")?,
-            "--mirror" => preferred = take_value()?.trim_end_matches('/').to_owned(),
+            "--port" | "--prefer-port" => {
+                port = take_value()?.parse::<u16>().context("Invalid local port")?;
+                allow_fallback = flag == "--prefer-port";
+            }
+            "--mirror" => mirror = take_value()?.trim_end_matches('/').to_owned(),
             "--parent-pipe" if value.is_none() => parent_pipe = true,
             "--version" | "-V" => {
                 println!("streameast {}", env!("CARGO_PKG_VERSION"));
@@ -33,8 +37,9 @@ fn main() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "streameast [--port PORT] [--mirror LISTED_ORIGIN] [--parent-pipe]\n\
+                    "streameast [--port PORT | --prefer-port PORT] [--mirror LISTED_ORIGIN] [--parent-pipe]\n\
                     Use port 0 for a free local port. The default port is 7000.\n\
+                    With --prefer-port the worker uses a free port if the requested port is busy.\n\
                     With --parent-pipe the worker exits when the launching process closes stdin."
                 );
                 return Ok(());
@@ -43,7 +48,7 @@ fn main() -> Result<()> {
         }
     }
 
-    let mut server = Server::bind(port, preferred)?;
+    let mut server = Server::bind_worker(port, allow_fallback, mirror)?;
     if parent_pipe {
         if let Some((root, release)) = upgrade::installed_release(&std::env::current_exe()?) {
             server = server.with_updates(root, release);

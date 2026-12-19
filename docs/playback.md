@@ -18,7 +18,7 @@ On Windows, FFmpeg and FFprobe can compare motion and sound. For a confirmed par
 
 ## Diagnostics
 
-Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helper runs.
+Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helper runs. On macOS, choose **StreamEast → Copy Add-on URL** and replace `manifest.json` with `diagnostics.json` to use the active port.
 
 - On Android, the helper loads the schedule at startup. `games` counts the events in the last successful schedule. `catalogRequests` counts local catalog requests, excluding startup. A zero count after opening Discover means no catalog request reached this helper. Browsing returns the loaded schedule while refreshing it for the next visit.
 

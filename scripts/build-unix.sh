@@ -94,7 +94,7 @@ else
   # Default Mac volumes are case insensitive. Never overwrite the Rust worker.
   launcher=$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")
   if [[ -e "$bin/$launcher" ]]; then echo 'Launcher name collides with a helper' >&2; exit 1; fi
-  swiftc -O -swift-version 5 installer/StreamEast.swift -o "$bin/$launcher"
+  swiftc -O -swift-version 5 installer/MacHelper.swift installer/StreamEast.swift -o "$bin/$launcher"
   cmp "$worker" "$bin/streameast"
   for exe in node streameast "$launcher"; do
     [[ $(lipo -archs "$bin/$exe") == "$(uname -m)" ]]
@@ -112,6 +112,8 @@ else
   trap 'hdiutil detach "$stage/check" && rm -rf "$stage"' EXIT
   codesign --verify --deep --strict "$stage/check/StreamEast.app"
   bin="$stage/check/StreamEast.app/Contents/MacOS"
+  swiftc -swift-version 5 installer/MacHelper.swift tests/MacHelperTests.swift -o "$stage/test-helper"
+  "$stage/test-helper" "$bin/streameast"
 fi
 "$bin/node" tests/package.cjs "$version" "$arch"
 shasum -a 256 "$package"

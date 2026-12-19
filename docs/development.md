@@ -21,7 +21,9 @@ The suite checks the Android ARM64 core library, tests playback with generated m
 
 Run `bash scripts/build-unix.sh` at the repository root on the target OS and architecture with stable Rust, curl, tar and shasum installed. Linux needs a C toolchain and dpkg-deb. macOS needs Xcode command line tools. The script builds the standalone Rust server and bundles the matching SHA-256-pinned Node runtime and license. FFmpeg and FFprobe are optional for overlap processing. The Stremio tray integration and live executable handoff remain Windows-specific.
 
-Outputs land in `target/installer`. Linux uses a Debian package with XDG login startup. macOS uses a menu bar app that owns the server through its parent pipe. Quitting closes the pipe. Mac downloads are ad hoc signed previews without Apple notarization. The native jobs extract or mount the final package and exercise its loopback manifest using the bundled runtime with no system tools on the worker's PATH.
+Outputs land in `target/installer`. Linux uses a Debian package with XDG login startup. Mac downloads are ad hoc signed previews without Apple notarization. The native jobs extract or mount the final package and exercise its loopback manifest using the bundled runtime with no system tools on the worker's PATH.
+
+The Mac menu bar app owns the worker through its parent pipe. Quitting closes the pipe. It passes `--prefer-port` with the last working port, initially 7000, to preserve the URL installed in Stremio. Only an address-in-use error triggers an OS-assigned port. The menu uses the worker’s `PORT` reply for both actions. The Mac package test checks fallback and reuse with the mounted worker.
 
 ## Release
 

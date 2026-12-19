@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::{
     collections::HashSet,
     io::{BufRead, BufReader},
+    net::{Ipv4Addr, TcpListener},
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -545,10 +546,9 @@ fn native_hls_keeps_playing_across_catalog_changes() {
     assert!(!report.to_string().contains("private="));
 }
 
-#[test]
-fn supervised_worker_reports_port_and_stops_on_pipe_close() {
+fn supervised_worker(option: &str, requested: u16) -> u16 {
     let mut worker = Command::new(env!("CARGO_BIN_EXE_streameast"))
-        .args(["--port", "0", "--parent-pipe"])
+        .args([option, &requested.to_string(), "--parent-pipe"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -571,4 +571,29 @@ fn supervised_worker_reports_port_and_stops_on_pipe_close() {
     assert_eq!(response.status(), 200);
     drop(worker.stdin.take());
     assert!(worker.wait().unwrap().success());
+    port
+}
+
+#[test]
+fn supervised_worker_reports_port_and_stops_on_pipe_close() {
+    supervised_worker("--port", 0);
+}
+
+#[test]
+fn supervised_worker_falls_back_only_for_a_busy_preferred_port() {
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let strict = Command::new(env!("CARGO_BIN_EXE_streameast"))
+        .args(["--port", &port.to_string(), "--parent-pipe"])
+        .output()
+        .unwrap();
+    assert!(!strict.status.success());
+    assert!(
+        String::from_utf8_lossy(&strict.stderr)
+            .contains(&format!("Could not bind local Stremio port {port}"))
+    );
+
+    assert_ne!(supervised_worker("--prefer-port", port), port);
+    drop(occupied);
+    assert_eq!(supervised_worker("--prefer-port", port), port);
 }

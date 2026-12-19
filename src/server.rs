@@ -17,8 +17,8 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    io::Cursor,
-    net::Ipv4Addr,
+    io::{Cursor, ErrorKind},
+    net::{Ipv4Addr, TcpListener},
     path::PathBuf,
     sync::{
         Arc, Condvar, LazyLock, Mutex,
@@ -649,7 +649,16 @@ pub struct Server {
 
 impl Server {
     pub fn bind(port: u16, preferred: String) -> Result<Self> {
-        Self::with_source(port, Arc::new(Directory(preferred)), Arc::new(Http::new()?))
+        Self::bind_worker(port, false, preferred)
+    }
+
+    pub fn bind_worker(port: u16, allow_fallback: bool, mirror: String) -> Result<Self> {
+        Self::listen(
+            port,
+            allow_fallback,
+            Arc::new(Directory(mirror)),
+            Arc::new(Http::new()?),
+        )
     }
 
     pub fn with_source(
@@ -657,13 +666,28 @@ impl Server {
         source: Arc<dyn Source>,
         loader: Arc<dyn Loader>,
     ) -> Result<Self> {
-        let listener = tiny_http::Server::http((Ipv4Addr::LOCALHOST, port))
-            .map_err(|e| anyhow!("Could not bind local Stremio port {port}: {e}"))?;
-        let port = listener
-            .server_addr()
-            .to_ip()
-            .context("Expected local TCP listener")?
-            .port();
+        Self::listen(port, false, source, loader)
+    }
+
+    fn listen(
+        port: u16,
+        allow_fallback: bool,
+        source: Arc<dyn Source>,
+        loader: Arc<dyn Loader>,
+    ) -> Result<Self> {
+        let bind = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+        let socket = match bind(port) {
+            Err(e) if allow_fallback && port != 0 && e.kind() == ErrorKind::AddrInUse => bind(0)
+                .with_context(|| {
+                    format!("Local port {port} is busy and no alternative could be bound")
+                })?,
+            result => {
+                result.with_context(|| format!("Could not bind local Stremio port {port}"))?
+            }
+        };
+        let port = socket.local_addr()?.port();
+        let listener = tiny_http::Server::from_listener(socket, None)
+            .map_err(|e| anyhow!("Could not start local Stremio server on port {port}: {e}"))?;
         let app = App {
             installed: None,
             source,

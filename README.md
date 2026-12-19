@@ -48,6 +48,8 @@ Reopen **StreamEast** after restarting your device.
 3. In the menu bar, select **StreamEast → Open in Stremio**, then **Install**.
 4. Open **Discover → TV → StreamEast**, choose a game and select **Watch Live**.
 
+You can leave **AirPlay Receiver** on. If another app is using the usual address, StreamEast picks a free one and remembers it. When prompted, choose **Open in Stremio → Install** once to save the new address.
+
 To start **StreamEast** automatically, add it to **Login Items**.
 
 ## Windows updates and removal
