@@ -96,16 +96,26 @@ impl View {
             available += segments[segments.len() - 3].duration;
         }
         if self.held_back > 0.0 {
-            let line = format!("{}\n", self.edge().name);
-            if let Some(i) = self.body.find(&line) {
-                self.body.truncate(i + line.len());
+            // A URL can occur more than once when the origin omits media sequences.
+            let mut remaining = segments.len();
+            let mut end = 0;
+            for line in self.body.split_inclusive('\n') {
+                end += line.len();
+                if !line.starts_with('#') {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
             }
+            self.body.truncate(end);
             self.filter_links();
         }
         self
     }
     pub fn stabilize(&mut self, prev: &View) {
-        // The same URL can gain a moving program-date tag, with observed 1ms rounding.
+        // Signed URLs and the position of program-date tags can both change on a slide.
+        // Match on sequence, duration, continuity and clock, with observed 1ms rounding.
         for s in &mut self.window.segments {
             let Some(old) = prev
                 .window
@@ -118,13 +128,16 @@ impl View {
             if old.name == s.name
                 || old.duration != s.duration
                 || old.discontinuity != s.discontinuity
-                || self.links[&s.name] != prev.links[&old.name]
             {
                 continue;
             }
-            if let (Some(a), Some(b)) = (s.clock, old.clock)
-                && ((a * 1000.0).round() - (b * 1000.0).round()).abs() <= 1.0
-            {
+            let same_time = match (s.clock, old.clock) {
+                (Some(a), Some(b)) => ((a * 1000.0).round() - (b * 1000.0).round()).abs() <= 1.0,
+                // An older checkpoint may hash the original EXTINF spelling.
+                (None, None) => self.links[&s.name] == prev.links[&old.name],
+                _ => false,
+            };
+            if same_time {
                 self.body = self.body.replace(&s.name, &old.name);
                 let url = self.links.remove(&s.name).unwrap();
                 s.name = old.name.clone();
@@ -157,5 +170,75 @@ impl View {
             first.name = name;
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handoff::Switch;
+
+    fn view(raw: &str) -> View {
+        let (body, links) =
+            media::playlist(raw.as_bytes(), "https://hs.embedse.com/", "0").unwrap();
+        let window = timeline::parse(&body).unwrap().unwrap();
+        View {
+            body,
+            links,
+            window,
+            held_back: 0.0,
+        }
+    }
+
+    #[test]
+    fn startup_retains_all_occurrences_before_the_reserve() {
+        let v = view(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n\
+            #EXTINF:4,\nc.ts\n#EXTINF:4,\na.ts\n#EXTINF:4,\nd.ts\n",
+        )
+        .startup();
+        assert_eq!(v.window.duration(), 16.0);
+        assert_eq!(timeline::parse(&v.body).unwrap().unwrap(), v.window);
+        assert_eq!(v.links.len(), 3);
+    }
+
+    #[test]
+    fn clockless_refresh_preserves_a_pre_normalization_checkpoint() {
+        let raw = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:4.000,\na.ts\n";
+        let mut old = view(raw);
+        let name = old.edge().name.clone();
+        let legacy = format!("{:x}.ts", Sha256::digest(b"0:42::#EXTINF:4.000,"));
+        assert_ne!(legacy, name);
+        old.body = old.body.replace(&name, &legacy);
+        old.window.segments[0].name = legacy.clone();
+        let url = old.links.remove(&name).unwrap();
+        old.links.insert(legacy, url);
+        let mut switch = Switch::new(None, &old.window, Some(old.edge()), true).unwrap();
+        let mut next = view(raw);
+        next.stabilize(&old);
+        assert_eq!(next.window, old.window);
+        assert!(switch.rewrite(&next.body).is_ok());
+    }
+
+    #[test]
+    fn rotating_signed_urls_keep_the_same_time_and_cut() {
+        let page = |n, time, token| {
+            view(&format!(
+                "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{n}\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:{time}Z\n\
+            #EXTINF:4,\n{n}.ts?sig={token}\n#EXTINF:4,\n{}.ts?sig={token}\n",
+                n + 1
+            ))
+        };
+        let old = page(100, "00", "old");
+        let mut switch = Switch::new(None, &old.window, Some(old.edge()), true).unwrap();
+        let mut next = page(101, "04", "new");
+        next.stabilize(&old);
+        assert_eq!(next.window.segments[0], *old.edge());
+        assert!(next.links[&old.edge().name].ends_with("101.ts?sig=new"));
+        assert!(switch.rewrite(&next.body).is_ok());
+
+        let mut shifted = page(101, "05", "other");
+        shifted.stabilize(&next);
+        assert!(switch.rewrite(&shifted.body).is_err());
     }
 }

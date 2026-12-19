@@ -4,7 +4,7 @@ For Android phones and Android TV, use the [Android build and device loop](andro
 
 ## Windows build
 
-For the full local suite, use Windows x64, stable Rust with MSVC and the Windows SDK, Git, PowerShell 7, Stremio Desktop, FFmpeg with libx264 and FFprobe. From the checkout root, run
+For the full local suite, use Windows x64, stable Rust with MSVC and the Windows SDK, Git, PowerShell 7.4 or newer, Stremio Desktop, FFmpeg with libx264 and FFprobe. From the checkout root, run
 
 ```powershell
 rustup target add aarch64-linux-android
@@ -13,7 +13,7 @@ pwsh -File scripts/verify.ps1
 
 On Windows ARM64 use native ARM64 Rust and MSVC with `pwsh -File scripts/verify.ps1 -Hosted` after installing the Android check target. This runs the same checks as the ARM64 runner. Setup checks the machine type of both Rust executables and Node so x64 emulation cannot hide a mixed package.
 
-The first build fetches pinned [Node.js](https://nodejs.org/dist/v26.15.0/) and [Inno Setup](https://www.nuget.org/packages/Tools.InnoSetup/6.7.3) archives into `target/setup-deps` and verifies their SHA-256 hashes. Only the Node executable and its license ship alongside the Rust binaries.
+The Windows build stages the worker and launcher reported by Cargo in `target/windows-payload` for path checks and packaging. The first build fetches pinned [Node.js](https://nodejs.org/dist/v26.15.0/) and [Inno Setup](https://www.nuget.org/packages/Tools.InnoSetup/6.7.3) archives into `target/setup-deps` and verifies their SHA-256 hashes. Only the Node executable and its license ship alongside the Rust binaries.
 
 The suite checks the Android ARM64 core library, tests playback with generated media and Stremio’s player, and installs a fixture in a temporary folder with disposable shortcuts. Add `-Android` to build and check the universal APK too.
 
@@ -37,7 +37,7 @@ Hosted Windows runs the suite except the two playback integrations that require 
 
 ### Versioning
 
-`Cargo.toml` and `Cargo.lock` set the starting version for a series. [release-version.ps1](../scripts/release-version.ps1) adds the first-parent commit count since the version change to the patch number. For example, merging a topic with multiple commits as one merge commit advances 2.4.0 to 2.4.1. A fast-forward across several commits can skip numbers. Set a higher minor or major version in both files to start another series.
+`Cargo.toml` and `Cargo.lock` set the starting version for a series. [release-version.ps1](../scripts/release-version.ps1) adds the number of commits reachable since the version change to the patch number. For example, merging two new topic commits with a merge commit advances 2.4.0 to 2.4.3. Counting both parents keeps versions increasing even if main fast-forwards to a merge made on the topic. Set a higher minor or major version in both files to start another series.
 
 Only disposable runner checkouts are stamped. No bot commit is pushed. Local builds use the source version. A full checkout and forward-only main history keep versions reproducible. Run `pwsh -File scripts/release-version.ps1` to preview a committed revision's tag number.
 

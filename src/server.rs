@@ -21,7 +21,7 @@ use std::{
     net::{Ipv4Addr, TcpListener},
     path::PathBuf,
     sync::{
-        Arc, Condvar, LazyLock, Mutex,
+        Arc, Condvar, LazyLock, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -182,6 +182,19 @@ fn poster_format() -> &'static str {
     "svg"
 }
 
+#[test]
+fn long_poster_title_keeps_a_legible_escaped_prefix() {
+    let game = Event::new(
+        "/nba/game/",
+        &format!("A & {}", "é".repeat(521)),
+        "NBA",
+        true,
+    );
+    let poster = poster(&game, 0);
+    assert!(poster.contains(r#"font-size="20">A &amp; é"#));
+    assert!(poster.contains("…</text>"));
+}
+
 fn poster(event: &Event, now: i64) -> String {
     static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i) - | vs\.? ").unwrap());
     let title: String = SEPARATOR
@@ -189,11 +202,25 @@ fn poster(event: &Event, now: i64) -> String {
         .enumerate()
         .filter(|(_, part)| !part.is_empty())
         .map(|(i, part)| {
+            // Keep long labels at least as readable as the status line.
+            const STATUS_SIZE: usize = 20;
+            const WIDTH: usize = 520;
+            let count = part.chars().count();
+            let text = if count > WIDTH / STATUS_SIZE {
+                format!(
+                    "{}…",
+                    part.chars()
+                        .take(WIDTH / STATUS_SIZE - 1)
+                        .collect::<String>()
+                )
+            } else {
+                part.to_owned()
+            };
             format!(
                 r#"<text x="24" y="{}" font-size="{}">{}</text>"#,
                 158 + i * 43,
-                32.min(520 / part.chars().count()),
-                encode_text(part)
+                (WIDTH / count).clamp(STATUS_SIZE, 32),
+                encode_text(&text)
             )
         })
         .collect();
@@ -212,12 +239,20 @@ fn poster(event: &Event, now: i64) -> String {
 struct Channel {
     key: String,
     generation: u64,
+    // Only HTTP consumers hold a Channel. Discovery must not keep an otherwise
+    // unused channel alive after publishing its result.
+    lookup: Arc<Lookup>,
+}
+
+#[derive(Default)]
+struct Lookup {
     state: Mutex<Discovery>,
     changed: Condvar,
 }
 
 #[derive(Default)]
 struct Discovery {
+    pending: Option<(Vec<String>, Event)>,
     engine: Option<Arc<Playback>>,
     requested: bool,
     complete: bool,
@@ -227,12 +262,19 @@ struct Discovery {
 }
 
 impl Channel {
-    fn stream(&self, base: &str, game: &Event) -> Result<Value> {
+    fn stream(&self, app: &Arc<App>, game: &Event) -> Result<Value> {
         // The local URL already exists. Only upcoming events need a confirmed
         // link before offering a selection.
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lookup.state.lock().unwrap();
         if !game.live {
-            state = self.changed.wait_while(state, |s| !s.complete).unwrap();
+            // A concurrent schedule update may have changed a deferred live
+            // event to upcoming. Never wait on a lookup that has not started.
+            self.lookup.start(app, &mut state)?;
+            state = self
+                .lookup
+                .changed
+                .wait_while(state, |s| !s.complete)
+                .unwrap();
             anyhow::ensure!(!state.failed, "Source lookup failed");
         }
         if state.complete && state.engine.is_none() {
@@ -241,7 +283,7 @@ impl Channel {
         Ok(json!([{
             "name": if game.live { "Watch Live" } else { "StreamEast" },
             "description": game.name,
-            "url": format!("{base}/live/{}/index.m3u8", self.key),
+            "url": format!("{}/live/{}/index.m3u8", app.base, self.key),
             "behaviorHints": {"notWebReady": true}
         }]))
     }
@@ -251,11 +293,14 @@ impl Channel {
     }
 
     fn engine(&self) -> Option<Arc<Playback>> {
-        self.state.lock().unwrap().engine.clone()
+        self.lookup.state.lock().unwrap().engine.clone()
     }
 
     fn reusable(self: &Arc<Self>, generation: u64, retry_empty: bool) -> bool {
-        let s = self.state.lock().unwrap();
+        let s = self.lookup.state.lock().unwrap();
+        if s.pending.is_some() {
+            return self.generation == generation || Arc::strong_count(self) > 1;
+        }
         if !s.complete {
             return true;
         }
@@ -269,10 +314,30 @@ impl Channel {
         drop(s);
         prepared || self.in_use()
     }
+}
 
-    fn playlist(&self) -> Result<String> {
+impl Lookup {
+    fn start(self: &Arc<Self>, app: &Arc<App>, s: &mut Discovery) -> Result<()> {
+        if let Some((mirrors, game)) = s.pending.take() {
+            let work = self.clone();
+            let app = app.clone();
+            if let Err(error) = thread::Builder::new()
+                .name("game-discovery".into())
+                .spawn(move || work.discover(&app, &mirrors, &game))
+            {
+                s.failed = true;
+                s.complete = true;
+                self.changed.notify_all();
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn playlist(self: &Arc<Self>, app: &Arc<App>) -> Result<String> {
         let (engine, early) = {
             let mut s = self.state.lock().unwrap();
+            self.start(app, &mut s)?;
             s.requested = true;
             // Only the player waits. The condition variable releases the lock
             // so discovery can publish its first result or signal failure.
@@ -353,6 +418,7 @@ struct App {
     catalog: Mutex<Catalog>,
     refresh_gate: Mutex<()>,
     background_catalog: bool,
+    lazy_live_sources: bool,
     base: String,
     port: u16,
 }
@@ -392,11 +458,11 @@ impl App {
         if !force && generation != 0 {
             return Ok(());
         }
-        let _leader = self.refresh_gate.lock().unwrap();
+        let leader = self.refresh_gate.lock().unwrap();
         if self.catalog.lock().unwrap().generation != generation {
             return Ok(());
         }
-        self.load_catalog()
+        self.load_catalog(leader)
     }
 
     // Only the refresh leader visits mirrors. Keep the last successful schedule
@@ -406,14 +472,14 @@ impl App {
         thread::Builder::new()
             .name("schedule".into())
             .spawn(move || {
-                if let Ok(_leader) = app.refresh_gate.try_lock() {
-                    let _ = app.load_catalog();
+                if let Ok(leader) = app.refresh_gate.try_lock() {
+                    let _ = app.load_catalog(leader);
                 }
             })?;
         Ok(())
     }
 
-    fn load_catalog(&self) -> Result<()> {
+    fn load_catalog(&self, leader: MutexGuard<'_, ()>) -> Result<()> {
         let (mirrors, games) = self.source.discover()?;
         let ids: HashSet<_> = games.iter().map(event_id).collect();
         let mut catalog = self.catalog.lock().unwrap();
@@ -423,6 +489,8 @@ impl App {
             .retain(|id, ch| ids.contains(id) || ch.in_use());
         catalog.mirrors = mirrors;
         catalog.games = games;
+        // Anyone who sees this generation can start the next refresh.
+        drop(leader);
         Ok(())
     }
 
@@ -449,26 +517,24 @@ impl App {
         let key = previous
             .map(|c| c.key.clone())
             .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
+        let lookup = Arc::new(Lookup::default());
+        {
+            let mut s = lookup.state.lock().unwrap();
+            s.pending = Some((catalog.mirrors.clone(), game.clone()));
+            if !self.lazy_live_sources || !game.live {
+                lookup.start(self, &mut s)?;
+            }
+        }
         let channel = Arc::new(Channel {
             key,
             generation: catalog.generation,
-            state: Mutex::default(),
-            changed: Condvar::new(),
+            lookup,
         });
-        let app = self.clone();
-        let work = channel.clone();
-        let game = game.clone();
-        let mirrors = catalog.mirrors.clone();
-        thread::Builder::new()
-            .name("game-discovery".into())
-            .spawn(move || {
-                work.discover(&app, &mirrors, &game);
-            })?;
         catalog.channels.insert(id, channel.clone());
         Ok(channel)
     }
 
-    fn route(self: &Arc<Self>, path: &str) -> Result<Option<Reply>> {
+    fn route(self: &Arc<Self>, path: &str, head: bool) -> Result<Option<Reply>> {
         static SPORTS: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"^/catalog/tv/sports(?:/([^/]+))?\.json$").unwrap());
         static LIVE: LazyLock<Regex> = LazyLock::new(|| {
@@ -486,7 +552,7 @@ impl App {
                 .collect();
             let catalog = self.catalog.lock().unwrap();
             let lookups: Vec<_> = catalog.channels.values().map(|c| {
-                let s = c.state.lock().unwrap();
+                let s = c.lookup.state.lock().unwrap();
                 json!({"firstSourceSeconds":s.first,"allSourcesSeconds":s.total,"complete":s.complete,
                     "waitingForSource":s.requested && s.engine.is_none() && !s.complete})
             }).collect();
@@ -509,11 +575,19 @@ impl App {
                 return Ok(None);
             };
             let reply = match &m[2] {
-                "index.m3u8" => body("application/vnd.apple.mpegurl", channel.playlist()?),
-                name => body(
-                    "video/mp2t",
-                    channel.engine().context("Missing source")?.segment(name)?,
+                "index.m3u8" => body(
+                    "application/vnd.apple.mpegurl",
+                    channel.lookup.playlist(self)?,
                 ),
+                name => {
+                    let engine = channel.engine().context("Missing source")?;
+                    let data = if head {
+                        engine.segment_head(name)?
+                    } else {
+                        engine.segment(name)?
+                    };
+                    body("video/mp2t", data)
+                }
             };
             return Ok(Some(reply));
         }
@@ -605,7 +679,7 @@ impl App {
             _ => {
                 let streams = match event {
                     Some(game) if !game.premium => {
-                        self.prepare(&game, !game.live)?.stream(&self.base, &game)?
+                        self.prepare(&game, !game.live)?.stream(self, &game)?
                     }
                     _ => json!([]),
                 };
@@ -617,7 +691,8 @@ impl App {
     fn handle(self: &Arc<Self>, request: Request, wake: &mpsc::SyncSender<()>) {
         let path = request.url().split('?').next().unwrap_or_default();
         let mut response = match request.method() {
-            Method::Get | Method::Head => match self.route(path) {
+            Method::Get | Method::Head => match self.route(path, request.method() == &Method::Head)
+            {
                 Ok(Some(response)) => response,
                 Ok(None) => json(json!({"error":"Not found"})).with_status_code(404),
                 Err(_) => json(json!({"error":"Source unavailable"})).with_status_code(502),
@@ -697,6 +772,7 @@ impl Server {
             catalog: Mutex::default(),
             refresh_gate: Mutex::default(),
             background_catalog: false,
+            lazy_live_sources: false,
         };
         Ok(Self {
             listener: Arc::new(listener),
@@ -709,6 +785,15 @@ impl Server {
         Arc::get_mut(&mut self.app)
             .expect("configure before sharing")
             .background_catalog = true;
+        self
+    }
+
+    // Android readers retain a WebView. Browsing a live card only needs the
+    // local URL, so wait until a player actually asks for its playlist.
+    pub fn with_lazy_live_sources(mut self) -> Self {
+        Arc::get_mut(&mut self.app)
+            .expect("configure before sharing")
+            .lazy_live_sources = true;
         self
     }
 

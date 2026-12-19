@@ -25,6 +25,7 @@ pub(super) const STATUS: u8 = 4;
 pub(super) const ACTIVE: u8 = 5;
 pub(super) const EXPIRE: u8 = 6;
 pub(super) const EXPORT: u8 = 7;
+pub(super) const SEGMENT_HEAD: u8 = 8;
 
 fn send(mut out: impl Write, id: u64, op: u8, data: &[u8]) -> Result<()> {
     out.write_all(&id.to_le_bytes())?;
@@ -54,6 +55,8 @@ fn execute(engine: &Arc<Engine>, op: u8, data: &[u8]) -> Result<Bytes> {
     Ok(match op {
         PLAYLIST => engine.playlist()?.into(),
         SEGMENT => engine.segment(std::str::from_utf8(data)?)?,
+        SEGMENT_HEAD if data.is_empty() => Bytes::new(),
+        SEGMENT_HEAD => engine.segment_head(std::str::from_utf8(data)?)?,
         STATUS => serde_json::to_vec(&engine.status())?.into(),
         ACTIVE => Bytes::from_static(if engine.active() { b"1" } else { b"0" }),
         EXPIRE => {
@@ -91,7 +94,7 @@ pub fn serve_worker(loader: Arc<dyn Loader>) -> Result<()> {
             };
             let _ = send(io::stdout().lock(), id, code, &bytes);
         };
-        if matches!(op, PLAYLIST | SEGMENT) {
+        if matches!(op, PLAYLIST | SEGMENT | SEGMENT_HEAD) {
             thread::Builder::new().spawn(reply)?;
         } else {
             reply();
@@ -137,6 +140,12 @@ impl Remote {
                     id == 0 && result == OK && !version.is_empty(),
                     "Restore failed"
                 );
+                // Older workers can restore this snapshot but cannot answer
+                // HEAD without crediting playback. Keep this session here if
+                // the replacement does not support non-delivering reads.
+                send(&mut input, 0, SEGMENT_HEAD, &[])?;
+                let (id, result, _) = receive(&mut output)?;
+                ensure!(id == 0 && result == OK, "Missing segment HEAD support");
                 Ok((input, output, String::from_utf8(version)?))
             };
             let _ = tx.send(initialize());

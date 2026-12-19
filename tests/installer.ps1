@@ -12,14 +12,16 @@ function Get-FixtureHash([string]$Path) {
     return (Get-FileHash -LiteralPath $Path).Hash.ToLowerInvariant()
 }
 
-function Invoke-FixtureSetup([string]$File) {
+function Invoke-FixtureSetup([string]$File, [switch]$ExpectFailure) {
     $process = Start-Process -FilePath $File -WorkingDirectory $fixture -WindowStyle Hidden -Wait -PassThru `
         -ArgumentList '/TESTONLY', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
-    if ($process.ExitCode) { throw "$(Split-Path $File -Leaf) exited with $($process.ExitCode)" }
+    if (($process.ExitCode -ne 0) -ne $ExpectFailure.IsPresent) {
+        throw "$(Split-Path $File -Leaf) unexpectedly exited with $($process.ExitCode)"
+    }
 }
 
-$worker = Get-FixtureHash "$target/release/streameast.exe"
-$launcher = Get-FixtureHash "$target/release/streameast-launcher.exe"
+$worker = Get-FixtureHash "$target/windows-payload/streameast.exe"
+$launcher = Get-FixtureHash "$target/windows-payload/streameast-launcher.exe"
 $release = Join-Path $app "releases\$worker"
 $launcherPath = Join-Path $app "streameast-launcher-$launcher.exe"
 $shell = New-Object -ComObject WScript.Shell
@@ -40,7 +42,13 @@ try {
 
     foreach ($pass in 'Install', 'Update', 'Reinstall') {
         if ($pass -eq 'Update') {
-            $old = '0' * 64
+            # Simulate a different, intact previous worker with a harmless trailer.
+            $candidate = "$app/old.exe"
+            Copy-Item -LiteralPath "$release/streameast.exe" -Destination $candidate
+            [IO.File]::AppendAllText($candidate, 'old')
+            $old = Get-FixtureHash $candidate
+            $previous = [IO.Directory]::CreateDirectory("$app/releases/$old").FullName
+            Move-Item -LiteralPath $candidate -Destination "$previous/streameast.exe"
             [IO.File]::WriteAllText("$app/current.txt", $old)
         }
         if ($pass -eq 'Reinstall') { New-Item -ItemType File -Path "$sandbox/decline.txt" | Out-Null }
@@ -83,6 +91,33 @@ try {
         Write-Output "$pass passed with all bundled files and three shortcuts."
     }
 
+    # Fail first at staging, then at replacement. Only previous.txt is usable.
+    foreach ($bad in '../not-a-release', ('0' * 64)) {
+        [IO.File]::WriteAllText("$app/current.txt", $bad)
+        if ($bad -eq '../not-a-release') {
+            $blocker = [IO.Directory]::CreateDirectory("$app/current.txt.new")
+            try { Invoke-FixtureSetup $setup -ExpectFailure } finally { $blocker.Delete() }
+        } else {
+            $lock = [IO.File]::Open("$app/current.txt", 'Open', 'Read', 'Read')
+            try { Invoke-FixtureSetup $setup -ExpectFailure } finally { $lock.Dispose() }
+        }
+        if ([IO.File]::ReadAllText("$app/current.txt") -cne $bad -or
+            [IO.File]::ReadAllText("$app/previous.txt") -cne $old -or
+            (Get-FixtureHash "$previous/streameast.exe") -ne $old) { throw 'Failed repair lost the fallback.' }
+    }
+    Write-Output 'Failed staging and replacement preserved the working fallback.'
+
+    # A new unquoted registration supersedes the deleted default installation.
+    $moved = Join-Path $sandbox 'Moved\stremio-shell-ng.exe'
+    New-Item -ItemType Directory -Path "$sandbox/Moved" | Out-Null
+    Move-Item -LiteralPath $player -Destination $moved
+    Invoke-FixtureSetup $setup
+    if ([IO.File]::ReadAllText("$app/previous.txt") -cne $old -or
+        [IO.File]::ReadAllText("$app/current.txt") -cne $worker) { throw 'Incorrect repair selection.' }
+    if ($shell.CreateShortcut("$sandbox/StartMenu/Stremio.lnk").Arguments -ne ('"' + $moved + '"')) {
+        throw 'Setup did not follow the moved player.'
+    }
+
     # Uninstall must respect a shortcut that the user has since replaced.
     $desktop = Join-Path $sandbox 'Desktop\Stremio.lnk'
     $link = $shell.CreateShortcut($desktop)
@@ -91,8 +126,10 @@ try {
     $link.Save()
     $originals.Desktop = Get-FixtureHash $desktop
     Invoke-FixtureSetup (Join-Path $app 'unins000.exe')
-    foreach ($place in $originals.Keys) {
-        if ((Get-FixtureHash "$sandbox/$place/Stremio.lnk") -ne $originals[$place]) {
+    if ((Get-FixtureHash $desktop) -ne $originals.Desktop) { throw 'Uninstall replaced a user shortcut.' }
+    foreach ($place in 'Taskbar', 'StartMenu') {
+        $restored = $shell.CreateShortcut("$sandbox/$place/Stremio.lnk")
+        if ($restored.TargetPath -ne $moved -or $restored.Arguments -or $restored.Description -ne "Original $place") {
             throw "Unexpected $place shortcut after uninstall."
         }
     }

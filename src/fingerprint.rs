@@ -206,8 +206,10 @@ pub(crate) mod decoder {
             ],
             data,
         )?;
-        let frames = (output.stdout.len() / PIXELS).min(output.stderr.len() / (2 * HOP));
-        let picture = &output.stdout[..frames * PIXELS];
+        // Keep the actual video tail even when the audio track ends first.
+        // Only complete bins shared with the picture participate in audio comparisons.
+        let picture = &output.stdout;
+        let frames = (picture.len() / PIXELS).min(output.stderr.len() / (2 * HOP));
         let motion = picture
             .iter()
             .zip(picture.iter().skip(PIXELS))
@@ -241,7 +243,8 @@ pub(crate) mod decoder {
     // The one-second boundary fixture measures 0.998 motion and 0.984 PCM
     // correlation. The ten audio energy bins alone only reached 0.933.
     fn overlap(a: &Signals, b: &Signals) -> Option<f64> {
-        let limit = a.pcm.len().min(b.pcm.len()) / HOP;
+        let outgoing = a.motion.len() / PIXELS + 1;
+        let limit = outgoing.min(b.motion.len() / PIXELS + 1);
         let mut found = None;
         for frames in HZ..=limit {
             let pixels = (frames - 1) * PIXELS;
@@ -250,8 +253,16 @@ pub(crate) mod decoder {
             if !active(x) || !active(y) || !correlated(x, y) {
                 continue;
             }
-            let samples = frames * HOP;
-            let u = &a.pcm[a.pcm.len() - samples..];
+            // Anchor both comparisons to the video cut. A shorter audio
+            // track can confirm the overlap but must not shorten the edit.
+            let Some(audio) = a.pcm.get((outgoing - frames) * HOP..) else {
+                continue;
+            };
+            let samples = audio.len().min(b.pcm.len());
+            if samples < HZ * HOP {
+                continue;
+            }
+            let u = &audio[..samples];
             let v = &b.pcm[..samples];
             if !same_waveform(u, v) {
                 continue;
@@ -288,7 +299,7 @@ pub(crate) mod decoder {
         };
         let repeated = Signals {
             pcm: cycle(HOP).repeat(3),
-            motion: cycle(PIXELS).repeat(3),
+            motion: cycle(PIXELS).repeat(3)[..(3 * HZ - 1) * PIXELS].to_vec(),
         };
         assert_eq!(overlap(&repeated, &repeated), None);
     }

@@ -41,10 +41,8 @@ function Get-Release {
     return $release
 }
 
-$latest = gh release view --repo $repo --json tagName --jq .tagName
-$promote = [version]$version -gt [version]$latest.TrimStart('v')
-$existing = gh api --paginate "repos/$repo/releases" --jq '.[].tag_name'
-if ($existing -notcontains $tag) {
+$state = & "$PSScriptRoot/release-state.ps1" -Repo $repo -Version $version
+if ($state.Tags -notcontains $tag) {
     if (git tag --list $tag) { throw "Refusing to reuse tag $tag." }
     $notes = $downloads.Replace("$links/latest/download/", "$links/download/$tag/").
         Replace('](#', "](https://github.com/$repo/blob/$tag/README.md#")
@@ -63,12 +61,12 @@ if ($release.isDraft) {
         if ($asset.digest -ne "sha256:$($hashes[$file])") { throw "GitHub digest mismatch for $file" }
     }
     # Retrying an older workflow must never roll latest back.
-    $makeLatest = $promote.ToString().ToLowerInvariant()
+    $makeLatest = $state.Promote.ToString().ToLowerInvariant()
     gh release edit $tag --repo $repo --draft=false "--latest=$makeLatest"
 }
 if ((gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha) -ne $head) { throw 'Published tag mismatch.' }
 $now = gh release view --repo $repo --json tagName --jq .tagName
-$expected = if ($promote) { $tag } else { $latest }
+$expected = if ($state.Promote) { $tag } else { $state.Latest }
 if ($now -ne $expected) { throw 'Unexpected latest release.' }
 
 # A rerun may produce different binary timestamps. Never overwrite a public release.
@@ -79,7 +77,7 @@ foreach ($file in $names) {
     $asset = $release.assets | Where-Object name -eq $file
     $check = "$stage/download-$file"
     curl.exe --disable --fail --silent --show-error --location "$base/$file" --output $check
-    $digest = (Get-FileHash $check).Hash.ToLowerInvariant()
+    $digest = (Get-FileHash -LiteralPath $check).Hash.ToLowerInvariant()
     if ($asset.digest -ne "sha256:$digest") { throw "Public download mismatch for $file" }
     Write-Host "$base/$file verified SHA-256 $digest"
 }

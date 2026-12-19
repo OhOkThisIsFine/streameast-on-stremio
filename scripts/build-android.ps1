@@ -47,6 +47,7 @@ if (!$env:JAVA_HOME) {
 }
 $jdk = "$env:JAVA_HOME/bin"
 if (!(Test-Path "$jdk/javac.exe")) { throw 'Set JAVA_HOME to a JDK. See docs/android.md.' }
+& "$jdk/javac.exe" --release 17 -version
 if ($Serial) {
     $deviceAbi = (& $adb -s $Serial shell getprop ro.product.cpu.abi).Trim()
     if (!$targets.ContainsKey($deviceAbi)) { throw "Unsupported Android ABI: $deviceAbi" }
@@ -54,7 +55,7 @@ if ($Serial) {
     if ($DeviceTests -and $deviceAbi -notin $Abi) { throw "Include $deviceAbi to run device tests." }
 }
 
-$Abi = @($Abi | Select-Object -Unique)
+$Abi = @($Abi.ToLowerInvariant() | Select-Object -Unique)
 $out = "$root/target/android"
 $label = if ($Abi.Count -eq $targets.Count) { 'universal' } else { $Abi -join '-' }
 $apk = "$out/StreamEast-$label-debug.apk"
@@ -107,6 +108,8 @@ try {
     $sources = (Get-ChildItem android/src -Recurse -Filter '*.java').FullName
     & "$jdk/javac.exe" --release 17 -encoding UTF-8 -Xlint:all -Werror -cp $platform -d $classes `
         "$stage/local/streameast/R.java" @sources
+    & "$jdk/javac.exe" --release 17 -encoding UTF-8 -Xlint:all -Werror -cp $classes -d "$stage/tests" tests/PlayerCallsTest.java
+    & "$jdk/java.exe" -ea -cp "$classes;$stage/tests" local.streameast.PlayerCallsTest
     & "$jdk/jar.exe" cf "$stage/classes.jar" -C $classes .
     & "$jdk/java.exe" -cp "$tools/lib/d8.jar" com.android.tools.r8.D8 --min-api $min `
         --lib $platform --output $payload "$stage/classes.jar"
@@ -129,7 +132,18 @@ try {
         & $adb -s $Serial shell am start -W --activity-clear-top -n local.streameast/.MainActivity
         $port = (& $adb -s $Serial forward tcp:0 tcp:7000).Trim()
         try {
-            $manifest = Invoke-RestMethod "http://127.0.0.1:$port/manifest.json" -NoProxy
+            # Activity startup can finish before the service binds its listener.
+            # Retry transport failures only while Android still has the service.
+            while ($true) {
+                try {
+                    $manifest = Invoke-RestMethod "http://127.0.0.1:$port/manifest.json" -NoProxy
+                    break
+                } catch [System.Net.Http.HttpRequestException], [System.IO.IOException] {
+                    if ($_.Exception -is [System.Net.Http.HttpRequestException] -and $_.Exception.StatusCode) { throw }
+                    $services = & $adb -s $Serial shell dumpsys activity services local.streameast
+                    if (!($services -match 'ServiceRecord\{.*local\.streameast/(local\.streameast)?\.HelperService')) { throw }
+                }
+            }
             if ($manifest.id -ne 'local.streameast.sports' -or $manifest.version -ne $version) {
                 throw "Unexpected Stremio manifest on $Serial"
             }

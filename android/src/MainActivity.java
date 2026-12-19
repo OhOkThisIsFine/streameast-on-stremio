@@ -2,8 +2,10 @@ package local.streameast;
 
 import android.app.Activity;
 import android.content.*;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.widget.*;
 
@@ -12,6 +14,7 @@ public final class MainActivity extends Activity {
     private Button open, browse, toggle;
     private TextView status;
     private Intent helper;
+    private final Runnable listener = this::render;
 
     static boolean isTelevision(Context context) {
         return (context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK)
@@ -49,7 +52,15 @@ public final class MainActivity extends Activity {
             if (HelperService.state == HelperService.State.READY) stopService(helper);
             else startForegroundService(helper);
         });
-        if (saved == null) startForegroundService(helper);
+        if (saved == null) {
+            startForegroundService(helper);
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    && !getPreferences(MODE_PRIVATE).getBoolean("askedNotifications", false)) {
+                getPreferences(MODE_PRIVATE).edit().putBoolean("askedNotifications", true).apply();
+                requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 0);
+            }
+        }
     }
 
     private void launch(String url, String missing) {
@@ -63,12 +74,12 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
-        HelperService.listener = this::render;
+        HelperService.listeners.add(listener);
         render();
     }
 
     @Override protected void onStop() {
-        HelperService.listener = null;
+        HelperService.listeners.remove(listener);
         super.onStop();
     }
 
@@ -77,7 +88,8 @@ public final class MainActivity extends Activity {
         status.setText(switch (state) {
             case READY -> "Ready on this device";
             case STARTING -> "Starting helper…";
-            case FAILED -> "Couldn’t start the helper on port 7000";
+            case START_FAILED -> "Couldn’t start the helper on port 7000";
+            case INTERRUPTED -> "The helper stopped unexpectedly. Start it again to reconnect.";
             case STOPPED -> "Helper stopped";
         });
         open.setEnabled(state == HelperService.State.READY);

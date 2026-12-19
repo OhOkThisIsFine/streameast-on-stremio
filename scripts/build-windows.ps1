@@ -24,8 +24,18 @@ foreach ($path in ($roots | Where-Object { $_ } | Select-Object -Unique)) {
 Push-Location -LiteralPath $root
 try {
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join $separator
-    & $tool build --locked --release --bins --target-dir $target
+    $artifacts = & $tool build --locked --release --bins --target-dir $target --message-format=json-render-diagnostics |
+        ConvertFrom-Json | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable }
     if ($LASTEXITCODE) { throw 'Could not build the Windows binaries' }
+
+    # A configured Cargo target changes the output directory. Stage only
+    # executables reported by this invocation, even on an incremental build.
+    $payload = [IO.Directory]::CreateDirectory("$target/windows-payload").FullName
+    foreach ($name in 'streameast', 'streameast-launcher') {
+        $binary = @($artifacts | Where-Object { $_.target.name -ceq $name })
+        if ($binary.Count -ne 1) { throw "Expected one Windows executable for $name" }
+        Copy-Item -LiteralPath $binary[0].executable -Destination "$payload/$name.exe" -Force
+    }
 
     if ($Test) {
         # The hosted image lacks the user's Stremio DLL and FFmpeg installation.

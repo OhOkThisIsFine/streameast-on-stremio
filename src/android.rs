@@ -20,7 +20,9 @@ fn serve(env: &mut JNIEnv, service: JObject, player: JObject) -> Result<()> {
     if PLAYER.get().is_none() {
         let _ = PLAYER.set((env.get_java_vm()?, env.new_global_ref(player)?));
     }
-    let server = Server::bind(7000, String::new())?.with_background_catalog();
+    let server = Server::bind(7000, String::new())?
+        .with_background_catalog()
+        .with_lazy_live_sources();
     *SERVER.lock().unwrap() = Some(server.clone());
     // A stop may have arrived while binding. Publish the handle before checking.
     let result = match env

@@ -120,7 +120,6 @@ impl Engine {
             schema: SCHEMA,
             state: &*state,
             backups: state.peers.iter().map(|p| p.backups.clone()).collect(),
-            transferred: self.buffer.transferred.load(Ordering::Relaxed),
             retired: state
                 .retired
                 .iter()
@@ -135,6 +134,9 @@ impl Engine {
                 .into_iter()
                 .map(|(url, clip)| (url, blobs.save(&clip)))
                 .collect(),
+            // Each job credits bytes before publishing its clip under the slot lock.
+            // Read after taking that snapshot so all restored clips are counted.
+            transferred: self.buffer.transferred.load(Ordering::Relaxed),
             edits: state
                 .edits
                 .iter()
@@ -220,11 +222,14 @@ impl Engine {
         state.counters.sampled = state.counters.sampled.saturating_add(state.sample_reserved);
         state.sample_reserved = 0;
         state.probing = false;
-        Ok(Arc::new(Self {
+        let engine = Arc::new(Self {
             state: Mutex::new(state),
             reload: Mutex::new(()),
             aligning: Arc::default(),
             buffer,
-        }))
+        });
+        // Starting the replacement may itself have consumed the idle window.
+        engine.expire();
+        Ok(engine)
     }
 }

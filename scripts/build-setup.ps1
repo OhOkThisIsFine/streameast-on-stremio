@@ -22,8 +22,9 @@ $tool = if ($cargo) { $cargo.Source } else { Join-Path $HOME '.cargo/bin/cargo.e
 $metadata = & $tool metadata --locked --no-deps --format-version 1 --manifest-path "$root/Cargo.toml"
 if ($LASTEXITCODE) { throw 'Could not read Cargo package version' }
 $version = ($metadata | ConvertFrom-Json).packages[0].version
-$worker = (Get-FileHash -LiteralPath "$root/target/release/streameast.exe").Hash.ToLowerInvariant()
-$launcher = (Get-FileHash -LiteralPath "$root/target/release/streameast-launcher.exe").Hash.ToLowerInvariant()
+$payload = "$root/target/windows-payload"
+$worker = (Get-FileHash -LiteralPath "$payload/streameast.exe").Hash.ToLowerInvariant()
+$launcher = (Get-FileHash -LiteralPath "$payload/streameast-launcher.exe").Hash.ToLowerInvariant()
 
 # Use native runners. Windows on Arm can also execute x64 binaries, so a
 # successful launch alone cannot verify the architecture of the payload.
@@ -48,7 +49,7 @@ try {
 } finally {
     $zip.Dispose()
 }
-foreach ($file in "$root/target/release/streameast.exe", "$root/target/release/streameast-launcher.exe", "$deps/node.exe") {
+foreach ($file in "$payload/streameast.exe", "$payload/streameast-launcher.exe", "$deps/node.exe") {
     $reader = [System.Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead($file))
     try {
         if ($reader.PEHeaders.CoffHeader.Machine -ne $machine) { throw "Expected $arch in $file" }

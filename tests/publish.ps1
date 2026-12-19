@@ -31,13 +31,23 @@ try {
     Save-Revision
     git switch -q main
     git merge -q --no-ff topic -m 'merge'
-    Assert-Version '2.3.2'
+    Assert-Version '2.3.4'
     & $script -Stamp
-    if ((Get-Content Cargo.toml)[-1] -ne 'version = "2.3.2"' -or
-        (Get-Content Cargo.lock)[-1] -ne 'version = "2.3.2"' -or
+    Assert-Version '2.3.4'
+    if ((Get-Content Cargo.toml)[-1] -ne 'version = "2.3.4"' -or
+        (Get-Content Cargo.lock)[-1] -ne 'version = "2.3.4"' -or
         (Get-Content Cargo.lock)[3] -ne 'version = "2.3.0"') { throw 'Wrong package updated.' }
     git restore -- Cargo.toml Cargo.lock
-    Assert-Version '2.3.2'
+    Assert-Version '2.3.4'
+    (Get-Content Cargo.toml -Raw).Replace('2.3.0"', '2.3.0" # series') | Set-Content Cargo.toml -NoNewline
+    Save-Revision
+    Assert-Version '2.3.5'
+    git switch -q topic
+    Save-Revision
+    git merge -q --no-ff main -m 'reverse merge'
+    git switch -q main
+    git merge -q --ff-only topic
+    Assert-Version '2.3.7'
     git switch -q -c next-series
     foreach ($path in 'Cargo.toml','Cargo.lock') {
         (Get-Content $path -Raw).Replace('2.3.0','2.4.0') | Set-Content $path -NoNewline
@@ -45,9 +55,39 @@ try {
     Save-Revision
     git switch -q main
     git merge -q --no-ff next-series -m 'new version'
-    Assert-Version '2.4.0'
+    Assert-Version '2.4.1'
+    Add-Content Cargo.toml @('[dev-dependencies.example]', 'version = "2.4.0"')
+    Save-Revision
+    Assert-Version '2.4.2'
     Write-Host 'Version, retry and merge checks passed.'
 } finally {
     Pop-Location
     Remove-Item -LiteralPath $fixture -Recurse -Force
 }
+
+# Exercise the read-only preflight with a local GitHub CLI stand-in.
+function gh {
+    if ($args[0] -eq 'api') { return $inventory }
+    if ($args[0] -eq 'release' -and $args[1] -eq 'view' -and $published) { return $published }
+    throw 'Unexpected GitHub lookup.'
+}
+$preflight = "$PSScriptRoot/../scripts/release-state.ps1"
+$published = $null
+$inventory = @()
+$first = & $preflight -Repo fixture -Version 2.4.0
+if (!$first.Promote -or $first.Latest -or $first.Tags) { throw 'Expected first publication.' }
+$inventory = @{ tag_name = 'v2.4.0'; draft = $true; prerelease = $false } | ConvertTo-Json -Compress
+$retry = & $preflight -Repo fixture -Version 2.4.0
+if (!$retry.Promote -or $retry.Tags -notcontains 'v2.4.0') { throw 'Expected first draft retry.' }
+$published = 'v2.4.1'
+$inventory = @{ tag_name = $published; draft = $false; prerelease = $false } | ConvertTo-Json -Compress
+$older = & $preflight -Repo fixture -Version 2.4.0
+if ($older.Promote -or $older.Latest -ne $published) { throw 'An older retry would roll latest back.' }
+$published = $null
+try {
+    & $preflight -Repo fixture -Version 2.4.2
+    throw 'A failed latest lookup was mistaken for the first release.'
+} catch {
+    if ($_.Exception.Message -ne 'Unexpected GitHub lookup.') { throw }
+}
+Write-Host 'First release, draft and latest checks passed.'

@@ -23,11 +23,12 @@ $prefixes = $prefixes | Sort-Object -Unique
 
 function Assert-NoLocalPath([byte[]]$Bytes, [string]$Label) {
     $text = ConvertTo-SearchText $Bytes
-    if ($text -cmatch '(?:[a-z]:/+(?:users|documents and settings)|/(?:users|home))/+[^/\s]') {
+    # A public URL may include /users or /home as an ordinary path component.
+    if ($text -cmatch '(?:[a-z]:/+(?:users|documents and settings)|/(?:users|home))/+[^/\s](?<!https?://[^\s"''<>]*)') {
         throw "Local path detected in $Label."
     }
     foreach ($prefix in $prefixes) {
-        if ($text.Contains($prefix)) { throw "Local path detected in $Label." }
+        if ($text -cmatch ([regex]::Escape($prefix) + '(?=$|[/\s"''<>;:])')) { throw "Local path detected in $Label." }
     }
 }
 
@@ -37,7 +38,7 @@ if (!$Archive) {
     if ($LASTEXITCODE -or !$paths) { throw 'Could not enumerate tracked files.' }
     Assert-NoLocalPath ([Text.Encoding]::UTF8.GetBytes($paths)) 'tracked filenames'
     $files = $paths.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries)
-    $files += 'target/release/streameast.exe', 'target/release/streameast-launcher.exe'
+    $files += 'target/windows-payload/streameast.exe', 'target/windows-payload/streameast-launcher.exe'
     foreach ($name in $files) {
         Assert-NoLocalPath ([IO.File]::ReadAllBytes((Join-Path $root $name))) $name
     }

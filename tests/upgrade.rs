@@ -280,6 +280,10 @@ fn main() -> Result<()> {
         let item = advanced.segments.last().unwrap();
         assert_eq!(item.sequence, Some(next as u64));
         last = live.join(&item.name)?;
+        let delivered = status()?["deliveredBytes"].clone();
+        let head = client.head(last.clone()).send()?.error_for_status()?;
+        assert_eq!(head.headers()["content-length"], clip.len().to_string());
+        assert_eq!(status()?["deliveredBytes"], delivered);
         clip = read(&last)?;
         assert_eq!(
             &clip[18..22],

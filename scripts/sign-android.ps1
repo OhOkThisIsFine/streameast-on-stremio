@@ -65,7 +65,7 @@ try {
         }
     }
     foreach ($arch in $Abi) {
-        if (!($info -like "native-code: *'$arch'*")) { throw "APK missing $arch" }
+        if (!($info -clike "native-code: *'$arch'*")) { throw "APK missing $arch" }
     }
     Move-Item -LiteralPath "$stage/signed.apk" -Destination $apk -Force
     Get-FileHash -LiteralPath $apk | Format-List

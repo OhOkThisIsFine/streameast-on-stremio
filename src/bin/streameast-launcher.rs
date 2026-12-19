@@ -8,13 +8,16 @@ use anyhow::{Context, Result};
 use std::{env, path::Path, process::Command};
 
 #[cfg(windows)]
-fn wait_for_tray_instance(exe: &Path) {
+use std::{fs::File, os::windows::io::OwnedHandle};
+
+#[cfg(windows)]
+fn tray_instance(exe: &Path) -> Option<OwnedHandle> {
     use std::{
         ffi::OsString,
         mem::size_of,
         os::windows::{
             ffi::OsStringExt,
-            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            io::{AsRawHandle, FromRawHandle},
         },
         path::PathBuf,
     };
@@ -26,8 +29,8 @@ fn wait_for_tray_instance(exe: &Path) {
                 TH32CS_SNAPPROCESS,
             },
             Threading::{
-                INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-                PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
             },
         },
     };
@@ -60,19 +63,15 @@ fn wait_for_tray_instance(exe: &Path) {
 
     // A second start may immediately hand off to Stremio in the system tray.
     // Compare full executable paths before waiting. No process is terminated.
-    let Ok(expected) = exe.canonicalize() else {
-        return;
-    };
-    let Some(name) = expected.file_name() else {
-        return;
-    };
+    let expected = exe.canonicalize().ok()?;
+    let name = expected.file_name()?;
     // SAFETY: snapshot and process handles are checked against the documented
     // failure values, then transferred exactly once into OwnedHandle. The entry
     // is initialized to the ABI size before the enumeration functions use it.
     unsafe {
         let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if raw == INVALID_HANDLE_VALUE {
-            return;
+            return None;
         }
         let snapshot = OwnedHandle::from_raw_handle(raw);
         let mut row = PROCESSENTRY32W {
@@ -95,11 +94,53 @@ fn wait_for_tray_instance(exe: &Path) {
                 if !raw.is_null() {
                     let process = OwnedHandle::from_raw_handle(raw);
                     if image(&process).as_deref() == Some(&expected) {
-                        WaitForSingleObject(process.as_raw_handle(), INFINITE);
+                        return Some(process);
                     }
                 }
             }
             found = Process32NextW(snapshot.as_raw_handle(), &mut row);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn launch_gate(root: &Path) -> std::io::Result<File> {
+    let gate = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("launcher.lock"))?;
+    gate.lock()?;
+    Ok(gate)
+}
+
+#[cfg(windows)]
+fn wait_for_tray_instance(
+    root: &Path,
+    owner: supervisor::Supervisor,
+    snapshot: impl Fn() -> Option<OwnedHandle>,
+) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    loop {
+        // Serialize the last snapshot and listener shutdown with bind + spawn.
+        // A concurrent shortcut either starts before this snapshot or binds
+        // after shutdown. Never hold the gate while waiting for the player.
+        let gate = launch_gate(root)?;
+        let Some(process) = snapshot() else {
+            drop(owner);
+            // tiny_http wakes a detached accept thread on drop. Keep the gate
+            // until Windows closes all launcher handles at process exit.
+            std::mem::forget(gate);
+            return Ok(());
+        };
+        drop(gate);
+        // SAFETY: the owned process handle remains open throughout the wait.
+        if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) }
+            == windows_sys::Win32::Foundation::WAIT_FAILED
+        {
+            return Err(std::io::Error::last_os_error().into());
         }
     }
 }
@@ -120,7 +161,9 @@ fn launch(exe: &Path, install: bool) -> Result<()> {
         .parent()
         .context("Missing launcher directory")?
         .to_owned();
-    let supervisor = supervisor::Supervisor::bind(root, 7000);
+    #[cfg(windows)]
+    let gate = launch_gate(&root);
+    let supervisor = supervisor::Supervisor::bind(root.clone(), 7000);
     // Only offer an add-on from the local listener we just started.
     if install && supervisor.is_err() {
         anyhow::bail!(
@@ -128,6 +171,8 @@ fn launch(exe: &Path, install: bool) -> Result<()> {
         );
     }
     let mut app = player_command(exe, install)?.spawn()?;
+    #[cfg(windows)]
+    drop(gate?);
     let _owner = match supervisor {
         Ok(owner) => owner,
         Err(error)
@@ -141,7 +186,7 @@ fn launch(exe: &Path, install: bool) -> Result<()> {
     };
     app.wait()?;
     #[cfg(windows)]
-    wait_for_tray_instance(exe);
+    wait_for_tray_instance(&root, _owner, || tray_instance(exe))?;
     Ok(())
 }
 
@@ -205,4 +250,58 @@ fn second_launcher_cannot_replace_existing_listener() {
             .downcast_ref::<std::io::Error>()
             .is_some_and(|err| err.kind() == std::io::ErrorKind::AddrInUse)
     }));
+}
+
+#[cfg(windows)]
+#[test]
+fn shortcut_reopen_cannot_race_the_final_tray_snapshot() {
+    use std::{
+        fs::{self, TryLockError},
+        io::{BufRead, BufReader, Read, Write},
+        process::Stdio,
+    };
+
+    const CHILD: &str = "STREAMEAST_TEST_TRAY_OWNER";
+    if env::var_os(CHILD).is_some() {
+        let root = env::current_dir().unwrap();
+        let owner = supervisor::Supervisor::bind(root.clone(), 0).unwrap();
+        let port = owner.port();
+        wait_for_tray_instance(&root, owner, || {
+            println!("PORT {port}");
+            std::io::stdin().read_exact(&mut [0]).unwrap();
+            None
+        })
+        .unwrap();
+        return;
+    }
+    let root = env::temp_dir().join(format!("launcher-reopen-{:x}", rand::random::<u128>()));
+    fs::create_dir(&root).unwrap();
+    let mut child = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "shortcut_reopen_cannot_race_the_final_tray_snapshot",
+            "--nocapture",
+        ])
+        .current_dir(&root)
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let port = BufReader::new(child.stdout.as_mut().unwrap())
+        .lines()
+        .find_map(|line| line.unwrap().split_once("PORT ")?.1.parse().ok())
+        .unwrap();
+    let path = root.join("launcher.lock");
+    let next = File::options().write(true).open(&path).unwrap();
+    assert!(matches!(next.try_lock(), Err(TryLockError::WouldBlock)));
+    drop(next);
+    child.stdin.take().unwrap().write_all(&[1]).unwrap();
+    let gate = launch_gate(&root).unwrap();
+    let next = supervisor::Supervisor::bind(root.clone(), port).unwrap();
+    assert!(child.wait().unwrap().success());
+    drop(gate);
+    drop(next);
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(root).unwrap();
 }

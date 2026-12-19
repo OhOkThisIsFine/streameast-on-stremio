@@ -60,7 +60,7 @@ pub fn playlist(data: &[u8], base: &str, scope: &str) -> Result<(String, HashMap
                 continue;
             }
             ensure!(
-                !arg.to_ascii_uppercase().contains("URI="),
+                tag == "#EXTINF" || !arg.to_ascii_uppercase().contains("URI="),
                 "Embedded URI unsupported"
             );
             match tag {
@@ -106,7 +106,11 @@ pub fn playlist(data: &[u8], base: &str, scope: &str) -> Result<(String, HashMap
                     let n = base
                         .checked_add(line_number)
                         .context("Media sequence overflow")?;
-                    format!("{scope}:{n}:{timestamp}:{info}")
+                    // The spelling of the duration does not identify a new live edge.
+                    let arg = info.trim_start_matches("#EXTINF:");
+                    let (seconds, title) = arg.split_once(',').unwrap_or((arg, ""));
+                    let duration = seconds.parse::<f64>()?;
+                    format!("{scope}:{n}:{timestamp}:#EXTINF:{duration},{title}")
                 }
                 _ => url.clone(),
             };
@@ -247,6 +251,21 @@ mod tests {
         assert!(first.ends_with(".m3u8"));
         assert_eq!(links[first], "https://hs.embedse.com/live/low/a.m3u8?s=1");
         assert_eq!(links.len(), 2);
+    }
+
+    #[test]
+    fn title_text_and_duration_formatting_leave_media_playable() {
+        let entry = |seq, duration| {
+            let body = format!(
+                "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXTINF:{duration},URI=opening\na.ts\n"
+            );
+            let (local, _) = playlist(body.as_bytes(), BASE, "index.m3u8").unwrap();
+            assert!(local.contains(&format!("#EXTINF:{duration},URI=opening\n")));
+            local.lines().last().unwrap().to_owned()
+        };
+        assert_eq!(entry(42, "4"), entry(42, "4.0"));
+        assert_ne!(entry(42, "4"), entry(43, "4"));
+        assert_ne!(entry(42, "4"), entry(42, "4.5"));
     }
 
     #[test]

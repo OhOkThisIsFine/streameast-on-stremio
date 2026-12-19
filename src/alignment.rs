@@ -44,6 +44,24 @@ pub(crate) enum Position {
     Sequence(i128),
 }
 
+// The matched anchor and the requested clip are checked separately. A
+// sequence offset says nothing about the elapsed time *between* them.
+fn between(window: &[Segment], anchor: u64, target: u64) -> Option<std::time::Duration> {
+    let count = usize::try_from(anchor.abs_diff(target).saturating_sub(1)).ok()?;
+    if count == 0 {
+        return Some(std::time::Duration::ZERO);
+    }
+    let first = anchor.min(target) + 1;
+    let start = window.iter().position(|s| s.sequence == Some(first))?;
+    window
+        .get(start..)?
+        .get(..count)?
+        .iter()
+        .try_fold(std::time::Duration::ZERO, |sum, s| {
+            sum.checked_add(std::time::Duration::try_from_secs_f64(s.duration).ok()?)
+        })
+}
+
 impl Evidence {
     pub fn verified(&self) -> bool {
         matches!(self.kind, "identical" | "synchronized")
@@ -86,9 +104,25 @@ impl Evidence {
         window: &'a Window,
         emergency: bool,
     ) -> Option<&'a Segment> {
+        self.locate_in(&[], segment, window, emergency)
+    }
+
+    pub(crate) fn locate_in<'a>(
+        &self,
+        primary: &[Segment],
+        segment: &Segment,
+        window: &'a Window,
+        emergency: bool,
+    ) -> Option<&'a Segment> {
         let candidate = match self.project(segment, emergency)? {
             Position::Clock(when) => {
-                let other = window.at(when + segment.duration / 2.0)?;
+                // An emergency cut needs the first unseen instant. The
+                // previous duration can span multiple replacement clips.
+                let other = window.at(if emergency {
+                    when
+                } else {
+                    when + segment.duration / 2.0
+                })?;
                 // Program dates in the observed playlists have millisecond precision.
                 if !emergency && ((other.clock? - when) * 1000.0).round_ties_even() != 0.0 {
                     return None;
@@ -97,6 +131,12 @@ impl Evidence {
             }
             Position::Sequence(seq) => {
                 let number = u64::try_from(seq).ok()?;
+                if self.verified()
+                    && between(primary, self.primary.sequence?, segment.sequence?)?
+                        != between(&window.segments, self.alternate.sequence?, number)?
+                {
+                    return None;
+                }
                 window
                     .segments
                     .iter()
@@ -217,6 +257,45 @@ mod tests {
         assert!(proof.locate(&changed, &peers, false).is_none());
         let empty = identify(&a, &[], &b, &[]);
         assert!(!empty.verified());
+    }
+
+    #[test]
+    fn sequence_projection_requires_the_same_elapsed_time() {
+        let main = window((23..=25).map(|n| clip(n, None)).collect());
+        let mut other = window((90..=93).map(|n| clip(n, None)).collect());
+        let proof = identify(&main.segments[0], b"same", &other.segments[0], b"same");
+        let target = &main.segments[2];
+        assert!(proof.locate(target, &other, false).is_none());
+        assert_eq!(
+            proof.locate_in(&main.segments, target, &other, false),
+            Some(&other.segments[2])
+        );
+        other.segments[1].duration = 2.0;
+        other.segments[3].duration = 2.0;
+        assert!(
+            proof
+                .locate_in(&main.segments, target, &other, false)
+                .is_none()
+        );
+        assert!(
+            proof
+                .locate_in(&main.segments, target, &other, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn emergency_cut_uses_the_start_when_segments_shorten() {
+        let a = clip(23, Some(100.0));
+        let b = clip(90, Some(100.0));
+        let proof = identify(&a, b"same", &b, b"same");
+        let next = clip(24, Some(104.0));
+        let mut other = window(vec![clip(91, Some(104.0)), clip(92, Some(106.0))]);
+        for s in &mut other.segments {
+            s.duration = 2.0;
+        }
+        assert!(proof.locate(&next, &other, false).is_none());
+        assert_eq!(proof.locate(&next, &other, true), Some(&other.segments[0]));
     }
 
     #[test]
