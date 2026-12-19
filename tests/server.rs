@@ -546,8 +546,17 @@ fn native_hls_keeps_playing_across_catalog_changes() {
     assert!(!report.to_string().contains("private="));
 }
 
+fn worker_command() -> Command {
+    if cfg!(target_os = "android") {
+        // build-android.ps1 copies the worker next to the suite on the device.
+        Command::new(std::env::current_exe().unwrap().with_extension("worker"))
+    } else {
+        Command::new(env!("CARGO_BIN_EXE_streameast"))
+    }
+}
+
 fn supervised_worker(option: &str, requested: u16) -> u16 {
-    let mut worker = Command::new(env!("CARGO_BIN_EXE_streameast"))
+    let mut worker = worker_command()
         .args([option, &requested.to_string(), "--parent-pipe"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -583,7 +592,7 @@ fn supervised_worker_reports_port_and_stops_on_pipe_close() {
 fn supervised_worker_falls_back_only_for_a_busy_preferred_port() {
     let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = occupied.local_addr().unwrap().port();
-    let strict = Command::new(env!("CARGO_BIN_EXE_streameast"))
+    let strict = worker_command()
         .args(["--port", &port.to_string(), "--parent-pipe"])
         .output()
         .unwrap();

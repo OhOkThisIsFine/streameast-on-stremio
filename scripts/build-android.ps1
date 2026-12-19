@@ -143,14 +143,16 @@ try {
                 --no-run --message-format=json-render-diagnostics --target-dir "$root/target" | ConvertFrom-Json
             $suite = $artifacts | Where-Object { $_.target.name -eq 'server' -and $_.executable }
             if (!$suite.executable) { throw 'Missing server test binary' }
+            $worker = $artifacts | Where-Object { $_.target.name -eq 'streameast' -and $_.target.kind -contains 'bin' -and $_.executable }
+            if (!$worker.executable) { throw 'Missing server worker binary' }
             $remote = "/data/local/tmp/streameast-$([guid]::NewGuid())"
             try {
                 & $adb -s $Serial push $suite.executable $remote
-                & $adb -s $Serial shell chmod 700 $remote
-                # The subprocess test expects a desktop worker at a host build path.
-                & $adb -s $Serial shell $remote --skip supervised_worker_reports_port_and_stops_on_pipe_close
+                & $adb -s $Serial push $worker.executable "$remote.worker"
+                & $adb -s $Serial shell chmod 700 $remote "$remote.worker"
+                & $adb -s $Serial shell $remote
             } finally {
-                & $adb -s $Serial shell rm -f $remote
+                & $adb -s $Serial shell rm -f $remote "$remote.worker"
             }
         }
     }

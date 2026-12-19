@@ -34,7 +34,7 @@ pwsh -File scripts/build-android.ps1 -Serial emulator-5554
 
 This builds just the selected CPU architecture, updates the app, launches it and verifies its manifest through a temporary adb forward. Installation interrupts any active Android session. For a single-architecture build without a device, use `-Abi arm64-v8a`, `-Abi armeabi-v7a` or `-Abi x86_64`. For a universal build, omit both flags.
 
-Append `-DeviceTests` to the serial command to cross-compile and run the Rust server suite on the device with local HLS fixtures. It runs separately from the APK and removes its temporary binary afterward. The desktop subprocess test stays in the Windows suite. Check the app itself on both device types as follows.
+Append `-DeviceTests` to the serial command to cross-compile and run the Rust server suite on the device with local HLS fixtures. The script copies the suite and its worker to the device so the subprocess tests can run there too. It removes both temporary binaries afterward. The suite runs separately from the APK. Check the app itself on both device types as follows.
 
 1. On a phone and TV, open **StreamEast** and check for **Ready on this device**. On TV, use the D-pad and center button to stop and restart the helper.
 2. On phones, choose **Open in Stremio Web** and verify the install prompt shows `http://127.0.0.1:7000/manifest.json`. Check **Browse games** opens the StreamEast catalog. On TV check **Open in Stremio**. Use the same signed-in account on both devices.
