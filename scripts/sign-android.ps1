@@ -57,6 +57,7 @@ try {
     $cert | Select-String 'certificate SHA-256 digest' | ForEach-Object Line
     & "$tools/zipalign.exe" -c -P 16 4 "$stage/signed.apk"
     $info = & "$tools/aapt2.exe" dump badging "$stage/signed.apk"
+    if ("minSdkVersion:'25'" -notin $info) { throw 'Expected Android API 25 for Fire OS 6.' }
     if (!$info[0].Contains("name='local.streameast'") -or !$info[0].Contains("versionName='$Version'") -or
         !$info[0].Contains("versionCode='$VersionCode'")) { throw 'APK package or version mismatch.' }
     foreach ($launcher in 'launchable-activity','leanback-launchable-activity') {

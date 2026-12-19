@@ -39,6 +39,14 @@ public final class HelperService extends Service {
         return !destroyed;
     }
 
+    @SuppressWarnings("deprecation") // Fire OS 6 predates notification channels.
+    private Notification.Builder notification() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return new Notification.Builder(this);
+        getSystemService(NotificationManager.class).createNotificationChannel(
+            new NotificationChannel(CHANNEL, "Local helper", NotificationManager.IMPORTANCE_LOW));
+        return new Notification.Builder(this, CHANNEL);
+    }
+
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && STOP.equals(intent.getAction())) {
             stopSelf();
@@ -46,13 +54,11 @@ public final class HelperService extends Service {
         }
         if (started) return START_NOT_STICKY;
         started = true;
-        getSystemService(NotificationManager.class).createNotificationChannel(
-            new NotificationChannel(CHANNEL, "Local helper", NotificationManager.IMPORTANCE_LOW));
         PendingIntent open = PendingIntent.getActivity(this, 0,
             new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
         PendingIntent stop = PendingIntent.getService(this, 0,
             new Intent(this, HelperService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
-        startForeground(1, new Notification.Builder(this, CHANNEL)
+        startForeground(1, notification()
             .setSmallIcon(R.drawable.notification).setContentTitle("StreamEast")
             .setContentText("Local Stremio helper is running").setContentIntent(open)
             .setOngoing(true).addAction(new Notification.Action.Builder(null, "Stop", stop).build())

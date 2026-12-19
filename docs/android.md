@@ -1,6 +1,6 @@
 # Android development builds
 
-One APK runs the local Rust add-on on Android phones and Android TV. Use Android 8.0 (API 26) or newer with an up-to-date Android System WebView and Stremio. The helper listens only at `127.0.0.1:7000` on the viewing device.
+One APK runs the local Rust add-on on Android phones, Android TV and [Fire TV sticks running Fire OS](../README.md#fire-tv-stick-setup). Use Android 7.1 (API 25) or newer with an up-to-date WebView and Stremio. The helper listens only at `127.0.0.1:7000` on the viewing device.
 
 ## First build on Windows
 
@@ -37,13 +37,17 @@ This builds just the selected CPU architecture, updates the app, launches it and
 Append `-DeviceTests` to the serial command to cross-compile and run the Rust server suite on the device with local HLS fixtures. The script copies the suite and its worker to the device so the subprocess tests can run there too. It removes both temporary binaries afterward. The suite runs separately from the APK. Check the app itself on both device types as follows.
 
 1. On a phone and TV, open **StreamEast** and check for **Ready on this device**. On Android 13 or newer, allow notifications to check the chevron icon, reopen action and **Stop** button. With notifications denied, check that the in-app controls still work. On TV, use the D-pad and center button to stop and restart the helper.
-2. On phones, choose **Open in Stremio Web** and verify the install prompt shows `http://127.0.0.1:7000/manifest.json`. Check **Browse games** opens the StreamEast catalog. On TV check **Open in Stremio**. Use the same signed-in account on both devices.
+2. On phones, choose **Open in Stremio Web**. On TV, start with Stremio closed and choose **Copy URL & open Addons → Add addon**. Paste or type the URL and choose **Add**. Verify the install prompt shows `http://127.0.0.1:7000/manifest.json`. After installing, check **Browse games** opens StreamEast on both devices. Use the same account to test sync.
 3. In the native Stremio app, open **Discover → TV channel → StreamEast**. Check for square cards with readable team names on phones and landscape cards on TV. Open a game and check the title starts with the sport. Try **Watch Live** on an authorized broadcast with the helper in the background.
 4. Return to StreamEast and select **Stop helper** when done. Reopen it after a reboot.
+
+For Fire OS 6 compatibility, repeat startup, manifest and stop/restart checks on API 25. Check the service stays in the foreground without a notification channel. On a [Fire TV device](https://developer.amazon.com/docs/device-specs/identify-fire-tv-devices), verify the TV controls appear and try playback with Amazon’s WebView. An Android emulator covers the API level but cannot verify Amazon’s WebView or remote.
 
 For the combined Windows and Android checks run `pwsh -File scripts/verify.ps1 -Android`.
 
 ## Runtime
+
+Stremio for Android TV 1.10.4 converts a direct `stremio://127.0.0.1:7000/manifest.json` link to HTTPS. `MainActivity` opens `stremio:///addons/` instead so the viewer can supply the HTTP URL. The trailing slash matters on cold launch. The [Discover link](https://stremio.github.io/stremio-addon-sdk/deep-links.html) keeps the encoded HTTP URL and opens the catalog once installed.
 
 `HelperService` owns the foreground service. `src/android.rs` binds the shared Rust `Server` and calls `Player.resolve` on provider workers. Rust checks the player script digest before either runtime runs it.
 

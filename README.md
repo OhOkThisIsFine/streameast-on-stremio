@@ -9,7 +9,7 @@ Install the helper on each viewing device for now. We’ll revisit home network 
 | Platform | Download | Instructions |
 | --- | --- | --- |
 | Windows | [x64 (EXE)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Windows-x64.exe) · [ARM64 (EXE)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Windows-arm64.exe) | [Windows setup](#windows-setup) |
-| Android 8+ | [Phone and TV (APK)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Android.apk) | [Android setup](#android-setup) |
+| Android 7.1+ and Fire OS 6+ | [Phone and TV (APK)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Android.apk) | [Android setup](#android-setup) · [Fire TV Stick setup](#fire-tv-stick-setup) |
 | Linux (Debian 12+ or Ubuntu 22.04+) | [x64 (DEB)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Linux-x64.deb) · [ARM64 (DEB)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Linux-arm64.deb) | [Linux setup](#linux-setup) |
 | macOS 13.5+ (preview) | [Apple silicon (DMG)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-macOS-arm64.dmg) · [Intel (DMG)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-macOS-x64.dmg) | [macOS setup](#macos-setup) |
 
@@ -29,10 +29,34 @@ In **Add-ons → Add add-on**, paste `http://127.0.0.1:7000/manifest.json` and c
 
 1. Install [Stremio](https://www.stremio.com/downloads) on your phone or Android TV if you don’t have it.
 2. Install the APK and open **StreamEast**. Wait for **Ready on this device**.
-3. Select **Open in Stremio Web** on your phone or **Open in Stremio** on TV. Use the same Stremio account and select **Install**.
+3. On a phone, select **Open in Stremio Web**, sign in to the same account as the app and select **Install**. On Android TV, follow [TV setup](#add-streameast-to-stremio-on-tv).
 4. In Stremio, open **Discover → TV channel → StreamEast**, choose a live game and select **Watch Live**.
 
 Allow notifications if you want to reopen or stop the helper from the notification drawer. You can also stop it in **StreamEast**. Reopen **StreamEast** after restarting your device.
+
+## Fire TV Stick Setup
+
+Check **Settings → My Fire TV → About** against [Amazon’s device list](https://developer.amazon.com/docs/fire-tv/fire-os-overview). This APK needs **Fire OS 6 or newer**. Fire OS 5 is too old. [Vega OS cannot run Android APKs](https://developer.amazon.com/apps-and-games/blogs/2026/10/port-your-tv-app-to-react-native-with-adbt), including on the Fire TV Stick 4K Select. Fire OS 6 is experimental. Playback needs an up-to-date WebView, so install available Fire TV system updates.
+
+1. Install **Downloader** from the Amazon Appstore. Open **Settings → My Fire TV → Developer Options**. If [Developer Options](https://developer.amazon.com/docs/fire-tv/connecting-adb-to-device) is hidden, select the device name under **About** seven times, then go back. Under **Install unknown apps**, allow Downloader. Older sticks have a single **Apps from Unknown Sources** switch instead.
+2. In Downloader, visit [stremio.com/downloads](https://www.stremio.com/downloads) and choose **Stremio for Android TV**. Use **ARM APK** for a 32-bit stick. Open Stremio and sign in.
+3. Install the **Phone and TV (APK)** from [Download](#download) on the stick itself. To avoid typing with the remote, use the Fire TV mobile app’s keyboard to enter this direct link in Downloader.
+
+   ```text
+   https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Android.apk
+   ```
+
+4. Turn off the install permission you enabled in step 1. Open **StreamEast** and wait for **Ready on this device**.
+
+### Add StreamEast to Stremio on TV
+
+If StreamEast is already installed on your Stremio account, skip to **Browse games**. The add-on syncs across devices, but `127.0.0.1` always means the device you’re watching on. Keep the helper running on the TV.
+
+1. In StreamEast, select **Copy URL & open Addons**. In Stremio, select **Add addon**.
+2. Paste if your keyboard offers it, or enter `http://127.0.0.1:7000/manifest.json` exactly. Select **Add → Install**.
+3. Return to StreamEast and select **Browse games**, or open **Discover → TV channels → StreamEast** in Stremio. Pick a live game and select **Watch Live**.
+
+**Failed to fetch** with `https://127.0.0.1`? Older helpers open a link that Stremio TV converts to HTTPS. Open Stremio’s **Addons → Add addon** yourself and enter the **http://** address above. After a restart, reopen **StreamEast** and select **Start helper** if stopped. You only need to install the add-on once per account.
 
 ## Linux Setup
 
