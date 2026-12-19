@@ -14,16 +14,16 @@ function Assert-Rejected([scriptblock]$Action, [string]$Reason) {
     throw "Expected rejection for $Reason."
 }
 
-$root = Join-Path ([IO.Path]::GetTempPath()) ("release test " + [guid]::NewGuid())
+$root = Join-Path ([IO.Path]::GetTempPath()) ("release test [a] " + [guid]::NewGuid())
 $fixture = New-Item -ItemType Directory -Path $root
 try {
-    foreach ($dir in 'scripts', 'target/release', 'target/installer') {
+    foreach ($dir in 'scripts', 'target/windows-payload', 'target/installer') {
         New-Item -ItemType Directory -Path (Join-Path $root $dir) | Out-Null
     }
     $check = Join-Path $root 'scripts/check-paths.ps1'
     Copy-Item -LiteralPath "$PSScriptRoot/../scripts/check-paths.ps1" -Destination $check
-    $worker = Join-Path $root 'target/release/streameast.exe'
-    $launcher = Join-Path $root 'target/release/streameast-launcher.exe'
+    $worker = Join-Path $root 'target/windows-payload/streameast.exe'
+    $launcher = Join-Path $root 'target/windows-payload/streameast-launcher.exe'
     $name = 'StreamEast-Windows-x64.exe'
     $setup = Join-Path $root "target/installer/$name"
     $archive = Join-Path $root 'release.zip'
@@ -34,6 +34,15 @@ try {
     git -C $root add -- 'tracked file'
     if ($LASTEXITCODE) { throw 'Cannot stage fixture.' }
     & $check
+    $before = $env:CARGO_HOME
+    try {
+        $env:CARGO_HOME = 'C:\' + 'user'
+        [IO.File]::WriteAllText($tracked, 'C:\Users https://example.org/users/alice')
+        & $check
+        [IO.File]::WriteAllText($tracked, "$env:CARGO_HOME\project")
+        Assert-Rejected { & $check } 'Local path detected'
+        [IO.File]::WriteAllText($tracked, 'fixture')
+    } finally { $env:CARGO_HOME = $before }
     foreach ($file in $worker, $launcher, $tracked) {
         [IO.File]::WriteAllText($file, $root)
         Assert-Rejected { & $check } 'Local path detected'
@@ -61,7 +70,7 @@ try {
         }
         $stream = $entry.Open()
         try {
-            if ((Get-FileHash -InputStream $stream).Hash -ne (Get-FileHash $setup).Hash) { throw 'Wrong payload.' }
+            if ((Get-FileHash -InputStream $stream).Hash -ne (Get-FileHash -LiteralPath $setup).Hash) { throw 'Wrong payload.' }
         } finally { $stream.Dispose() }
     } finally { $zip.Dispose() }
 

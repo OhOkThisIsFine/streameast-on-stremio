@@ -4,6 +4,7 @@ import android.app.*;
 import android.content.Intent;
 import android.os.*;
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
@@ -17,16 +18,17 @@ public final class HelperService extends Service {
     private volatile boolean destroyed;
     private boolean started;
 
-    enum State { STOPPED, STARTING, READY, FAILED }
+    enum State { STOPPED, STARTING, READY, START_FAILED, INTERRUPTED }
     static State state = State.STOPPED;
-    static Runnable listener;
+    // Registration, removal and updates all run on the main thread.
+    static final HashSet<Runnable> listeners = new HashSet<>();
 
     private native void runServer(Player player) throws IOException;
     private native void stopServer();
 
     private static void publish(State next) {
         state = next;
-        if (listener != null) listener.run();
+        for (Runnable listener : listeners) listener.run();
     }
 
     // Called from Rust after binding, before the blocking HTTP loop.
@@ -51,7 +53,7 @@ public final class HelperService extends Service {
         PendingIntent stop = PendingIntent.getService(this, 0,
             new Intent(this, HelperService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
         startForeground(1, new Notification.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.icon).setContentTitle("StreamEast")
+            .setSmallIcon(R.drawable.notification).setContentTitle("StreamEast")
             .setContentText("Local Stremio helper is running").setContentIntent(open)
             .setOngoing(true).addAction(new Notification.Action.Builder(null, "Stop", stop).build())
             .build());
@@ -64,7 +66,7 @@ public final class HelperService extends Service {
             }
             main.post(() -> {
                 if (!destroyed) {
-                    publish(State.FAILED);
+                    publish(state == State.READY ? State.INTERRUPTED : State.START_FAILED);
                     stopSelf();
                 }
             });
@@ -75,7 +77,7 @@ public final class HelperService extends Service {
     @Override public void onDestroy() {
         destroyed = true;
         stopServer();
-        if (state != State.FAILED) publish(State.STOPPED);
+        if (state == State.STARTING || state == State.READY) publish(State.STOPPED);
         super.onDestroy();
     }
 

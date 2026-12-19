@@ -39,7 +39,12 @@ fn fields(packet: &[u8], mut visit: impl FnMut(Kind, usize)) -> Option<()> {
         return Some(());
     }
     let pes = &packet[pos..];
-    if pes.len() < 4 || !pes.starts_with(&[0, 0, 1]) || !matches!(pes[3], 0xc0..=0xef | 0xbd) {
+    // A PES prefix split before the stream id could hide an audio or video
+    // clock in the continuation packet. Never shift only the other tracks.
+    if pes.len() < 4 && [0, 0, 1].starts_with(pes) {
+        return None;
+    }
+    if !pes.starts_with(&[0, 0, 1]) || !matches!(pes[3], 0xc0..=0xef | 0xbd) {
         return Some(());
     }
     if pes.len() < 9 || pes[6] & 0xc0 != 0x80 {
@@ -113,19 +118,16 @@ fn shifted(kind: Kind, b: &[u8], delta: i64) -> Option<[u8; 5]> {
     ])
 }
 
-/// Return false and leave the input intact if any packet has unsupported fields.
-pub fn translate(data: &mut [u8], offset: i64) -> bool {
+fn patches(data: &[u8], offset: i64, mut emit: impl FnMut(usize, [u8; 5])) -> bool {
     let delta = offset & MASK;
     if delta == 0 {
         return true;
     }
-    // Stage just the five-byte patches so malformed late packets cannot cause a partial shift.
-    let mut edits = Vec::new();
     for (index, packet) in data.chunks(PACKET).enumerate() {
         let mut valid = true;
         let result = fields(packet, |kind, i| {
             if let Some(bytes) = shifted(kind, &packet[i..], delta) {
-                edits.push((index * PACKET + i, bytes));
+                emit(index * PACKET + i, bytes);
             } else {
                 valid = false;
             }
@@ -133,6 +135,23 @@ pub fn translate(data: &mut [u8], offset: i64) -> bool {
         if result.is_none() || !valid {
             return false;
         }
+    }
+    true
+}
+
+/// A matching first timestamp only guarantees continuity if the entire clip
+/// can receive the same adjustment when the player fetches it.
+pub(crate) fn continues(data: &[u8], offset: i64, expected: i64) -> bool {
+    first_video(data).is_some_and(|v| (v + offset) & MASK == expected)
+        && patches(data, offset, |_, _| {})
+}
+
+/// Return false and leave the input intact if any packet has unsupported fields.
+pub fn translate(data: &mut [u8], offset: i64) -> bool {
+    // Stage just the five-byte patches so malformed late packets cannot cause a partial shift.
+    let mut edits = Vec::new();
+    if !patches(data, offset, |i, bytes| edits.push((i, bytes))) {
+        return false;
     }
     for (i, bytes) in edits {
         data[i..i + 5].copy_from_slice(&bytes);
@@ -203,6 +222,28 @@ mod tests {
         expected[PACKET + 1] &= !0x40;
         assert_eq!(&video[..payload], &expected[PACKET..PACKET + payload]);
         assert_eq!(&video[payload..], &before[payload..]);
+    }
+
+    #[test]
+    fn split_audio_header_prevents_a_seamless_shift() {
+        let start = 4 * HZ;
+        let offset = 10 * HZ;
+        let data = packet_pair(start);
+        assert!(continues(&data, offset, start + offset));
+        for size in [1, 2, 3, 13] {
+            let mut split = data.clone();
+            split.extend([0x47, 0x41, 1, 0x32, (PACKET - 5 - size) as u8, 0]);
+            split.resize(3 * PACKET - size, 0xff);
+            split.extend(&data[4..4 + size]);
+            split.extend([0x47, 0x01, 1, 0x13]);
+            split.extend(&data[4 + size..PACKET]);
+            split.resize(4 * PACKET, 0xff);
+            assert_eq!(first_video(&split), Some(start));
+            assert!(!continues(&split, offset, start + offset));
+            let before = split.clone();
+            assert!(!translate(&mut split, offset));
+            assert_eq!(split, before);
+        }
     }
 
     #[test]

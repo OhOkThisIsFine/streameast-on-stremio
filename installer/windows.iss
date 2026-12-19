@@ -37,8 +37,8 @@ RestartApplications=no
 SolidCompression=yes
 
 [Files]
-Source: "..\target\release\streameast-launcher.exe"; DestDir: "{app}"; DestName: "{#Launcher}"; Flags: ignoreversion; Check: NeedsFile('{#Launcher}', '{#LauncherHash}')
-Source: "..\target\release\streameast.exe"; DestDir: "{app}\{#ReleaseDir}"; Flags: ignoreversion; Check: NeedsFile('{#ReleaseDir}\streameast.exe', '{#WorkerHash}')
+Source: "..\target\windows-payload\streameast-launcher.exe"; DestDir: "{app}"; DestName: "{#Launcher}"; Flags: ignoreversion; Check: NeedsFile('{#Launcher}', '{#LauncherHash}')
+Source: "..\target\windows-payload\streameast.exe"; DestDir: "{app}\{#ReleaseDir}"; Flags: ignoreversion; Check: NeedsFile('{#ReleaseDir}\streameast.exe', '{#WorkerHash}')
 Source: "..\target\setup-deps\node.exe"; DestDir: "{app}\{#ReleaseDir}"; Flags: ignoreversion; Check: NeedsFile('{#ReleaseDir}\node.exe', '{#NodeHash}')
 Source: "..\target\setup-deps\Node-LICENSE.txt"; DestDir: "{app}\{#ReleaseDir}"; Flags: ignoreversion
 
@@ -52,11 +52,12 @@ Name: "{userprograms}\StreamEast for Stremio"; Filename: "{app}\{#Launcher}"; Pa
 [UninstallDelete]
 Type: files; Name: "{app}\current.txt"
 Type: files; Name: "{app}\previous.txt"
+Type: files; Name: "{app}\launcher.lock"
 
 [Code]
 var
   Player: String;
-  NewInstall: Boolean;
+  NewInstall, SelectionFailed: Boolean;
 
 function PlayerPath(Param: String): String;
 begin
@@ -88,6 +89,26 @@ begin
 #endif
 end;
 
+procedure CheckPlayerCommand(Cmd: String);
+var
+  Ending: Integer;
+begin
+  Cmd := Trim(Cmd);
+  if Copy(Cmd, 1, 1) = '"' then begin
+    Delete(Cmd, 1, 1);
+    Ending := Pos('"', Cmd) - 1;
+  end else begin
+    Ending := Pos('stremio-shell-ng.exe', Lowercase(Cmd));
+    if Ending = 0 then Exit;
+    Ending := Ending + Length('stremio-shell-ng.exe') - 1;
+    if (Ending < Length(Cmd)) and (Cmd[Ending + 1] > ' ') then Exit;
+  end;
+  if Ending <= 0 then Exit;
+  Cmd := Copy(Cmd, 1, Ending);
+  if (CompareText(ExtractFileName(Cmd), 'stremio-shell-ng.exe') = 0) and FileExists(Cmd) then
+    Player := Cmd;
+end;
+
 function InitializeSetup: Boolean;
 var
   TestOnly: Boolean;
@@ -101,16 +122,12 @@ begin
 #ifdef Fixture
   if not TestOnly then Exit;
   Player := ExpandConstant('{src}\sandbox\Stremio\stremio-shell-ng.exe');
+  CheckPlayerCommand(ExpandConstant('{src}\sandbox\Moved\stremio-shell-ng.exe') + ' "%1"');
 #else
   if TestOnly then Exit;
   Player := ExpandConstant('{localappdata}\Programs\Stremio\stremio-shell-ng.exe');
-  if RegQueryStringValue(HKCR, 'stremio\shell\open\command', '', Cmd) and
-     (Copy(Cmd, 1, 1) = '"') then begin
-    Delete(Cmd, 1, 1);
-    Cmd := Copy(Cmd, 1, Pos('"', Cmd) - 1);
-    if (CompareText(ExtractFileName(Cmd), 'stremio-shell-ng.exe') = 0) and FileExists(Cmd) then
-      Player := Cmd;
-  end;
+  if RegQueryStringValue(HKCR, 'stremio\shell\open\command', '', Cmd) then
+    CheckPlayerCommand(Cmd);
 #endif
   Result := FileExists(Player);
   if not Result then
@@ -128,9 +145,29 @@ end;
 function MoveFileEx(FromFile, ToFile: String; Flags: Cardinal): Boolean;
   external 'MoveFileExW@kernel32.dll stdcall';
 
+function WriteSelection(Path: String; Key: AnsiString): Boolean;
+var
+  Staged: String;
+begin
+  Staged := Path + '.new';
+  Result := SaveStringToFile(Staged, Key, False) and MoveFileEx(Staged, Path, 1);
+  if not Result then DeleteFile(Staged);
+end;
+
+function InstalledWorker(Key: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if Length(Key) <> 64 then Exit;
+  for I := 1 to Length(Key) do
+    if Pos(Key[I], '0123456789abcdef') = 0 then Exit;
+  Result := not NeedsFile('releases\' + Key + '\streameast.exe', Key);
+end;
+
 procedure SelectWorker;
 var
-  Current, Staged: String;
+  Current, Previous: String;
   Old: AnsiString;
 begin
   if NeedsFile('{#Launcher}', '{#LauncherHash}') or
@@ -141,23 +178,23 @@ begin
   NewInstall := not FileExists(Current);
   if not NewInstall then begin
     if not LoadStringFromFile(Current, Old) then RaiseException('Could not read the selected release.');
-    if Trim(String(Old)) = '{#WorkerHash}' then Exit;
-    if not SaveStringToFile(ExpandConstant('{app}\previous.txt'), Old, False) then
-      RaiseException('Could not save the previous release.');
+    Previous := Lowercase(Trim(String(Old)));
+    if Previous = '{#WorkerHash}' then Exit;
+    if not InstalledWorker(Previous) then Previous := '';
   end;
   // Publish only after every file is ready. Existing sessions can keep reading.
-  Staged := Current + '.new';
-  if not SaveStringToFile(Staged, '{#WorkerHash}', False) or
-     not MoveFileEx(Staged, Current, 1) then begin
-    DeleteFile(Staged);
+  if not WriteSelection(Current, '{#WorkerHash}') then
     RaiseException('Could not select the installed release.');
-  end;
+  // A failed repair must leave a working fallback intact. Never roll back
+  // installed files after committing current.txt if the backup is locked.
+  if (Previous <> '') and not WriteSelection(ExpandConstant('{app}\previous.txt'), AnsiString(Previous)) then
+    Log('Could not update the previous release. Keeping the existing fallback.');
 end;
 
 procedure UpdateShortcut(Folder, Name: String; Restore: Boolean);
 var
   Path, Backup, Root, Target: String;
-  Shell, Link: Variant;
+  Shell, Link, Original: Variant;
   Managed: Boolean;
 begin
   Path := AddBackslash(Folder) + 'Stremio.lnk';
@@ -177,6 +214,16 @@ begin
   if not Managed then begin
     if (CompareText(Target, Player) <> 0) or (String(Link.Arguments) <> '') then Exit;
     if not FileCopy(Path, Backup, False) then Exit;
+  end else if FileExists(Backup) then begin
+    Original := Shell.CreateShortcut(Backup);
+    Target := Original.TargetPath;
+    if (CompareText(Target, Player) <> 0) and
+       (CompareText(ExtractFileName(Target), 'stremio-shell-ng.exe') = 0) then begin
+      if CompareText(String(Original.WorkingDirectory), ExtractFileDir(Target)) = 0 then
+        Original.WorkingDirectory := ExtractFileDir(Player);
+      Original.TargetPath := Player;
+      Original.Save;
+    end;
   end;
   Link.TargetPath := Root + '\{#Launcher}';
   Link.Arguments := '"' + Player + '"';
@@ -202,11 +249,19 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then begin
+    SelectionFailed := True;
     SelectWorker;
+    SelectionFailed := False;
     Shortcuts(False);
     // Ordinary [Run] entries fire before this step selects the worker.
     OpenAddon;
   end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  // Inno can report success after a post-install exception.
+  if SelectionFailed then Result := 1 else Result := 0;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

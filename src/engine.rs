@@ -138,6 +138,8 @@ struct Counters {
 #[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 struct State {
     peers: Vec<Peer>,
+    #[cfg_attr(feature = "desktop", serde(skip))]
+    provisional: bool,
     active: Option<usize>,
     view: Option<View>,
     splice: Option<Switch>,
@@ -253,7 +255,12 @@ impl State {
             .filter_map(|(i, p)| {
                 let proof = p.evidence.as_ref()?;
                 let view = p.raw.as_ref()?;
-                let matched = proof.locate(segment, &view.window, false)?;
+                let matched = proof.locate_in(
+                    &self.view.as_ref()?.window.segments,
+                    segment,
+                    &view.window,
+                    false,
+                )?;
                 let other = &view.links[&matched.name];
                 (other != url).then_some((i, p, proof, other))
             })
@@ -299,6 +306,33 @@ impl State {
             timeout: interval(budget),
         }
     }
+    fn behind_cursor(&self, name: &str) -> bool {
+        let Some(view) = &self.view else { return false };
+        let index = |key: &str| {
+            view.window
+                .segments
+                .iter()
+                .position(|segment| segment.name == key)
+        };
+        index(name)
+            .zip(index(&self.last))
+            .is_some_and(|(requested, last)| requested < last)
+    }
+
+    fn segment_failed(&mut self, i: usize, name: &str) {
+        if !self.used.contains(name)
+            && !self.behind_cursor(name)
+            && self
+                .view
+                .as_ref()
+                .is_some_and(|view| view.links.contains_key(name))
+        {
+            self.pending = true;
+            self.counters.errors += 1;
+            self.peers[i].failures += 1;
+        }
+    }
+
     fn prune(&mut self) {
         self.retired.retain(|name, (_, end)| {
             if Instant::now() < *end {
@@ -433,11 +467,17 @@ impl Engine {
         })
     }
 
+    #[cfg(feature = "desktop")]
+    pub(crate) fn begin_discovery(&self) {
+        self.state.lock().unwrap().provisional = true;
+    }
+
     /// Finish discovery without renumbering the feeds used by the player,
     /// existing segment URLs or in-flight probes.
     #[cfg(feature = "desktop")]
     pub(crate) fn merge_sources(&self, choices: Vec<Broadcast>) {
         let mut state = self.state.lock().unwrap();
+        state.provisional = false;
         for source in choices {
             if let Some(peer) = state.peers.iter_mut().find(|p| p.url == source.url) {
                 for backup in source.backups {
@@ -464,6 +504,9 @@ impl Engine {
             s.last.clear();
             s.last_media = None;
             s.last_access = None;
+            s.used.clear();
+            s.pending = false;
+            s.shift = 0;
             s.awaiting_cut = false;
             s.next_pts = None;
             s.play_until = None;
@@ -529,9 +572,46 @@ impl Engine {
         rx
     }
 
+    fn try_start(&self, index: usize, view: View) -> Option<String> {
+        let view = view.startup();
+        let first = &view.window.segments[view.window.segments.len().saturating_sub(3)];
+        let url = &view.links[&first.name];
+        self.buffer.retain(&[url]);
+        let result = self.buffer.fetch(url, None, interval(view.window.target));
+        let mut s = self.state.lock().unwrap();
+        match result {
+            Ok(clip) => {
+                s.peers[index].transfer = clip.elapsed;
+                s.active = Some(index);
+                Some(s.publish(view))
+            }
+            Err(_) => {
+                s.counters.rejected += 1;
+                s.peers[index].failures += 1;
+                None
+            }
+        }
+    }
+
     fn startup(&self) -> Result<String> {
-        let indices: Vec<_> = (0..self.state.lock().unwrap().peers.len()).collect();
+        let (indices, live_only) = {
+            let s = self.state.lock().unwrap();
+            (
+                (0..s.peers.len()).collect::<Vec<_>>(),
+                s.provisional || s.peers.len() > 1,
+            )
+        };
         let probes = self.race(&indices);
+        let record = |(i, result): (usize, Result<Loaded>)| {
+            let loaded = result.ok()?;
+            if live_only && !loaded.view.window.live {
+                return None;
+            }
+            let mut s = self.state.lock().unwrap();
+            s.counters.startup += loaded.bytes;
+            s.peers[i].update(loaded, Instant::now());
+            Some(i)
+        };
         let mut ready = Vec::new();
         let mut deadline = None::<Instant>;
         loop {
@@ -541,52 +621,39 @@ impl Engine {
                     .ok(),
                 None => probes.recv().ok(),
             };
-            let Some((i, result)) = result else { break };
-            let Ok(loaded) = result else { continue };
-            if !loaded.view.window.live && indices.len() > 1 {
-                continue;
-            }
+            let Some(response) = result else { break };
+            let Some(i) = record(response) else { continue };
+            let s = self.state.lock().unwrap();
+            let peer = &s.peers[i];
             if deadline.is_none() {
-                deadline = Instant::now().checked_add(interval(loaded.view.window.target / 2.0));
+                let target = peer.raw.as_ref().unwrap().window.target;
+                deadline = Instant::now().checked_add(interval(target / 2.0));
             }
-            let mut s = self.state.lock().unwrap();
-            s.counters.startup += loaded.bytes;
-            s.peers[i].update(loaded, Instant::now());
-            ready.push((i, s.peers[i].headroom()));
+            ready.push((i, peer.headroom()));
         }
         ready.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        self.state.lock().unwrap().counters.rejected += (indices.len() - ready.len()) as u64;
-        for (i, _) in ready {
-            let view = self.state.lock().unwrap().peers[i]
-                .raw
-                .clone()
-                .unwrap()
-                .startup();
-            let first = &view.window.segments[view.window.segments.len().saturating_sub(3)];
-            let url = &view.links[&first.name];
-            self.buffer.retain(&[url]);
-            if let Ok(clip) = self.buffer.fetch(url, None, interval(view.window.target)) {
-                let mut s = self.state.lock().unwrap();
-                s.peers[i].transfer = clip.elapsed;
-                s.active = Some(i);
-                return Ok(s.publish(view));
-            }
-            let mut s = self.state.lock().unwrap();
-            s.counters.rejected += 1;
-            s.peers[i].failures += 1;
+        // The ranking window only limits startup latency. If the ranked feeds
+        // fail validation, consume later responses before giving up.
+        let ranked = ready.into_iter().map(|(i, _)| i);
+        let mut unranked = indices.len() - ranked.len();
+        let late = probes
+            .into_iter()
+            .filter_map(record)
+            .inspect(|_| unranked -= 1);
+        let playable = ranked.chain(late).find_map(|i| {
+            let view = self.state.lock().unwrap().peers[i].raw.clone().unwrap();
+            self.try_start(i, view)
+        });
+        self.state.lock().unwrap().counters.rejected += unranked as u64;
+        if let Some(body) = playable {
+            return Ok(body);
         }
         for i in indices {
-            if let Some(view) = self.mirror(i, None) {
-                let view = view.startup();
-                let first = &view.window.segments[view.window.segments.len().saturating_sub(3)];
-                if self
-                    .buffer
-                    .fetch(&view.links[&first.name], None, interval(view.window.target))
-                    .is_ok()
+            while let Some(view) = self.mirror(i, None) {
+                if (!live_only || view.window.live)
+                    && let Some(body) = self.try_start(i, view)
                 {
-                    let mut s = self.state.lock().unwrap();
-                    s.active = Some(i);
-                    return Ok(s.publish(view));
+                    return Ok(body);
                 }
             }
         }
@@ -605,11 +672,20 @@ impl Engine {
                 Some((url, loaded))
             });
             let mut s = self.state.lock().unwrap();
-            let peer = &mut s.peers[i];
-            peer.backups.pop_front();
+            s.peers[i].backups.pop_front();
             let Some((url, loaded)) = resolved else {
                 continue;
             };
+            if s.active == Some(i)
+                && s.peers[i]
+                    .raw
+                    .as_ref()
+                    .is_some_and(|old| loaded.view.edge().sequence < old.edge().sequence)
+            {
+                s.counters.rollbacks += 1;
+                continue;
+            }
+            let peer = &mut s.peers[i];
             if let Some(name) = required {
                 let before = peer.raw.as_ref()?.window.get(name)?;
                 if loaded.view.window.get(name) != Some(before) {
@@ -618,14 +694,26 @@ impl Engine {
             }
             peer.url = url;
             peer.update(loaded, Instant::now());
-            return peer.raw.clone();
+            let replacement = peer.raw.clone()?;
+            if required.is_some()
+                && let Some(view) = &mut s.view
+            {
+                // Existing local URLs must keep working before the next reload.
+                for item in &view.window.segments {
+                    if replacement.window.get(&item.name) == Some(item) {
+                        view.links
+                            .insert(item.name.clone(), replacement.links[&item.name].clone());
+                    }
+                }
+            }
+            return Some(replacement);
         }
     }
     pub fn playlist(self: &Arc<Self>) -> Result<String> {
         let _guard = self.reload.lock().unwrap();
-        let (current, pending, old) = {
+        let (current, pending, errors, old) = {
             let s = self.state.lock().unwrap();
-            (s.active, s.pending, s.view.clone())
+            (s.active, s.pending, s.counters.errors, s.view.clone())
         };
         let Some(i) = current else {
             return self.startup();
@@ -745,7 +833,10 @@ impl Engine {
             return Ok(previous.body);
         }
         let mut s = self.state.lock().unwrap();
-        s.pending = false;
+        // Only consume failures known before this reload started.
+        if s.counters.errors == errors {
+            s.pending = false;
+        }
         if let Some(item) = next.window.following(&s.last) {
             let plan = s.plan(item, &next.links[&item.name], next.window.target);
             self.buffer
@@ -755,10 +846,19 @@ impl Engine {
         Ok(s.publish(next))
     }
     pub fn segment(self: &Arc<Self>, name: &str) -> Result<Bytes> {
-        let (i, view, item, plan, edited) = {
+        self.read_segment(name, true)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn segment_head(self: &Arc<Self>, name: &str) -> Result<Bytes> {
+        self.read_segment(name, false)
+    }
+
+    fn read_segment(self: &Arc<Self>, name: &str, deliver: bool) -> Result<Bytes> {
+        let (i, original, item, plan, edited) = {
             let mut s = self.state.lock().unwrap();
             s.prune();
-            let view = s.view.clone().context("no playlist")?;
+            let view = s.view.as_ref().context("no playlist")?;
             let edited = s.edits.get(name).cloned();
             let Some(item) = view.window.get(name).cloned() else {
                 if let Some((url, _)) = s.retired.get(name).cloned() {
@@ -778,42 +878,18 @@ impl Engine {
             if s.peers.len() == 1 || !view.window.live || s.last.is_empty() {
                 plan.timeout = SOCKET_TIMEOUT;
             }
-            (i, view, item, plan, edited)
+            (i, view.links[name].clone(), item, plan, edited)
         };
-        let clip = match edited.map_or_else(|| plan.fetch(&self.buffer), Ok) {
+        let result = edited.map_or_else(|| plan.fetch(&self.buffer), Ok);
+        // A HEAD response needs the length but sends no footage.
+        if !deliver {
+            return result.map(|clip| clip.bytes);
+        }
+        let clip = match result {
             Ok(clip) => clip,
-            Err(err) => {
-                {
-                    let mut s = self.state.lock().unwrap();
-                    if s.active == Some(i)
-                        && s.peers.len() > 1
-                        && view.window.live
-                        && !s.last.is_empty()
-                    {
-                        // Let the next playlist refresh recover now. A chain of
-                        // mirror page requests would block it behind this URI.
-                        s.pending = true;
-                        s.counters.errors += 1;
-                        s.peers[i].failures += 1;
-                        return Err(err);
-                    }
-                }
-                let _guard = self.reload.lock().unwrap();
-                if self.state.lock().unwrap().active != Some(i) {
-                    return Err(err);
-                }
-                let retry = self
-                    .mirror(i, Some(name))
-                    .and_then(|v| self.buffer.fetch(&v.links[name], None, plan.timeout).ok());
-                let Some(clip) = retry else {
-                    let mut s = self.state.lock().unwrap();
-                    s.pending = true;
-                    s.counters.errors += 1;
-                    s.peers[i].failures += 1;
-                    return Err(err);
-                };
-                clip
-            }
+            Err(err) => self
+                .recover_segment(i, name, &original, plan.timeout)
+                .ok_or(err)?,
         };
         let mut s = self.state.lock().unwrap();
         if s.active != Some(i)
@@ -821,6 +897,26 @@ impl Engine {
             || !s.view.as_ref().is_some_and(|v| v.links.contains_key(name))
         {
             return Ok(shifted(&clip.bytes, *s.shifts.get(name).unwrap_or(&0)).0);
+        }
+        let view = s.view.clone().unwrap();
+        if s.behind_cursor(name) {
+            // Parallel reads can finish in reverse order. Use the nearest
+            // later adjustment in this continuity interval without rewinding.
+            let offset = view
+                .window
+                .segments
+                .iter()
+                .skip_while(|seg| seg.name != name)
+                .skip(1)
+                .take_while(|seg| seg.discontinuity == item.discontinuity)
+                .filter(|seg| s.used.contains(&seg.name))
+                .find_map(|seg| s.shifts.get(&seg.name).copied())
+                .unwrap_or_default();
+            let (output, shift) = shifted(&clip.bytes, offset);
+            s.shifts.insert(name.into(), shift);
+            s.used.insert(name.into());
+            s.counters.delivered += clip.bytes.len() as u64;
+            return Ok(output);
         }
         let output = s.deliver(&item, &view, &clip);
         let ahead = view
@@ -842,6 +938,47 @@ impl Engine {
             self.probe(Some((view, item, reference)));
         }
         Ok(output)
+    }
+
+    fn recover_segment(
+        &self,
+        i: usize,
+        name: &str,
+        original: &str,
+        timeout: Duration,
+    ) -> Option<Clip> {
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.active != Some(i) {
+                return None;
+            }
+            if s.peers.len() > 1 && s.view.as_ref()?.window.live && !s.last.is_empty() {
+                // Let a playlist reload switch feeds without waiting for mirror discovery.
+                s.segment_failed(i, name);
+                return None;
+            }
+        }
+        let _guard = self.reload.lock().unwrap();
+        // Another segment may have switched mirrors while we waited.
+        let current = {
+            let s = self.state.lock().unwrap();
+            if s.active != Some(i) {
+                return None;
+            }
+            s.view.as_ref()?.links.get(name)?.clone()
+        };
+        if current != original
+            && let Ok(clip) = self.buffer.fetch(&current, None, timeout)
+        {
+            return Some(clip);
+        }
+        while let Some(view) = self.mirror(i, Some(name)) {
+            if let Ok(clip) = self.buffer.fetch(&view.links[name], None, timeout) {
+                return Some(clip);
+            }
+        }
+        self.state.lock().unwrap().segment_failed(i, name);
+        None
     }
     fn probe(self: &Arc<Self>, reference: Option<ProbeReference>) {
         let mut s = self.state.lock().unwrap();
@@ -899,7 +1036,9 @@ impl Engine {
             let candidate = peer
                 .evidence
                 .as_ref()
-                .and_then(|proof| proof.locate(&item, &other.window, false))
+                .and_then(|proof| {
+                    proof.locate_in(&main.window.segments, &item, &other.window, false)
+                })
                 .or_else(|| {
                     alignment::sample_point(&main.window, &item, &other.window, main.held_back)
                 });
@@ -1046,7 +1185,9 @@ impl Engine {
                     (&peer.raw, &peer.evidence, peer.checked)
                     && peer.healthy()
                     && checked.elapsed().as_secs_f64() < view.window.target / 2.0
-                    && proof.locate(&after, &view.window, false).is_some()
+                    && proof
+                        .locate_in(&old.window.segments, &after, &view.window, false)
+                        .is_some()
                 {
                     ready.insert(idx, None);
                 }
@@ -1088,7 +1229,8 @@ impl Engine {
                         .as_ref()
                         .zip(p.evidence.as_ref())
                         .is_some_and(|(last, e)| {
-                            e.locate(last, &fresh.window, false) == Some(fresh.edge())
+                            e.locate_in(&old.window.segments, last, &fresh.window, false)
+                                == Some(fresh.edge())
                         });
                     if ended
                         || p.age() >= 1.5 * fresh.window.target
@@ -1111,10 +1253,14 @@ impl Engine {
                 let after = successor(anchor);
                 let mut start = proof
                     .as_ref()
-                    .and_then(|e| e.locate(&after, &fresh.window, false));
+                    .and_then(|e| e.locate_in(&old.window.segments, &after, &fresh.window, false));
                 let mut seamless =
                     start.is_some() && last.as_ref() == Some(old.edge()) && next_pts.is_some();
-                start = start.or_else(|| proof.as_ref()?.locate(&after, &fresh.window, true));
+                start = start.or_else(|| {
+                    proof
+                        .as_ref()?
+                        .locate_in(&old.window.segments, &after, &fresh.window, true)
+                });
                 if start.is_none()
                     && let Some(last) = &last
                 {
@@ -1152,8 +1298,7 @@ impl Engine {
                         .buffer
                         .fetch(first, None, interval(fresh.window.target))?;
                     let seamless = seamless
-                        && timing::first_video(&clip.bytes).map(|v| (v + shift) & timing::MASK)
-                            == next_pts;
+                        && next_pts.is_some_and(|pts| timing::continues(&clip.bytes, shift, pts));
                     if !seamless {
                         switch = Switch::new(Some(&old.window), &fresh.window, start, false)?;
                         local = fresh.rewritten(switch.rewrite(&fresh.body)?)?;
@@ -1268,8 +1413,14 @@ fn cut_position<'a>(
         })
         .and_then(|e| e.project(after, true));
     let when = match projected {
-        Some(Position::Sequence(n)) if window.segments.iter().all(|s| s.sequence.is_some()) => {
-            // Only compare sequence numbers in a measured correspondence.
+        Some(Position::Sequence(n))
+            if window
+                .segments
+                .iter()
+                .all(|s| s.sequence.is_some_and(|seq| i128::from(seq) != n)) =>
+        {
+            // Only consult a projection outside this window. Inside it,
+            // locate_in already rejected the projected clip as unreliable.
             return window
                 .segments
                 .iter()

@@ -10,7 +10,10 @@ use serde_json::Value;
 use std::{
     fs,
     process::Command,
-    sync::{Arc, OnceLock, atomic::AtomicBool},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Instant,
 };
@@ -97,6 +100,7 @@ fn generate() -> Result<Vec<Vec<u8>>> {
 struct Fixture {
     clips: Vec<Vec<u8>>,
     start: OnceLock<Instant>,
+    primary_started: AtomicBool,
 }
 
 impl Source for Fixture {
@@ -145,6 +149,14 @@ impl Loader for Fixture {
             .context("unexpected file")?
             .parse::<usize>()?;
         ensure!(second || index < WINDOW, "induced primary outage");
+        if second {
+            ensure!(
+                self.primary_started.load(Ordering::Relaxed),
+                "standby before primary startup"
+            );
+        } else {
+            self.primary_started.store(true, Ordering::Relaxed);
+        }
         let offset = if second { WINDOW } else { 0 };
         self.clips
             .get(index + offset)
@@ -233,6 +245,7 @@ fn independent_source_change_preserves_mpv_clock() -> Result<()> {
     let fixture = Arc::new(Fixture {
         clips: generate()?,
         start: OnceLock::new(),
+        primary_started: AtomicBool::new(false),
     });
     let server = Server::with_source(0, fixture.clone(), fixture)?;
     ensure!(server.port() != 7000, "reserved for the installed add-on");

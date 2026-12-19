@@ -1,4 +1,4 @@
-//! An outage occurs after scene time 4s. The other feed begins at 3s with
+//! An outage occurs after scene time 4s or 5s. The other feed begins at 3s with
 //! independent transport timestamps, a smaller picture and lower audio bitrate.
 #![cfg(not(target_os = "android"))]
 
@@ -15,7 +15,7 @@ use std::{
 };
 use streameast::{buffer::Loader, engine::Engine, provider::Broadcast, timeline, timing};
 
-fn clip(start: u64, width: u64, bitrate: &str) -> Result<Vec<u8>> {
+fn clip(start: u64, duration: i64, width: u64, bitrate: &str) -> Result<Vec<u8>> {
     let generated = Command::new("ffmpeg")
         .args([
             "-v",
@@ -32,13 +32,15 @@ fn clip(start: u64, width: u64, bitrate: &str) -> Result<Vec<u8>> {
             "-ss",
             &start.to_string(),
             "-t",
-            "4",
+            &duration.to_string(),
             "-c:v",
             "libx264",
             "-preset",
             "ultrafast",
             "-vf",
             &format!("scale={width}:-2"),
+            "-af",
+            &format!("atrim=end={}", start + 4),
             "-c:a",
             "aac",
             "-b:a",
@@ -134,6 +136,7 @@ fn audio(data: &[u8]) -> Result<Vec<Packet>> {
 }
 
 struct Feeds {
+    duration: i64,
     original: Vec<u8>,
     overlap: Vec<u8>,
     following: Vec<u8>,
@@ -156,12 +159,23 @@ impl Loader for Feeds {
                 },
                 _ => bail!("unexpected source"),
             };
+            let duration = if source == "first" { self.duration } else { 4 };
             let mut body = format!(
-                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{}\n",
+                "#EXTM3U\n#EXT-X-TARGETDURATION:{duration}\n#EXT-X-MEDIA-SEQUENCE:{}\n",
                 range.start()
             );
             for n in range {
-                writeln!(body, "#EXTINF:4,\n{n}.ts")?;
+                // With different clip lengths, locate the cut by scene time
+                // so both fixtures exercise the same pair of media files.
+                if self.duration != 4 && matches!(n, 104 | 502 | 503) {
+                    let time = match n {
+                        104 => 0,
+                        502 => 3,
+                        _ => 7,
+                    };
+                    writeln!(body, "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:0{time}Z")?;
+                }
+                writeln!(body, "#EXTINF:{duration},\n{n}.ts")?;
             }
             return Ok(body.into_bytes());
         }
@@ -172,7 +186,10 @@ impl Loader for Feeds {
         match (source, n) {
             ("first", 100..=104) => {
                 let mut data = self.original.clone();
-                ensure!(timing::translate(&mut data, (n - 100) * 4 * timing::HZ));
+                ensure!(timing::translate(
+                    &mut data,
+                    (n - 100) * self.duration * timing::HZ
+                ));
                 Ok(data)
             }
             ("first", 105) => bail!("induced player segment failure"),
@@ -189,11 +206,24 @@ impl Loader for Feeds {
 #[test]
 #[ignore = "requires FFmpeg and FFprobe with libx264"]
 fn one_second_replay_is_removed_from_both_tracks() -> Result<()> {
-    let mut following = clip(7, 160, "48k")?;
+    check_cut(4)
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe with libx264"]
+fn outgoing_picture_continues_one_second_past_audio() -> Result<()> {
+    check_cut(5)
+}
+
+fn check_cut(duration: i64) -> Result<()> {
+    let overlap = duration - 3;
+    let remaining = 4 - overlap;
+    let mut following = clip(7, 4, 160, "48k")?;
     ensure!(timing::translate(&mut following, 4 * timing::HZ));
     let feeds = Arc::new(Feeds {
-        original: clip(0, 320, "96k")?,
-        overlap: clip(3, 160, "48k")?,
+        duration,
+        original: clip(0, duration, 320, "96k")?,
+        overlap: clip(3, 4, 160, "48k")?,
         following,
         backup_start: 500.into(),
         overlap_reads: 0.into(),
@@ -218,13 +248,13 @@ fn one_second_replay_is_removed_from_both_tracks() -> Result<()> {
     let cut = playlist()?;
     assert_eq!(engine.status()["activeSource"], 2);
     assert_eq!(engine.status()["overlapTrims"], 1, "{}", engine.status());
-    assert_eq!(engine.status()["lastOverlapTrimSeconds"], 1.0);
+    assert_eq!(engine.status()["lastOverlapTrimSeconds"], overlap as f64);
     assert_eq!(engine.status()["lastAlignment"], "trimmed");
     assert_eq!(engine.status()["sampleBytes"], 0);
     assert_eq!(cut.segments.len(), 1);
     let first = &cut.segments[0];
     assert_eq!(first.sequence, Some(106));
-    assert_eq!(first.duration, 3.0);
+    assert_eq!(first.duration, remaining as f64);
     let trimmed = engine.segment(&first.name)?;
     assert_eq!(trimmed, engine.segment(&first.name)?);
     feeds.backup_start.store(501, Ordering::Relaxed);
@@ -240,14 +270,15 @@ fn one_second_replay_is_removed_from_both_tracks() -> Result<()> {
     assert_eq!(feeds.overlap_reads.load(Ordering::Relaxed), 1);
 
     let pts = |data: &[u8]| timing::first_video(data).context("missing video timestamp");
-    assert_eq!(pts(&trimmed)? - pts(&before)?, 4 * timing::HZ);
-    assert_eq!(pts(&following)? - pts(&trimmed)?, 3 * timing::HZ);
+    assert_eq!(pts(&trimmed)? - pts(&before)?, duration * timing::HZ);
+    assert_eq!(pts(&following)? - pts(&trimmed)?, remaining * timing::HZ);
     // Retiming alone can conceal a replay. Check the decoded picture at the
     // actual edit, then verify every copied AAC packet on its own frame grid.
     const FRAME: usize = 160 * 90;
     let original = frames(&feeds.overlap)?;
     let output = frames(&trimmed)?;
-    assert_eq!(output.len(), 3 * 30 * FRAME);
+    assert_eq!(frames(&before)?.len(), duration as usize * 30 * 320 * 180);
+    assert_eq!(output.len(), remaining as usize * 30 * FRAME);
     let nearest = original
         .as_chunks::<FRAME>()
         .0
@@ -262,8 +293,8 @@ fn one_second_replay_is_removed_from_both_tracks() -> Result<()> {
         })
         .unwrap()
         .0;
-    assert_eq!(nearest, 30);
-    let cut = pts(&feeds.overlap)? + timing::HZ;
+    assert_eq!(nearest, overlap as usize * 30);
+    let cut = pts(&feeds.overlap)? + overlap * timing::HZ;
     let mut expected = audio(&feeds.overlap)?;
     expected.retain(|p| p.pts >= cut);
     assert!(!expected.is_empty());

@@ -65,7 +65,7 @@ fn event(card: ElementRef<'_>, heading: &str, link_class: &str) -> Option<Event>
         match element.value().name() {
             "a" if class(element, link_class) => {
                 href = element.attr("href");
-                name = match element.attr("aria-label").filter(|s| !s.is_empty()) {
+                name = match element.attr("aria-label").filter(|s| !s.trim().is_empty()) {
                     Some(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
                     None => label(element),
                 };
@@ -160,6 +160,16 @@ pub fn parse_directory(html: &str) -> (Vec<String>, Vec<Event>) {
 
 pub fn parse_mirror(html: &str) -> (Vec<String>, Vec<Event>) {
     parse(html, false)
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn has_schedule(html: &str) -> bool {
+    static SCHEDULE: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse(".se-live-matches, #se-live-matches").unwrap());
+    Html::parse_document(html)
+        .select(&SCHEDULE)
+        .next()
+        .is_some()
 }
 
 #[cfg(test)]

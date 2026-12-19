@@ -1,4 +1,4 @@
-#requires -Version 7.0
+#requires -Version 7.4
 # Windows prerequisites are in docs/development.md.
 param([switch]$Android, [switch]$Release, [switch]$Hosted)
 

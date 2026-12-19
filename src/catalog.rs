@@ -145,11 +145,12 @@ mod desktop {
         page: impl Fn(&str) -> Result<(String, String)> + Sync,
     ) -> Result<(Vec<String>, Vec<Event>)> {
         if !preferred.is_empty() {
+            let preferred = preferred.to_ascii_lowercase();
             ensure!(
-                mirrors.iter().any(|s| s == preferred),
+                mirrors.contains(&preferred),
                 "Preferred mirror is not listed"
             );
-            mirrors.sort_by_key(|s| s != preferred);
+            mirrors.sort_by_key(|s| *s != preferred);
         }
         ensure!(!mirrors.is_empty(), "No mirrors in directory");
         let sites = Sites::new(&mirrors);
@@ -163,7 +164,7 @@ mod desktop {
                 || if path == "/" {
                     !menu.is_empty()
                 } else {
-                    html.contains("se-live-matches")
+                    crate::schedule::has_schedule(&html)
                 };
             valid.then_some(Listing {
                 origin,
@@ -200,8 +201,8 @@ mod desktop {
             .map(|(path, owners)| {
                 owners.iter().find_map(|&index| {
                     let listing = load(&homes[index], path)?;
-                    let result = homes.iter().position(|home| *home == listing.origin)?;
-                    Some((result, listing.games))
+                    // A permitted sport alias need not also serve a home page.
+                    Some((index, listing.games))
                 })
             })
             .collect();
@@ -307,6 +308,21 @@ mod desktop {
                 games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
                 ["Basketball", "Early", "Late", "Unknown", "Football"]
             );
+        }
+
+        #[test]
+        fn sport_alias_and_blank_label_survive_a_failed_preferred_page() {
+            let (_, games) = merge(vec![B.into(), A.into()], vec![], &A.to_uppercase(), |url| {
+                if url == format!("{A}/") || url == format!("{B}/") {
+                    return Ok((url.trim_end_matches('/').into(), NBA.into()));
+                }
+                if url == format!("{A}/nba-streams/") {
+                    return Ok((A.into(), "<link href='/se-live-matches.css'>".into()));
+                }
+                assert_eq!(url, format!("{B}/nba-streams/"));
+                Ok((V.into(), "<div class='m-card'><a class='m-card__link' aria-label='   ' href='/nba/final/'>Final</a></div>".into()))
+            }).unwrap();
+            assert_eq!(games, [Event::new("/nba/final/", "Final", "NBA", false)]);
         }
 
         #[test]

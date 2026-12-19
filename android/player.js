@@ -37,23 +37,34 @@
     }
   }
 
-  let active;
+  const active = new Map();
   const finish = (id, data) => StreamEastResult.finish(id, data);
+  window.cancelPlaylist = id => {
+    const reader = active.get(id);
+    active.delete(id);
+    reader?.destroy();
+  };
   window.onerror = window.onunhandledrejection = () => finish(0, null);
   window.openFeed = config => window.seEsMain(config, (url, Loader, error) => {
     if (error || !url) return finish(0, null);
     window.loadPlaylist = (id, url, master) => {
+      const complete = data => {
+        if (!active.has(id)) return;
+        finish(id, data);
+        window.cancelPlaylist(id);
+      };
       try {
-        if (active) active.destroy();
         const Reader = Loader || PlaylistLoader;
-        active = new Reader({ loader: PlaylistLoader });
-        active.load({ url, type: master ? "manifest" : "level", responseType: "text" }, {}, {
-          onSuccess: ({ data }) => finish(id, typeof data === "string" ? data : null),
-          onError: () => finish(id, null),
-          onTimeout: () => finish(id, null)
+        active.set(id, null);
+        const reader = new Reader({ loader: PlaylistLoader });
+        active.set(id, reader);
+        reader.load({ url, type: master ? "manifest" : "level", responseType: "text" }, {}, {
+          onSuccess: ({ data }) => complete(typeof data === "string" ? data : null),
+          onError: () => complete(null),
+          onTimeout: () => complete(null)
         });
       } catch {
-        finish(id, null);
+        complete(null);
       }
     };
     finish(0, url);

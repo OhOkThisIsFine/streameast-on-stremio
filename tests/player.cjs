@@ -36,7 +36,28 @@ test("use the supplied player loader for master, rendition and refresh", () => {
   window.loadPlaylist(3, level, false);
   assert.deepEqual(reads, [["manifest", master], ["level", level], ["level", level]]);
   assert.deepEqual(messages, [[1, "#EXTM3U"], [2, "#EXTM3U"], [3, null]]);
-  assert.equal(destroyed, 2);
+  assert.equal(destroyed, 3);
+});
+
+test("an independent retry can win without discarding the outstanding read", () => {
+  const reads = [], destroyed = [];
+  class Loader {
+    load(_, __, callbacks) {
+      this.index = reads.push(callbacks);
+    }
+    destroy() { destroyed.push(this.index); }
+  }
+  const { window, messages } = player(Loader, () => assert.fail("unexpected direct playlist request"));
+  window.loadPlaylist(1, level, false);
+  window.loadPlaylist(2, level, false);
+  assert.deepEqual(destroyed, []);
+  reads[1].onSuccess({ data: "retry" });
+  assert.deepEqual(messages, [[2, "retry"]]);
+  assert.deepEqual(destroyed, [2]);
+  window.cancelPlaylist(1);
+  reads[0].onSuccess({ data: "late" });
+  assert.deepEqual(messages, [[2, "retry"]]);
+  assert.deepEqual(destroyed, [2, 1]);
 });
 
 test("the base loader only reads playlists from the configured HTTPS host", async () => {

@@ -51,7 +51,12 @@ impl Loader for Http {
         if response.status() == reqwest::StatusCode::FORBIDDEN {
             diagnostics::report("Media request forbidden", url);
         }
-        ensure!(response.status().is_success(), "upstream unavailable");
+        // No byte range was requested. A 206 can have valid TS packets
+        // and the right Content-Length for only part of a clip.
+        ensure!(
+            response.status() == reqwest::StatusCode::OK,
+            "upstream unavailable"
+        );
         let size = response.content_length();
         if let (Some(allowed), Some(expected)) = (budget, size)
             && expected > allowed as u64
@@ -109,10 +114,11 @@ pub struct Clip {
     pub elapsed: f64,
 }
 type Outcome = Option<Clip>;
+type Listener = mpsc::Sender<(bool, Outcome)>;
 #[derive(Default)]
 struct Slot {
     result: Option<Outcome>,
-    listeners: Vec<mpsc::Sender<Outcome>>,
+    listeners: Vec<(Listener, bool)>,
 }
 struct Job {
     stop: Arc<AtomicBool>,
@@ -124,18 +130,18 @@ impl Drop for Job {
     }
 }
 impl Job {
-    fn subscribe(&self, tx: &mpsc::Sender<Outcome>) {
+    fn subscribe(&self, tx: &Listener, backup: bool) {
         let mut slot = self.slot.lock().unwrap();
         if let Some(done) = &slot.result {
-            let _ = tx.send(done.clone());
+            let _ = tx.send((backup, done.clone()));
         } else {
-            slot.listeners.push(tx.clone());
+            slot.listeners.push((tx.clone(), backup));
         }
     }
     fn finish(slot: &Mutex<Slot>, result: Outcome) {
         let mut state = slot.lock().unwrap();
-        for tx in state.listeners.drain(..) {
-            let _ = tx.send(result.clone());
+        for (tx, backup) in state.listeners.drain(..) {
+            let _ = tx.send((backup, result.clone()));
         }
         state.result = Some(result);
     }
@@ -240,13 +246,13 @@ impl Buffer {
         let remaining = || timeout.saturating_sub(start.elapsed());
         let (tx, rx) = mpsc::channel();
         let first = self.get(url);
-        first.subscribe(&tx);
+        first.subscribe(&tx, false);
         let alt = backup.filter(|(other, _)| *other != url);
         let wait = alt
             .map_or(timeout, |(_, delay)| delay.min(timeout))
             .saturating_sub(start.elapsed());
         let response = rx.recv_timeout(wait);
-        if let Ok(Some(clip)) = response {
+        if let Ok((_, Some(clip))) = response {
             return Ok(clip);
         }
         let Some((other, _)) = alt.filter(|_| !remaining().is_zero()) else {
@@ -254,13 +260,13 @@ impl Buffer {
             bail!("segment unavailable")
         };
         let second = self.get(other);
-        second.subscribe(&tx);
+        second.subscribe(&tx, true);
         let pending = if response.is_ok() { 1 } else { 2 };
         for _ in 0..pending {
             match rx.recv_timeout(remaining()) {
-                Ok(Some(clip)) => {
+                Ok((from_backup, Some(clip))) => {
                     let mut cache = self.cache.lock().unwrap();
-                    if clip.url == other {
+                    if from_backup {
                         // A subsequent demand for the primary reuses the validated rescue.
                         if cache.get(url).is_some_and(|j| Arc::ptr_eq(j, &first)) {
                             cache.insert(url.to_owned(), second.clone());
@@ -270,7 +276,7 @@ impl Buffer {
                     }
                     return Ok(clip);
                 }
-                Ok(None) => continue,
+                Ok((_, None)) => continue,
                 Err(_) => break,
             }
         }
@@ -288,6 +294,39 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn whole_media_reads_reject_partial_and_truncated_responses() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/clip.ts", listener.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            for (status, length) in [
+                ("206 Partial Content\r\nContent-Range: bytes 0-187/376", 188),
+                ("200 OK", 376),
+                ("200 OK", 188),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                for line in BufReader::new(&socket).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n"
+                )
+                .unwrap();
+                let _ = socket.write_all(&[0x47; 188]);
+            }
+        });
+        let http = Http::new().unwrap();
+        assert!(http.playlist(&url).is_err());
+        assert!(http.playlist(&url).is_err());
+        assert_eq!(http.playlist(&url).unwrap(), [0x47; 188]);
+        worker.join().unwrap();
+    }
 
     #[cfg(feature = "desktop")]
     #[test]
@@ -341,6 +380,14 @@ mod tests {
         let reused = buffer.fetch("slow", None, SOCKET_TIMEOUT).unwrap();
         assert_eq!(reused.bytes.as_ptr(), clip.bytes.as_ptr());
         assert_eq!(mock.0.load(Ordering::Relaxed), 2);
+        // "slow" aliases "other". It can itself win another rescue.
+        buffer
+            .fetch("bad", Some(("slow", Duration::ZERO)), SOCKET_TIMEOUT)
+            .unwrap();
+        for alias in ["bad", "slow"] {
+            let reused = buffer.fetch(alias, None, SOCKET_TIMEOUT).unwrap();
+            assert_eq!(reused.bytes.as_ptr(), clip.bytes.as_ptr());
+        }
     }
     #[test]
     fn failed_first_request_skips_hedge_delay() {

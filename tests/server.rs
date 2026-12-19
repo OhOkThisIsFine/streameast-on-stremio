@@ -43,6 +43,9 @@ struct Fixture {
     empty: AtomicBool,
     first: Mutex<Option<Gate>>,
     gate: Mutex<Option<Gate>>,
+    ended: AtomicBool,
+    ended_read: Mutex<Option<mpsc::Sender<()>>>,
+    only_preview: AtomicBool,
     lookups: AtomicUsize,
     reads: AtomicUsize,
 }
@@ -113,11 +116,13 @@ impl Source for Fixture {
             ready(choices[0].clone());
             started.send(())?;
             finish.recv_timeout(SOCKET_TIMEOUT)?;
-            choices.push(Broadcast {
-                name: "Backup".into(),
-                url: format!("{ORIGIN}/backup.m3u8").into(),
-                backups: vec![],
-            });
+            if !self.only_preview.load(Ordering::Relaxed) {
+                choices.push(Broadcast {
+                    name: "Backup".into(),
+                    url: format!("{ORIGIN}/backup.m3u8").into(),
+                    backups: vec![],
+                });
+            }
         }
         Ok(choices)
     }
@@ -134,7 +139,18 @@ impl Loader for Fixture {
     fn read(&self, url: &str, _stop: &AtomicBool, _budget: Option<usize>) -> Result<Vec<u8>> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         match url {
-            INDEX => Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:6,\n{SEGMENT}\n").into_bytes()),
+            INDEX | "https://hs.embedse.com/backup.m3u8" => {
+                let mut playlist = format!(
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:6,\n{SEGMENT}\n"
+                );
+                if url == INDEX && self.ended.load(Ordering::Relaxed) {
+                    playlist.push_str("#EXT-X-ENDLIST\n");
+                    if let Some(read) = self.ended_read.lock().unwrap().take() {
+                        read.send(())?;
+                    }
+                }
+                Ok(playlist.into_bytes())
+            }
             SEGMENT => Ok(segment()),
             _ => bail!("Unexpected resource"),
         }
@@ -165,6 +181,10 @@ impl Local {
         } else {
             server
         };
+        Self::serve(fixture, server)
+    }
+
+    fn serve(fixture: Arc<Fixture>, server: Server) -> Self {
         let worker = server.clone();
         let base = format!("http://127.0.0.1:{}", server.port());
         Self {
@@ -280,6 +300,60 @@ fn catalog_search_escaped_poster_and_one_live_choice() {
     local.wait_for_lookup(|lookup| lookup["complete"] == true);
     assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
     assert_eq!(local.fixture.reads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn browsing_with_lazy_live_sources_allocates_no_readers_and_keeps_playback() {
+    let fixture = Arc::new(Fixture::default());
+    let server = Server::with_source(0, fixture.clone(), fixture.clone())
+        .unwrap()
+        .with_lazy_live_sources();
+    let local = Local::serve(fixture, server);
+    local.json(META);
+    let path = local.selection();
+    local.json("/meta/tv/streameast:ufc:main.json");
+    local.json("/stream/tv/streameast:ufc:main.json");
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 0);
+    let page = local.get(&path).error_for_status().unwrap().text().unwrap();
+    let clip = path.replace("index.m3u8", page.lines().last().unwrap());
+    assert_eq!(local.get(&clip).bytes().unwrap(), segment());
+    local.json("/catalog/tv/sports.json");
+    local.json("/meta/tv/streameast:nba:game-2.json");
+    assert_eq!(local.selection(), path);
+    assert_eq!(local.get(&clip).bytes().unwrap(), segment());
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn ended_preview_waits_for_discovery_before_accepting_a_finished_game() {
+    for only_preview in [false, true] {
+        let local = Local::start();
+        local.fixture.ended.store(true, Ordering::Relaxed);
+        local
+            .fixture
+            .only_preview
+            .store(only_preview, Ordering::Relaxed);
+        let (started, seen) = mpsc::channel();
+        let (finish, wait) = mpsc::channel();
+        let (read, read_preview) = mpsc::channel();
+        *local.fixture.ended_read.lock().unwrap() = Some(read);
+        *local.fixture.gate.lock().unwrap() = Some((started, wait));
+        let path = local.selection();
+        seen.recv_timeout(SOCKET_TIMEOUT).unwrap();
+        thread::scope(|scope| {
+            let player = scope.spawn(|| local.get(&path));
+            read_preview.recv_timeout(SOCKET_TIMEOUT).unwrap();
+            finish.send(()).unwrap();
+            let page = player
+                .join()
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .unwrap();
+            assert_eq!(page.contains("#EXT-X-ENDLIST"), only_preview);
+        });
+    }
 }
 
 #[test]
@@ -521,15 +595,19 @@ fn native_hls_keeps_playing_across_catalog_changes() {
     assert!(body.starts_with("#EXTM3U\n"));
     let name = body.lines().find(|line| line.ends_with(".ts")).unwrap();
     let path = stream.replace("index.m3u8", name);
-    let clip = local.get(&path).error_for_status().unwrap();
-    assert_eq!(clip.headers()["content-type"], "video/mp2t");
-    let media = segment();
-    assert_eq!(clip.content_length(), Some(media.len() as u64));
     let head = local
         .client
         .head(format!("{}{path}", local.base))
         .send()
         .unwrap();
+    let stats = &local.json("/diagnostics.json")["playback"][0];
+    assert_eq!(stats["deliveredBytes"], 0);
+    assert_eq!(stats["estimatedBufferSeconds"], 0.0);
+    assert!(stats["lastDeliverySecondsAgo"].is_null());
+    let clip = local.get(&path).error_for_status().unwrap();
+    assert_eq!(clip.headers()["content-type"], "video/mp2t");
+    let media = segment();
+    assert_eq!(clip.content_length(), Some(media.len() as u64));
     assert_eq!(
         head.headers()["content-length"],
         clip.headers()["content-length"]
@@ -543,6 +621,7 @@ fn native_hls_keeps_playing_across_catalog_changes() {
     assert_eq!(local.get(&path).bytes().unwrap(), media);
     let report = local.json("/diagnostics.json");
     assert_eq!(report["playback"][0]["activeSource"], 1);
+    assert_eq!(report["playback"][0]["deliveredBytes"], media.len());
     assert!(!report.to_string().contains("private="));
 }
 

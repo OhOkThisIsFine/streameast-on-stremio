@@ -123,7 +123,14 @@ fn staged_update_preserves_older_ports_rejects_bad_builds_and_rolls_back() {
     lookup();
     assert_eq!(diagnostics()["workerPorts"], json!([old]));
 
+    // An incomplete install can be repaired without changing current.txt.
+    let worker = site.0.join("releases").join(&second).join("streameast.exe");
+    let staged = worker.with_extension("tmp");
+    fs::rename(&worker, &staged).unwrap();
     site.select(&second);
+    lookup();
+    assert_eq!(diagnostics()["workerPorts"], json!([old]));
+    fs::rename(staged, worker).unwrap();
     assert_eq!(diagnostics()["workerPorts"], json!([old]));
     lookup();
     let updated = diagnostics();

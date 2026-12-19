@@ -20,7 +20,7 @@ Mac previews are not notarized by Apple. macOS may block them.
 1. Install [Stremio Desktop](https://www.stremio.com/downloads) if you don’t have it.
 2. Run the installer matching your processor. Choose **Yes** if asked to open Stremio.
 3. Select **Install** in Stremio.
-4. Open **Discover → TV → StreamEast**, choose a game and select **Watch Live**.
+4. Open **Discover → TV → StreamEast**, choose a live game and select **Watch Live**.
 
 If the prompt doesn’t appear, open **StreamEast for Stremio** from the Start menu.
 In **Add-ons → Add add-on**, paste `http://127.0.0.1:7000/manifest.json` and choose **Install**.
@@ -32,21 +32,21 @@ In **Add-ons → Add add-on**, paste `http://127.0.0.1:7000/manifest.json` and c
 3. Select **Open in Stremio Web** on your phone or **Open in Stremio** on TV. Use the same Stremio account and select **Install**.
 4. In Stremio, open **Discover → TV channel → StreamEast**, choose a live game and select **Watch Live**.
 
-Reopen **StreamEast** after restarting your device.
+Allow notifications if you want to reopen or stop the helper from the notification drawer. You can also stop it in **StreamEast**. Reopen **StreamEast** after restarting your device.
 
 ## Linux Setup
 
 1. Install [Stremio Desktop](https://www.stremio.com/downloads) if you don’t have it.
 2. Install the `.deb` package and open **StreamEast** from your applications menu.
 3. In Stremio, open **Add-ons → Add add-on**, paste `http://127.0.0.1:7000/manifest.json` and select **Install**.
-4. Open **Discover → TV → StreamEast**, choose a game and select **Watch Live**.
+4. Open **Discover → TV → StreamEast**, choose a live game and select **Watch Live**.
 
 ## macOS Setup
 
 1. Install [Stremio Desktop](https://www.stremio.com/downloads) if you don’t have it.
 2. Open the `.dmg`, drag **StreamEast** to **Applications** and open it.
 3. In the menu bar, select **StreamEast → Open in Stremio**, then **Install**.
-4. Open **Discover → TV → StreamEast**, choose a game and select **Watch Live**.
+4. Open **Discover → TV → StreamEast**, choose a live game and select **Watch Live**.
 
 You can leave **AirPlay Receiver** on. If another app is using the usual address, StreamEast picks a free one and remembers it. When prompted, choose **Open in Stremio → Install** once to save the new address.
 

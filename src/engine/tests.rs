@@ -152,6 +152,230 @@ fn playing_with(urls: &[&str]) -> (Arc<Feeds>, Arc<Engine>) {
     assert_eq!(timing::first_video(&last), Some(100 * TICKS));
     (feeds, engine)
 }
+#[test]
+fn late_segment_cannot_rewind_or_interrupt_newer_playback() {
+    let (feeds, engine) = playing();
+    feeds.edge.store(102, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+    let newest = names.next().unwrap();
+    let older = names.next().unwrap();
+    engine.segment(newest).unwrap();
+    engine.segment(older).unwrap();
+    engine.segment(newest).unwrap();
+    {
+        let s = engine.state.lock().unwrap();
+        assert_eq!(s.last, newest);
+        assert_eq!(s.next_pts, Some(103 * TICKS));
+    }
+    engine.buffer.retain(&[]);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    assert!(engine.segment(older).is_err());
+    assert!(!engine.state.lock().unwrap().pending);
+}
+
+#[test]
+fn an_out_of_order_read_uses_the_current_clock_after_a_reset() {
+    let (feeds, engine) = playing_with(&[PRIMARY]);
+    feeds.resets.store(true, Ordering::Relaxed);
+    feeds.edge.store(101, Ordering::Relaxed);
+    let first = engine.playlist().unwrap();
+    engine.segment(first.lines().last().unwrap()).unwrap();
+    feeds.edge.store(103, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+    let newest = names.next().unwrap();
+    let older = names.next().unwrap();
+    for (name, n) in [(newest, 103), (older, 102), (newest, 103), (older, 102)] {
+        assert_eq!(
+            timing::first_video(&engine.segment(name).unwrap()),
+            Some(n * TICKS)
+        );
+        assert_eq!(engine.state.lock().unwrap().last, newest);
+    }
+}
+
+#[test]
+fn concurrent_segment_failure_survives_playlist_publication() {
+    let (feeds, engine) = playing();
+    feeds.edge.store(102, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let name = page
+        .lines()
+        .rev()
+        .filter(|s| s.ends_with(".ts"))
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    engine.buffer.retain(&[]);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    let reader = engine.clone();
+    *feeds.on_primary_playlist.lock().unwrap() = Some(Box::new(move || {
+        assert!(reader.segment(&name).is_err());
+        Ok(())
+    }));
+    feeds.edge.store(103, Ordering::Relaxed);
+    engine.playlist().unwrap();
+    assert!(engine.state.lock().unwrap().pending);
+}
+
+#[test]
+fn reopening_an_expired_url_restarts_the_delivery_clock() {
+    let (feeds, engine) = playing_with(&[PRIMARY]);
+    feeds.edge.store(101, Ordering::Relaxed);
+    engine.state.lock().unwrap().last_access = Some(Instant::now() - interval(17.0 * DURATION));
+    engine.expire();
+    let held = engine.playlist().unwrap();
+    engine.segment(held.lines().last().unwrap()).unwrap();
+    engine.playlist().unwrap();
+    assert_eq!(engine.status()["lastSequence"], 101);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn restore_rechecks_idle_deadline_and_preserves_lookahead_accounting() {
+    let (feeds, engine) = playing_with(&[PRIMARY]);
+    let url = "https://hs.embedse.com/a/101.ts";
+    let before = engine.status()["mediaBytes"].as_u64().unwrap();
+    engine.buffer.prefetch(url);
+    let clip = engine.buffer.fetch(url, None, SOCKET_TIMEOUT).unwrap();
+    let restored = Engine::restore(&engine.checkpoint().unwrap(), feeds.clone()).unwrap();
+    assert!(restored.buffer.completed().contains_key(url));
+    assert!(restored.status()["mediaBytes"].as_u64().unwrap() >= before + clip.bytes.len() as u64);
+    // Model a worker that became ready after the old session's deadline.
+    engine.state.lock().unwrap().last_access = Some(Instant::now() - interval(17.0 * DURATION));
+    let expired = Engine::restore(&engine.checkpoint().unwrap(), feeds).unwrap();
+    assert!(!expired.active());
+    assert!(expired.buffer.completed().is_empty());
+}
+
+fn broadcast(url: &str, backups: &[&str]) -> Broadcast {
+    Broadcast {
+        name: url.into(),
+        url: url.into(),
+        backups: backups
+            .iter()
+            .map(|&address| provider::Backup {
+                origin: "https://www.streameast.ga".into(),
+                path: "/fixture".into(),
+                name: address.into(),
+            })
+            .collect(),
+    }
+}
+
+struct Mirrors {
+    offline: AtomicBool,
+    wait_for_probe: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
+}
+impl Loader for Mirrors {
+    fn resolve(&self, backup: &provider::Backup) -> Option<provider::PlaylistUrl> {
+        Some(backup.name.clone().into())
+    }
+
+    fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+        if let Some((tx, rx)) = &self.wait_for_probe {
+            if url == SECONDARY {
+                rx.lock().unwrap().recv_timeout(SOCKET_TIMEOUT)?;
+            } else if url.ends_with(".ts") && url.contains("/a/") {
+                tx.send(())?;
+                bail!("first feed failed validation")
+            }
+        }
+        if url.contains("/a/") && self.offline.load(Ordering::Relaxed) {
+            bail!("offline")
+        }
+        if url.ends_with(".m3u8") {
+            let seq = if url.contains("/stale/") { 9 } else { 10 };
+            return Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXTINF:1,\n1.ts\n#EXTINF:1,\n2.ts\n#EXTINF:1,\n3.ts\n").into_bytes());
+        }
+        if url.contains("/broken/") {
+            bail!("missing media")
+        }
+        let start = if url.contains("/b/") { TICKS } else { 0 };
+        Ok(packet(
+            start
+                + if url.ends_with("/3.ts") {
+                    timing::HZ
+                } else {
+                    0
+                },
+        ))
+    }
+}
+
+#[test]
+fn failed_validation_still_uses_a_late_playlist() {
+    let (tx, rx) = mpsc::channel();
+    let engine = Engine::new(
+        vec![broadcast(PRIMARY, &[]), broadcast(SECONDARY, &[])],
+        Arc::new(Mirrors {
+            offline: false.into(),
+            wait_for_probe: Some((tx, Mutex::new(rx))),
+        }),
+    );
+    engine.playlist().unwrap();
+    assert_eq!(engine.status()["activeSource"], 2);
+}
+
+#[test]
+fn startup_tries_the_next_mirror_when_the_first_has_no_media() {
+    let engine = Engine::new(
+        vec![broadcast(
+            PRIMARY,
+            &["https://hs.embedse.com/broken/list.m3u8", SECONDARY],
+        )],
+        Arc::new(Mirrors {
+            offline: true.into(),
+            wait_for_probe: None,
+        }),
+    );
+    engine.playlist().unwrap();
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
+}
+
+#[test]
+fn mirror_recovery_preserves_published_links_and_skips_regressions() {
+    let loader = Arc::new(Mirrors {
+        offline: false.into(),
+        wait_for_probe: None,
+    });
+    let stale = "https://hs.embedse.com/stale/list.m3u8";
+    for refresh in [true, false] {
+        loader.offline.store(false, Ordering::Relaxed);
+        let engine = Engine::new(
+            vec![broadcast(PRIMARY, &[stale, SECONDARY])],
+            loader.clone(),
+        );
+        let page = engine.playlist().unwrap();
+        loader.offline.store(true, Ordering::Relaxed);
+        if refresh {
+            assert_eq!(page, engine.playlist().unwrap());
+        }
+        let names: Vec<_> = page.lines().filter(|line| line.ends_with(".ts")).collect();
+        for index in [1, 1, 2] {
+            assert_eq!(
+                timing::first_video(&engine.segment(names[index]).unwrap()),
+                Some(if index == 1 {
+                    TICKS
+                } else {
+                    TICKS + timing::HZ
+                })
+            );
+        }
+        // A second reader saw the original URL before the first reader took
+        // the reload lock. It needs no additional entry in the backup queue.
+        if !refresh {
+            let clip = engine
+                .recover_segment(0, names[2], "https://hs.embedse.com/a/3.ts", SOCKET_TIMEOUT)
+                .unwrap();
+            assert_eq!(clip.url, "https://hs.embedse.com/b/3.ts");
+        }
+        assert_eq!(engine.status()["playlistRegressions"], 1);
+        assert_eq!(engine.status()["lastSequence"], 12);
+    }
+}
+
 fn late(engine: &Engine, remaining: f64) {
     let mut s = engine.state.lock().unwrap();
     s.peers[0].advanced = Some(Instant::now() - interval(TARGET * 1.5));

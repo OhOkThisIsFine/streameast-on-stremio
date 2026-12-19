@@ -4,9 +4,9 @@
 
 The catalog combines games and sports from the [mirror directory](https://gostreameast.link/) and distinct HTTPS mirrors. It reads each shared sport page once with fallback, so it can miss a game listed only on another copy. Premium-only games and unsupported feeds are skipped.
 
-Opening a live card starts a background lookup. **Watch Live** points to the local helper while it checks sources. Playback waits for the first supported feed. Later results become backups. If none work, reopen the game after the feed goes live.
+On desktop, opening a live card starts a background lookup. Android waits for the first playlist request so browsing live games does not keep unused WebViews open. **Watch Live** points to the local helper. Playback waits for a playable feed. Later results become backups. If none work, reopen the game after the feed goes live.
 
-The helper groups matching paths, numbers and labels, removes duplicate playlists and tries other mirrors for the same server. It uses the first rendition of a master playlist. For a manual source build, run `target\release\streameast.exe` with Node.js 26 on PATH. Use `--mirror URL` to prefer a listed mirror or `--port PORT` to change the local port. Install the address it prints.
+The helper groups matching paths, numbers and labels, removes duplicate playlists and tries other mirrors for the same server. It uses the first rendition of a master playlist. After a [Windows build](development.md#windows-build), run `target\windows-payload\streameast.exe` with Node.js 26 on PATH. Use `--mirror URL` to prefer a listed mirror or `--port PORT` to change the local port. Install the address it prints.
 
 ## Recovery
 
@@ -14,7 +14,7 @@ The helper ranks feeds by playable buffer and response time. It checks the first
 
 An aligned backup can replace a stalled segment. Switching playlists without a cut requires matching content, the expected next segment and a continuous transport clock. Otherwise the helper can retry the current feed while the buffer lasts, or switch broadcasts and adjust MPEG-TS timestamps. Camera angles or commentary can change. Different broadcast delays can still skip or repeat footage.
 
-On Windows, FFmpeg and FFprobe can compare motion and sound. For a confirmed partial H.264/AAC overlap, libx264 re-encodes the first replacement segment and the helper retains the matching AAC packet range. If tools, time or a reliable match are missing, playback uses an ordinary cut.
+On desktop, FFmpeg and FFprobe can compare motion and sound. For a confirmed partial H.264/AAC overlap, libx264 re-encodes the first replacement segment and the helper retains the matching AAC packet range. If tools, time or a reliable match are missing, playback uses an ordinary cut.
 
 ## Diagnostics
 
@@ -30,7 +30,7 @@ Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helpe
 
 The Windows installer stages a separate worker and private Node runtime for each build. The launcher checks the selected worker’s hash and manifest before sending new lookups to it. If startup fails it can use the previous worker.
 
-Since 2.1.0, the worker keeps the same local playback URL and transfers the feed, playlist, clocks and cached segments to a compatible replacement through private process pipes. If playback advances during transfer, it retries with fresh state. A failed transfer leaves the current stream running. The launcher itself updates on the next desktop start.
+Since 2.1.0, the worker keeps the same local playback URL and transfers the feed, playlist, clocks and cached segments to a compatible replacement through private process pipes. If playback advances during transfer, it retries with fresh state. The current stream stays with its worker if the transfer fails or a rollback target cannot handle HTTP HEAD requests without advancing playback. The launcher itself updates on the next desktop start.
 
 In diagnostics, `playback[].engineVersion` identifies the code serving the game. The top-level version belongs to the catalog worker. `updating` indicates a transfer in progress. `liveUpdates` and `rejectedUpdates` count accepted and rejected transfers.
 

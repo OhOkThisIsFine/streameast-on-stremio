@@ -127,7 +127,7 @@ impl Switch {
                 + i128::from(!at_cut && !self.seamless),
         )?;
         ensure!(
-            first.discontinuity >= prior[0].discontinuity,
+            shift < prior.len() || first.discontinuity >= prior.last().unwrap().discontinuity,
             "Replacement discontinuity counter reset"
         );
 
@@ -196,7 +196,12 @@ impl Switch {
             }
         }
         for line in &lines[uris[skip]..] {
-            writeln!(out, "{line}")?;
+            if *line != "#EXT-X-ENDLIST" {
+                writeln!(out, "{line}")?;
+            }
+        }
+        if !window.live {
+            writeln!(out, "#EXT-X-ENDLIST")?;
         }
         self.latest = window;
         Ok(out)
@@ -350,6 +355,31 @@ mod tests {
         assert_eq!(cut.segments[0].duration, 3.0);
         assert_eq!(cut.segments[0].clock, None);
         assert_eq!(cut.segments[1].duration, 4.0);
+    }
+
+    #[test]
+    fn disjoint_window_cannot_undo_a_late_discontinuity() {
+        let body = feed(20, 3, 4, 2).replace(
+            "#EXTINF:4,\nsegment-21.ts",
+            "#EXT-X-DISCONTINUITY\n#EXTINF:4,\nsegment-21.ts",
+        );
+        let mut switch = Switch::new(None, &window(&body), None, true).unwrap();
+        assert!(switch.rewrite(&feed(23, 3, 4, 2)).is_err());
+        assert!(switch.rewrite(&feed(23, 3, 4, 3)).is_ok());
+    }
+
+    #[test]
+    fn end_marker_survives_before_or_after_the_cut() {
+        let body = feed(20, 4, 4, 2);
+        let mut switch = Switch::new(None, &window(&body), None, false).unwrap();
+        for ended in [
+            body.replacen("#EXTINF:", "#EXT-X-ENDLIST\n#EXTINF:", 1),
+            format!("{body}#EXT-X-ENDLIST\n"),
+        ] {
+            let text = switch.rewrite(&ended).unwrap();
+            assert!(!window(&text).live);
+            assert_eq!(text.matches("#EXT-X-ENDLIST").count(), 1);
+        }
     }
 
     #[test]

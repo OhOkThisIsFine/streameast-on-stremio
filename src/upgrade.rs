@@ -96,6 +96,7 @@ impl Playback {
     // A transfer must include the full set of backups. Hold off on moving
     // a provisional engine until its discovery task has attached them.
     pub fn preview(engine: Arc<Engine>, installed: Option<(PathBuf, String)>) -> Arc<Self> {
+        engine.begin_discovery();
         let playback = Self::new(engine, installed);
         playback.current.lock().unwrap().progress.discovering = true;
         playback
@@ -166,6 +167,13 @@ impl Playback {
         result
     }
 
+    pub fn segment_head(&self, name: &str) -> Result<Bytes> {
+        match &*self.engine() {
+            Backend::Local(e) => e.segment_head(name),
+            Backend::Child(e) => Ok(e.call(pipe::SEGMENT_HEAD, name.as_bytes())?.into()),
+        }
+    }
+
     pub fn active(&self) -> bool {
         match &*self.engine() {
             Backend::Local(e) => e.active(),
@@ -174,12 +182,30 @@ impl Playback {
     }
 
     pub fn expire(&self) -> Option<Duration> {
-        match &*self.engine() {
-            Backend::Local(e) => {
-                e.expire();
-                e.expires_in()
+        loop {
+            let engine = self.engine();
+            let next = match &*engine {
+                Backend::Local(e) => {
+                    e.expire();
+                    e.expires_in()
+                }
+                Backend::Child(e) => e
+                    .call(pipe::EXPIRE, &[])
+                    .ok()
+                    .and_then(|reply| serde_json::from_slice(&reply).ok())
+                    .flatten(),
+            };
+            let mut current = self.current.lock().unwrap();
+            if !Arc::ptr_eq(&engine, &current.engine) {
+                // The owner changed while expiry ran. Schedule from the new one.
+                continue;
             }
-            Backend::Child(e) => serde_json::from_slice(&e.call(pipe::EXPIRE, &[]).ok()?).ok(),
+            if next.is_none() {
+                // We are about to sleep indefinitely. An older snapshot must
+                // not reinstall a live session after this point.
+                current.progress.revision += 1;
+            }
+            return next;
         }
     }
 

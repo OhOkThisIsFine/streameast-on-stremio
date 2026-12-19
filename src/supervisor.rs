@@ -88,7 +88,6 @@ impl Worker {
 struct Workers {
     root: PathBuf,
     client: Client,
-    selected: Option<String>,
     // Last entry handles new requests. Older entries keep previously advertised
     // streams, cached selections and posters available until the desktop quits.
     live: Vec<Worker>,
@@ -107,12 +106,12 @@ impl Workers {
     }
 
     fn refresh(&mut self) {
-        let requested = selection(&self.root, "current.txt");
-        if self.selected != requested || self.live.is_empty() {
-            self.selected = requested.clone();
-            if let Some(key) = requested {
-                let _ = self.activate(&key);
-            }
+        // A failed or exited worker may be repaired in place. Only the live
+        // worker handling new requests counts as an activated release.
+        if let Some(key) = selection(&self.root, "current.txt")
+            && self.live.last().is_none_or(|worker| worker.release != key)
+        {
+            let _ = self.activate(&key);
         }
         if self.live.is_empty()
             && let Some(previous) = selection(&self.root, "previous.txt")
@@ -239,7 +238,6 @@ impl Supervisor {
         let workers = Workers {
             root,
             client,
-            selected: None,
             live: Vec::new(),
         };
         let incoming = Arc::clone(&server);
