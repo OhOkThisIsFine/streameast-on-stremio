@@ -5,6 +5,8 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let helper = MacHelper()
     private var addon: Addon?
+    private var update: MacUpdate?
+    private var installing = false
     private var quitting = false
     private var status: NSStatusItem!
 
@@ -16,7 +18,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        status.button?.title = "StreamEast"
         updateMenu()
 
         guard let executable = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("streameast") else {
@@ -24,7 +25,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         DispatchQueue.global().async { [helper] in
-            let error = helper.run(executable: executable) { address in
+            let error = helper.run(executable: executable, update: { package in
+                DispatchQueue.main.async {
+                    self.update = package
+                    self.updateMenu()
+                }
+            }) { address in
                 DispatchQueue.main.async { self.ready(address) }
             }
             DispatchQueue.main.async { self.failed(error) }
@@ -32,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateMenu() {
+        status.button?.title = update == nil ? "StreamEast" : "StreamEast ↑"
         let menu = NSMenu()
         if addon == nil {
             menu.addItem(withTitle: "Starting StreamEast…", action: nil, keyEquivalent: "")
@@ -40,8 +47,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(withTitle: "Copy Add-on URL", action: #selector(copyURL), keyEquivalent: "c").target = self
         }
         menu.addItem(.separator())
+        if installing {
+            menu.addItem(withTitle: "Updating StreamEast…", action: nil, keyEquivalent: "")
+            status.menu = menu
+            return
+        }
+        if let update {
+            menu.addItem(withTitle: "Install \(update.version) and Quit…", action: #selector(installUpdate), keyEquivalent: "").target = self
+        }
         menu.addItem(withTitle: "Quit StreamEast", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         status.menu = menu
+    }
+
+    @objc private func installUpdate() {
+        guard let update, !installing else { return }
+        let alert = NSAlert()
+        alert.messageText = "Install StreamEast \(update.version) and quit?"
+        alert.informativeText = "This will stop playback. Wait until your game ends, then install and reopen StreamEast."
+        alert.addButton(withTitle: "Install and Quit")
+        alert.addButton(withTitle: "Later")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        installing = true
+        updateMenu()
+        let app = Bundle.main.bundleURL
+        DispatchQueue.global().async {
+            do {
+                try update.install(over: app)
+                DispatchQueue.main.async {
+                    self.installing = false
+                    NSApp.terminate(nil)
+                }
+            } catch {
+                let verified = update.verified
+                DispatchQueue.main.async {
+                    self.installing = false
+                    self.updateMenu()
+                    let alert = NSAlert()
+                    alert.messageText = "StreamEast couldn’t install the update"
+                    if verified {
+                        alert.informativeText = "You can open the disk image and drag StreamEast to Applications after quitting."
+                        alert.addButton(withTitle: "Open Disk Image")
+                        alert.addButton(withTitle: "Later")
+                        if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(update.image) }
+                    } else {
+                        alert.informativeText = "The download couldn’t be verified. Reopen StreamEast to retry."
+                        alert.runModal()
+                    }
+                }
+            }
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        installing ? .terminateCancel : .terminateNow
     }
 
     private func ready(_ address: Addon) {

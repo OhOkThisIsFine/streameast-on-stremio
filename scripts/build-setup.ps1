@@ -66,6 +66,11 @@ $archive = Get-SetupArchive 'compiler.zip' `
 $defines = @("/DAppVersion=$version", "/DAppArch=$arch", "/DWorkerHash=$worker", "/DLauncherHash=$launcher", "/DNodeHash=$nodeHash")
 if ($arch -eq 'arm64') { $defines += '/DNativeArm64' }
 if ($Fixture) { $defines += '/DFixture' }
+if ($Fixture -or ($env:GITHUB_ACTIONS -eq 'true' -and $env:GITHUB_EVENT_NAME -eq 'push' -and
+    $env:GITHUB_REPOSITORY -eq 'OhOkThisIsFine/streameast-on-stremio' -and $env:GITHUB_REF -eq 'refs/heads/main')) {
+    Set-Content -LiteralPath "$deps/version.txt" -Value $version -Encoding ascii -NoNewline
+    $defines += '/DAutomaticUpdates'
+}
 
 # A fresh extraction prevents an old compiler or include file from affecting setup.
 $compiler = Join-Path $deps ([IO.Path]::GetRandomFileName())

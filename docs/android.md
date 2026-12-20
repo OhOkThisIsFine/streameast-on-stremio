@@ -24,6 +24,12 @@ The release uses the stamped version name and full Git commit count for the inte
 
 The local Windows build reads `~/.android/streameast-release/app.p12` and `password.dpapi`. The password file is bound to the Windows user and machine. Keep an encrypted, recoverable backup of the keystore and password outside the repository. On a new publisher, restore the original key and save its password locally using `Read-Host -AsSecureString | ConvertFrom-SecureString | Set-Content ~/.android/streameast-release/password.dpapi`. Replacing the key breaks upgrades.
 
+## Updates
+
+Opening a release build checks GitHub’s latest `StreamEast-updates.json` in the background. Debug builds skip this check. A higher version code reveals **Update** without moving focus. Choose it between games. If asked, allow StreamEast to install apps, return and choose **Update** again. Older Fire TV devices use the global **Apps from Unknown Sources** switch.
+
+The app downloads the selected release’s APK after confirmation. It checks the size, SHA-256 digest, package ID and version before submitting the APK to Android’s package installer, which enforces signing identity. Installing stops the helper. Reopen StreamEast afterwards.
+
 ## Device checks
 
 Enable Android debugging on a development device or start an emulator. Select its serial from `adb devices -l`. Use the copy of adb in the SDK's `platform-tools` folder.
@@ -40,6 +46,7 @@ Append `-DeviceTests` to the serial command to cross-compile and run the Rust se
 2. On phones, choose **Open in Stremio Web**. On TV, start with Stremio closed and choose **Copy URL & open Addons → Add addon**. Paste or type the URL and choose **Add**. Verify the install prompt shows `http://127.0.0.1:7000/manifest.json`. After installing, check **Browse games** opens StreamEast on both devices. Use the same account to test sync.
 3. In the native Stremio app, open **Discover → TV channel → StreamEast**. Check for square cards with readable team names on phones and landscape cards on TV. Open a game and check the title starts with the sport. Try **Watch Live** on an authorized broadcast with the helper in the background.
 4. Return to StreamEast and select **Stop helper** when done. Reopen it after a reboot.
+5. On a prior release with update support, check that **Update** appears without interrupting the helper. Decline an update and confirm the helper still works. Then accept, approve the system prompt and reopen the app. Check the manifest version and verify that the offer disappears.
 
 For Fire OS 6 compatibility, repeat startup, manifest and stop/restart checks on API 25. Check the service stays in the foreground without a notification channel. On a [Fire TV device](https://developer.amazon.com/docs/device-specs/identify-fire-tv-devices), verify the TV controls appear and try playback with Amazon’s WebView. An Android emulator covers the API level but cannot verify Amazon’s WebView or remote.
 

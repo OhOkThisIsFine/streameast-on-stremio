@@ -41,6 +41,9 @@ Source: "..\target\windows-payload\streameast-launcher.exe"; DestDir: "{app}"; D
 Source: "..\target\windows-payload\streameast.exe"; DestDir: "{app}\{#ReleaseDir}"; Flags: ignoreversion; Check: NeedsFile('{#ReleaseDir}\streameast.exe', '{#WorkerHash}')
 Source: "..\target\setup-deps\node.exe"; DestDir: "{app}\{#ReleaseDir}"; Flags: ignoreversion; Check: NeedsFile('{#ReleaseDir}\node.exe', '{#NodeHash}')
 Source: "..\target\setup-deps\Node-LICENSE.txt"; DestDir: "{app}\{#ReleaseDir}"; Flags: ignoreversion
+#ifdef AutomaticUpdates
+Source: "..\target\setup-deps\version.txt"; DestDir: "{app}\{#ReleaseDir}"; Flags: ignoreversion
+#endif
 
 [Icons]
 #ifdef Fixture
@@ -53,10 +56,14 @@ Name: "{userprograms}\StreamEast for Stremio"; Filename: "{app}\{#Launcher}"; Pa
 Type: files; Name: "{app}\current.txt"
 Type: files; Name: "{app}\previous.txt"
 Type: files; Name: "{app}\launcher.lock"
+Type: files; Name: "{app}\update.exe"
+Type: files; Name: "{app}\update.part"
 
 [Code]
+const
+  ExpectedParam = '/EXPECTEDWORKER=';
 var
-  Player: String;
+  Player, ExpectedWorker: String;
   NewInstall, SelectionFailed: Boolean;
 
 function PlayerPath(Param: String): String;
@@ -68,6 +75,7 @@ procedure OpenAddon;
 var
   ErrorCode: Integer;
 begin
+  if ExpectedWorker <> '' then Exit;
 #ifndef Fixture
   if WizardSilent then Exit;
 #endif
@@ -115,10 +123,15 @@ var
   I: Integer;
   Cmd: String;
 begin
-  TestOnly := False;
-  for I := 1 to ParamCount do
-    if CompareText(ParamStr(I), '/TESTONLY') = 0 then TestOnly := True;
   Result := False;
+  TestOnly := False;
+  for I := 1 to ParamCount do begin
+    if CompareText(ParamStr(I), '/TESTONLY') = 0 then TestOnly := True;
+    if Pos(ExpectedParam, Uppercase(ParamStr(I))) = 1 then begin
+      ExpectedWorker := Lowercase(Copy(ParamStr(I), Length(ExpectedParam) + 1, Length(ParamStr(I))));
+      if Length(ExpectedWorker) <> 64 then Exit;
+    end;
+  end;
 #ifdef Fixture
   if not TestOnly then Exit;
   Player := ExpandConstant('{src}\sandbox\Stremio\stremio-shell-ng.exe');
@@ -165,6 +178,53 @@ begin
   Result := not NeedsFile('releases\' + Key + '\streameast.exe', Key);
 end;
 
+// The user may have updated, opted out or uninstalled while setup downloaded.
+// Check under the setup mutex before extracting anything or changing shortcuts.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Current, Version: AnsiString;
+  Installed, Incoming: Int64;
+begin
+  Result := '';
+  if ExpectedWorker = '' then Exit;
+  if FileExists(ExpandConstant('{app}\manual-updates.txt')) or
+     not LoadStringFromFile(ExpandConstant('{app}\current.txt'), Current) or
+     (Lowercase(Trim(String(Current))) <> ExpectedWorker) or not InstalledWorker(ExpectedWorker) or
+     not LoadStringFromFile(ExpandConstant('{app}\releases\') + ExpectedWorker + '\version.txt', Version) or
+     not StrToVersion(Trim(String(Version)), Installed) or not StrToVersion('{#AppVersion}', Incoming) or
+     (ComparePackedVersion(Incoming, Installed) <= 0) then
+    Result := 'The installed version is no longer eligible for this update.';
+end;
+
+procedure PruneWorkers(Previous: String);
+var
+  Base, Dir: String;
+  Entry: TFindRec;
+begin
+  Base := ExpandConstant('{app}\releases');
+  if not FindFirst(Base, Entry) then Exit;
+  FindClose(Entry);
+  if (Entry.Attributes and FILE_ATTRIBUTE_REPARSE_POINT <> 0) or
+     not FindFirst(Base + '\*', Entry) then Exit;
+  try
+    repeat
+      Dir := Base + '\' + Entry.Name;
+      // Windows will not delete a running worker. Leave its runtime intact too.
+      if (Entry.Attributes and (FILE_ATTRIBUTE_DIRECTORY or FILE_ATTRIBUTE_REPARSE_POINT) = FILE_ATTRIBUTE_DIRECTORY) and
+         (Entry.Name <> '{#WorkerHash}') and (Entry.Name <> Previous) and
+         FileExists(Dir + '\version.txt') and InstalledWorker(Entry.Name) and
+         DeleteFile(Dir + '\streameast.exe') then begin
+        DeleteFile(Dir + '\node.exe');
+        DeleteFile(Dir + '\Node-LICENSE.txt');
+        DeleteFile(Dir + '\version.txt');
+        RemoveDir(Dir);
+      end;
+    until not FindNext(Entry);
+  finally
+    FindClose(Entry);
+  end;
+end;
+
 procedure SelectWorker;
 var
   Current, Previous: String;
@@ -187,8 +247,17 @@ begin
     RaiseException('Could not select the installed release.');
   // A failed repair must leave a working fallback intact. Never roll back
   // installed files after committing current.txt if the backup is locked.
-  if (Previous <> '') and not WriteSelection(ExpandConstant('{app}\previous.txt'), AnsiString(Previous)) then
-    Log('Could not update the previous release. Keeping the existing fallback.');
+  if Previous <> '' then begin
+    if not WriteSelection(ExpandConstant('{app}\previous.txt'), AnsiString(Previous)) then
+      Log('Could not update the previous release. Keeping the existing fallback.')
+    else if ExpectedWorker <> '' then begin
+      try
+        PruneWorkers(Previous);
+      except
+        Log('Could not clean up older workers: ' + GetExceptionMessage);
+      end;
+    end;
+  end;
 end;
 
 procedure UpdateShortcut(Folder, Name: String; Restore: Boolean);

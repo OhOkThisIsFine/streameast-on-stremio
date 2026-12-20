@@ -12,12 +12,24 @@ function Get-FixtureHash([string]$Path) {
     return (Get-FileHash -LiteralPath $Path).Hash.ToLowerInvariant()
 }
 
-function Invoke-FixtureSetup([string]$File, [switch]$ExpectFailure) {
+function Invoke-FixtureSetup([string]$File, [switch]$ExpectFailure, [string]$ExpectedWorker) {
+    $options = '/TESTONLY', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-'
+    if ($PSBoundParameters.ContainsKey('ExpectedWorker')) { $options += "/EXPECTEDWORKER=$ExpectedWorker" }
     $process = Start-Process -FilePath $File -WorkingDirectory $fixture -WindowStyle Hidden -Wait -PassThru `
-        -ArgumentList '/TESTONLY', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+        -ArgumentList $options
     if (($process.ExitCode -ne 0) -ne $ExpectFailure.IsPresent) {
         throw "$(Split-Path $File -Leaf) unexpectedly exited with $($process.ExitCode)"
     }
+}
+
+function New-ObsoleteRelease([string]$Content) {
+    $candidate = "$app/obsolete.exe"
+    [IO.File]::WriteAllText($candidate, $Content)
+    $dir = [IO.Directory]::CreateDirectory("$app/releases/$(Get-FixtureHash $candidate)").FullName
+    Move-Item -LiteralPath $candidate -Destination "$dir/streameast.exe"
+    [IO.File]::WriteAllText("$dir/version.txt", '1.0.0')
+    [IO.File]::WriteAllText("$dir/node.exe", 'runtime')
+    return $dir
 }
 
 $worker = Get-FixtureHash "$target/windows-payload/streameast.exe"
@@ -64,6 +76,7 @@ try {
         if ($pass -ne 'Install') { Remove-Item -LiteralPath $offer }
         if ($pass -ne 'Reinstall') { Remove-Item -LiteralPath $opened }
         if ([IO.File]::ReadAllText("$app/current.txt").Trim() -cne $worker -or
+            [IO.File]::ReadAllText("$release/version.txt") -cne (Get-Item $setup).VersionInfo.ProductVersion.Trim() -or
             (Get-FixtureHash "$release/streameast.exe") -ne $worker -or
             (Get-FixtureHash $launcherPath) -ne $launcher -or
             (Get-FixtureHash "$release/node.exe") -ne (Get-FixtureHash "$target/setup-deps/node.exe") -or
@@ -90,6 +103,33 @@ try {
         }
         Write-Output "$pass passed with all bundled files and three shortcuts."
     }
+
+    # Only an intact, still-selected, older release can accept a background update.
+    Invoke-FixtureSetup $setup -ExpectedWorker $worker -ExpectFailure
+    [IO.File]::WriteAllText("$app/current.txt", $old)
+    Invoke-FixtureSetup $setup -ExpectedWorker $old -ExpectFailure
+    [IO.File]::WriteAllText("$previous/version.txt", '1.0.0')
+    Invoke-FixtureSetup $setup -ExpectedWorker $worker -ExpectFailure
+    [IO.File]::WriteAllText("$app/manual-updates.txt", '')
+    Invoke-FixtureSetup $setup -ExpectedWorker $old -ExpectFailure
+    Remove-Item -LiteralPath "$app/manual-updates.txt"
+    if ([IO.File]::ReadAllText("$app/current.txt") -cne $old) { throw 'Rejected update changed the selection.' }
+
+    $busy = New-ObsoleteRelease 'busy'
+    $idle = New-ObsoleteRelease 'idle'
+    [IO.File]::WriteAllText("$idle/keep.txt", 'unrelated')
+    $lock = [IO.File]::Open("$busy/streameast.exe", 'Open', 'Read', 'Read')
+    try { Invoke-FixtureSetup $setup -ExpectedWorker $old } finally { $lock.Dispose() }
+    if ((Test-Path -LiteralPath $offer) -or (Test-Path -LiteralPath $opened) -or
+        [IO.File]::ReadAllText("$app/current.txt") -cne $worker -or
+        [IO.File]::ReadAllText("$app/previous.txt") -cne $old -or
+        (Get-FixtureHash "$previous/streameast.exe") -ne $old -or
+        (Get-FixtureHash "$release/streameast.exe") -ne $worker -or
+        !(Test-Path -LiteralPath "$busy/node.exe") -or
+        ((Get-ChildItem -LiteralPath $idle -Name) -join ',') -cne 'keep.txt') {
+        throw 'Automatic setup prompted, selected the wrong release, or removed the wrong files.'
+    }
+    Write-Output 'Automatic setup checked eligibility and preserved busy, previous and unrelated files.'
 
     # Fail first at staging, then at replacement. Only previous.txt is usable.
     foreach ($bad in '../not-a-release', ('0' * 64)) {
@@ -125,7 +165,13 @@ try {
     $link.Arguments = ''
     $link.Save()
     $originals.Desktop = Get-FixtureHash $desktop
+    [IO.File]::WriteAllText("$app/update.exe", 'interrupted')
     Invoke-FixtureSetup (Join-Path $app 'unins000.exe')
+    if ((Test-Path -LiteralPath "$app/update.exe") -or (Test-Path -LiteralPath "$release/version.txt")) {
+        throw 'Uninstall left update files behind.'
+    }
+    Invoke-FixtureSetup $setup -ExpectedWorker $worker -ExpectFailure
+    if (Test-Path -LiteralPath "$app/current.txt") { throw 'Automatic setup undid an uninstall.' }
     if ((Get-FixtureHash $desktop) -ne $originals.Desktop) { throw 'Uninstall replaced a user shortcut.' }
     foreach ($place in 'Taskbar', 'StartMenu') {
         $restored = $shell.CreateShortcut("$sandbox/$place/Stremio.lnk")

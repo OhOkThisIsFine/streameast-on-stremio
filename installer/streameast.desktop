@@ -2,7 +2,7 @@
 Type=Application
 Name=StreamEast
 Comment=Start the local StreamEast helper for Stremio
-Exec=/usr/lib/streameast/streameast
+Exec=/usr/lib/streameast/streameast --auto-update
 Icon=streameast
 Terminal=false
 Categories=AudioVideo;Video;

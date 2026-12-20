@@ -140,6 +140,10 @@ jobs:
         run: >-
           ./scripts/sign-android.ps1 -Release -UnsignedApk target/installer/unsigned.apk
           -Apk target/installer/StreamEast-Android.apk -Version $env:VERSION -VersionCode $env:VERSION_CODE
+      - name: Sign automatic updates
+        env:
+          STREAMEAST_UPDATE_KEY: ${{ secrets.STREAMEAST_UPDATE_KEY }}
+        run: ./scripts/sign-updates.ps1 -Version $env:VERSION -VersionCode $env:VERSION_CODE
       - name: Publish and verify public downloads
         env:
           GH_TOKEN: ${{ github.token }}

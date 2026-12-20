@@ -16,7 +16,7 @@ $installers = $windows + @(
     'StreamEast-Linux-x64.deb', 'StreamEast-Linux-arm64.deb',
     'StreamEast-macOS-arm64.dmg', 'StreamEast-macOS-x64.dmg'
 )
-$names = $installers + 'StreamEast-Windows-x64.zip'
+$names = $installers + 'StreamEast-Windows-x64.zip' + 'StreamEast-updates.json'
 $links = "https://github.com/$repo/releases"
 $readme = Get-Content README.md -Raw
 $downloads = [regex]::Match($readme, '(?ms)^## Download\r?\n(.+?)^## ').Groups[1].Value.Trim()
@@ -32,6 +32,16 @@ $files = foreach ($file in $names) {
 foreach ($file in $windows) {
     if ((Get-Item "$stage/$file").VersionInfo.ProductVersion.Trim() -ne $version) {
         throw "Installer version mismatch for $file"
+    }
+}
+$updates = Get-Content -LiteralPath "$stage/StreamEast-updates.json" -Raw | ConvertFrom-Json -AsHashtable
+if ($updates.version -cne $version -or $updates.versionCode -ne [int](git rev-list --count HEAD)) {
+    throw 'Update metadata does not match this release.'
+}
+foreach ($file in $installers) {
+    $entry = $updates.files[$file]
+    if ($entry.sha256 -cne $hashes[$file] -or $entry.size -ne (Get-Item -LiteralPath "$stage/$file").Length) {
+        throw "Update metadata mismatch for $file"
     }
 }
 

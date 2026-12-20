@@ -1664,6 +1664,7 @@ name = "streameast"
 version = "2.5.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "flate2",
@@ -1674,7 +1675,9 @@ dependencies = [
  "rayon",
  "regex",
  "reqwest",
+ "ring",
  "scraper",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

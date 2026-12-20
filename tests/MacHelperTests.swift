@@ -1,11 +1,19 @@
+import CryptoKit
 import Darwin
 import Foundation
 
 @main
 enum MacHelperTests {
-    static func main() {
+    static func main() throws {
         // Launch this test executable as a failing helper to exercise stderr at exit.
         if CommandLine.arguments.contains("--parent-pipe") {
+            if CommandLine.arguments.contains("--auto-update") {
+                let line = "UPDATE 2.6.0 \(String(repeating: "0", count: 64)) /tmp/Stream East.dmg\n"
+                FileHandle.standardError.write(Data(line.utf8))
+                print("PORT 7000")
+                print(line, terminator: "")
+                return
+            }
             FileHandle.standardError.write(Data("fixture startup failure".utf8))
             exit(1)
         }
@@ -63,5 +71,42 @@ enum MacHelperTests {
         precondition(diagnostic == "fixture startup failure")
         precondition(defaults.integer(forKey: "helperPort") == Int(first.port))
         print("Verified macOS helper fallback, restart, Stremio links and startup failures")
+
+        var offers = [MacUpdate]()
+        _ = MacHelper().run(executable: URL(fileURLWithPath: CommandLine.arguments[0]), defaults: defaults,
+                            update: { offers.append($0) }) { _ in }
+        precondition(offers.count == 1 && offers[0].version == "2.6.0" && offers[0].image.path == "/tmp/Stream East.dmg")
+        precondition(MacUpdate("UPDATE 2.6.0 \(offers[0].digest) relative.dmg") == nil)
+
+        // Exercise the actual signed bundle in an isolated copy of the release image.
+        let files = FileManager.default
+        let tmp = files.temporaryDirectory.appendingPathComponent(suite)
+        try files.createDirectory(at: tmp, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: tmp) }
+        let app = tmp.appendingPathComponent("StreamEast.app")
+        let image = tmp.appendingPathComponent("Stream East.dmg")
+        try files.copyItem(at: URL(fileURLWithPath: CommandLine.arguments[2]), to: image)
+        let contents = app.appendingPathComponent("Contents")
+        try files.createDirectory(at: contents, withIntermediateDirectories: true)
+        let info = ["CFBundleIdentifier": "local.streameast.helper", "CFBundleVersion": "0.0.0"]
+        try PropertyListEncoder().encode(info).write(to: contents.appendingPathComponent("Info.plist"))
+        let mounted = worker.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let version = try MacUpdate.version(of: mounted)
+        let bad = MacUpdate("UPDATE \(version) \(offers[0].digest) \(image.path)")!
+        do {
+            try bad.install(over: app)
+            fatalError("Accepted a mismatched update digest")
+        } catch {
+            let preserved = try MacUpdate.version(of: app)
+            precondition(preserved == "0.0.0")
+        }
+        let hash = SHA256.hash(data: try Data(contentsOf: image, options: .mappedIfSafe))
+        let digest = hash.map { String(format: "%02x", $0) }.joined()
+        let update = MacUpdate("UPDATE \(version) \(digest) \(image.path)")!
+        try update.install(over: app)
+        let installed = try MacUpdate.version(of: app)
+        precondition(installed == version)
+        precondition(files.isExecutableFile(atPath: contents.appendingPathComponent("MacOS/streameast").path))
+        print("Verified macOS update announcements, digest rejection and app replacement")
     }
 }

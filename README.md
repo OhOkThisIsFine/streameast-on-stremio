@@ -76,8 +76,21 @@ You can leave **AirPlay Receiver** on. If another app is using the usual address
 
 To start **StreamEast** automatically, add it to **Login Items**.
 
-## Windows updates and removal
+## Updates
 
-Run the latest installer to update. To remove it: uninstall the add-on in Stremio, quit Stremio from the tray, then uninstall **StreamEast for Stremio** from Windows via normal Windows uninstall.
+**Already using an older version?** Install the [latest helper](#download) once on each device to enable updates. Keep your existing StreamEast add-on in Stremio.
+
+| Device | What happens when a new version is published |
+| --- | --- |
+| Windows | Start Stremio with a StreamEast shortcut. The helper downloads and installs verified updates in the background. A game can keep running. The launcher itself changes the next time you fully quit and reopen Stremio. |
+| Android, Android TV and Fire TV | Open **StreamEast** between games. Select **Update** when it appears, allow installation if asked, and reopen StreamEast afterwards. Installing stops playback. |
+| Linux | The helper downloads the update and asks before installing it. Approve the system prompt. The new helper starts at your next desktop login. |
+| macOS | When **StreamEast ↑** appears in the menu bar, choose **Install and Quit** between games. Reopen StreamEast after it finishes. |
+
+Desktop helpers check GitHub at startup and about once an hour while waiting for a new release. You can still [install manually](#download). See [update settings](docs/development.md#automatic-updates) to turn off desktop checks.
+
+## Windows removal
+
+Uninstall the add-on in Stremio, quit Stremio from the tray, then uninstall **StreamEast for Stremio** in Windows Settings.
 
 [Build from source](docs/development.md) · [Playback and diagnostics](docs/playback.md) · [Design goals](docs/project-philosophy.md)

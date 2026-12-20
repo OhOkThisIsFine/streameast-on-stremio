@@ -108,13 +108,15 @@ try {
     $sources = (Get-ChildItem android/src -Recurse -Filter '*.java').FullName
     & "$jdk/javac.exe" --release 17 -encoding UTF-8 -Xlint:all -Werror -cp $platform -d $classes `
         "$stage/local/streameast/R.java" @sources
-    & "$jdk/javac.exe" --release 17 -encoding UTF-8 -Xlint:all -Werror -cp $classes -d "$stage/tests" tests/PlayerCallsTest.java
-    & "$jdk/java.exe" -ea -cp "$classes;$stage/tests" local.streameast.PlayerCallsTest
+    foreach ($suite in 'PlayerCallsTest','ReleaseTest') {
+        & "$jdk/javac.exe" --release 17 -encoding UTF-8 -Xlint:all -Werror -cp $classes -d "$stage/tests" "tests/$suite.java"
+        & "$jdk/java.exe" -ea -cp "$classes;$stage/tests" "local.streameast.$suite"
+    }
     & "$jdk/jar.exe" cf "$stage/classes.jar" -C $classes .
     & "$jdk/java.exe" -cp "$tools/lib/d8.jar" com.android.tools.r8.D8 --min-api $min `
         --lib $platform --output $payload "$stage/classes.jar"
     $dex = (& "$tools/dexdump.exe" "$payload/classes.dex" | Select-String 'Class descriptor') -join "`n"
-    foreach ($class in 'MainActivity','HelperService','Player') {
+    foreach ($class in 'MainActivity','HelperService','Player','Updates','Release') {
         if (!$dex.Contains("Llocal/streameast/$class;")) { throw "Missing Android class $class" }
     }
     & "$jdk/jar.exe" uf "$stage/base.apk" -C $payload .

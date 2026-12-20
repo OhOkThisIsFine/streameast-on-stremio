@@ -3,6 +3,9 @@
 
 #[path = "../supervisor.rs"]
 mod supervisor;
+#[cfg(windows)]
+#[path = "../updates.rs"]
+mod updates;
 
 use anyhow::{Context, Result};
 use std::{env, path::Path, process::Command};
@@ -184,6 +187,8 @@ fn launch(exe: &Path, install: bool) -> Result<()> {
         }
         Err(error) => return Err(error),
     };
+    #[cfg(windows)]
+    updates::start(root.clone());
     app.wait()?;
     #[cfg(windows)]
     wait_for_tray_instance(&root, _owner, || tray_instance(exe))?;

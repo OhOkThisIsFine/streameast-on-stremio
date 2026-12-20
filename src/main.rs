@@ -5,6 +5,9 @@ use std::io::{self, Write};
 use std::thread;
 use streameast::{buffer::Http, server::Server, upgrade};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod updates;
+
 fn main() -> Result<()> {
     if std::env::args().skip(1).eq(["--playback-worker"]) {
         return upgrade::serve_worker(std::sync::Arc::new(Http::new()?));
@@ -13,6 +16,8 @@ fn main() -> Result<()> {
     let mut allow_fallback = false;
     let mut mirror = String::new();
     let mut parent_pipe = false;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut auto_update = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let (flag, value) = arg
@@ -31,6 +36,8 @@ fn main() -> Result<()> {
             }
             "--mirror" => mirror = take_value()?.trim_end_matches('/').to_owned(),
             "--parent-pipe" if value.is_none() => parent_pipe = true,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            "--auto-update" if value.is_none() => auto_update = true,
             "--version" | "-V" => {
                 println!("streameast {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -68,5 +75,9 @@ fn main() -> Result<()> {
         );
     }
     io::stdout().flush()?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if auto_update && let Some(root) = updates::cache() {
+        updates::start(root);
+    }
     server.serve()
 }

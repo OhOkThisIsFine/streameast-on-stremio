@@ -18,6 +18,7 @@
             <Button style="@style/Action" android:id="@+id/browse" android:text="Browse games"/>
             <Button style="@style/Action" android:id="@+id/copy" android:text="Copy add-on URL"/>
             <Button style="@style/Action" android:id="@+id/toggle" android:text="Start helper"/>
+            <Button style="@style/Action" android:id="@+id/update" android:visibility="gone"/>
         </LinearLayout>
     </LinearLayout>
 </ScrollView>

@@ -27,7 +27,7 @@ case "${2:-all}" in
       CARGO_ENCODED_RUSTFLAGS+=$'\037'"--remap-path-prefix=$CARGO_HOME=/cargo"
     fi
     cargo build --locked --release --bin streameast
-    cargo test --locked --release --lib --test server
+    cargo test --locked --release --lib --bin streameast --test server
     if [[ ${2:-all} == compile ]]; then exit 0; fi ;;
   package) ;;
   *) echo 'Expected compile or package' >&2; exit 1 ;;
@@ -71,7 +71,7 @@ Architecture: $debarch
 Maintainer: StreamEast for Stremio <noreply@github.com>
 Section: video
 Priority: optional
-Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6, ca-certificates
+Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6, ca-certificates, zenity, packagekit-tools
 Description: Local StreamEast add-on helper for Stremio
  Runs on the viewing device and starts at desktop login.
 EOF
@@ -113,7 +113,7 @@ else
   codesign --verify --deep --strict "$stage/check/StreamEast.app"
   bin="$stage/check/StreamEast.app/Contents/MacOS"
   swiftc -swift-version 5 installer/MacHelper.swift tests/MacHelperTests.swift -o "$stage/test-helper"
-  "$stage/test-helper" "$bin/streameast"
+  "$stage/test-helper" "$bin/streameast" "$package"
 fi
 "$bin/node" tests/package.cjs "$version" "$arch"
 shasum -a 256 "$package"

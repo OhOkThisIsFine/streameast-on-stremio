@@ -99,6 +99,16 @@ public final class MainActivity extends Activity {
         super.onStop();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        Updates.resume(this);
+    }
+
+    @Override protected void onPause() {
+        Updates.pause(this);
+        super.onPause();
+    }
+
     private void render() {
         HelperService.State state = HelperService.state;
         status.setText(switch (state) {

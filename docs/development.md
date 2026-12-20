@@ -35,6 +35,24 @@ On both `main` and `codex/release-check/**`, the [workflow](../.github/workflows
 
 Hosted Windows runs the suite except the two playback integrations that require the local FFmpeg tools and Stremio DLL. Run the full suite locally before landing. Only the production job on `main` has release write access. It downloads this run's artifacts, checks the x64 ZIP, [signs Android](android.md#release-identity) and verifies both Windows installer versions and all seven download links.
 
+### Automatic updates
+
+The production job runs [sign-updates.ps1](../scripts/sign-updates.ps1) after the APK is signed. It publishes `StreamEast-updates.json` alongside the installers. No separate upload or version edit is needed. The signing step alone receives the production environment secret `STREAMEAST_UPDATE_KEY` (base64 PKCS#8 P-256 key). Its public key in [updates.pub](../installer/updates.pub) is an uncompressed point encoded in base64. Protect changes to the production workflow and signing step.
+
+Keep a recoverable encrypted backup outside Git. The publisher's local `~/.streameast/updates.dpapi` is a Windows CurrentUser DPAPI backup of the PKCS#8 bytes, tied to that account and machine. Restore the same secret if GitHub loses it. An unplanned key change requires a manual upgrade for existing desktop users.
+
+[Desktop checks](../src/updates.rs) run in a background thread. They accept only a higher stable version and verify the signature over the version, exact package name, length and SHA-256 digest before fetching the tagged installer. The file must match those signed values. [Android](android.md#updates) uses the APK signing identity and increasing version code. No check depends on a running Stremio request.
+
+To disable desktop checks, create an empty `manual-updates.txt` in the corresponding folder before starting the helper. Delete it to resume.
+
+| System | Folder |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\StreamEast-on-Stremio` |
+| Linux | `$XDG_CACHE_HOME/streameast` or `~/.cache/streameast` |
+| macOS | `~/Library/Caches/local.streameast.helper` |
+
+Windows enables checks for release installations through a per-worker version file. Setup rechecks the selected worker before switching, so a delayed download cannot undo a manual update or uninstall. [Playback handoff](playback.md#updates) remains independent. The Linux desktop entry starts the check and uses Zenity for confirmation and PackageKit for authorization. The Mac app rechecks the disk image and stages the verified app on the destination volume before replacing the bundle.
+
 ### Versioning
 
 `Cargo.toml` and `Cargo.lock` set the starting version for a series. [release-version.ps1](../scripts/release-version.ps1) adds the number of commits reachable since the version change to the patch number. For example, merging two new topic commits with a merge commit advances 2.4.0 to 2.4.3. Counting both parents keeps versions increasing even if main fast-forwards to a merge made on the topic. Set a higher minor or major version in both files to start another series.
@@ -43,6 +61,6 @@ Only disposable runner checkouts are stamped. No bot commit is pushed. Local bui
 
 ### Recovery
 
-If a job fails, inspect the run and use **Re-run failed jobs** after resolving a transient failure. For a code fix, merge the correction. [publish.ps1](../scripts/publish.ps1) only accepts the main push context. It checks all eight SHA-256 digests on the draft before publishing, then downloads and verifies each public file. A retry may repair a draft for the same commit. Published files are immutable to the script and retries of earlier versions cannot move latest backwards.
+If a job fails, inspect the run and use **Re-run failed jobs** after resolving a transient failure. For a code fix, merge the correction. [publish.ps1](../scripts/publish.ps1) only accepts the main push context. It checks all nine SHA-256 digests on the draft before publishing, then downloads and verifies each public file. A retry may repair a draft for the same commit. Published files are immutable to the script and retries of earlier versions cannot move latest backwards.
 
 [Release checklist](closeout.md) · [Playback](playback.md)
