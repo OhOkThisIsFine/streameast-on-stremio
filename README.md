@@ -6,6 +6,8 @@ Install the helper on each viewing device for now. We’ll revisit home network 
 
 ## Download
 
+> **Play Protect** blocked the 2.5.17 APK on an Android TV emulator. We’ve appealed. If you see a warning, stop the install and leave Play Protect on.
+
 | Platform | Download | Instructions |
 | --- | --- | --- |
 | Windows | [x64 (EXE)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Windows-x64.exe) · [ARM64 (EXE)](https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Windows-arm64.exe) | [Windows setup](#windows-setup) |
@@ -36,27 +38,32 @@ Allow notifications if you want to reopen or stop the helper from the notificati
 
 ## Fire TV Stick Setup
 
-Check **Settings → My Fire TV → About** against [Amazon’s device list](https://developer.amazon.com/docs/fire-tv/fire-os-overview). This APK needs **Fire OS 6 or newer**. Fire OS 5 is too old. [Vega OS cannot run Android APKs](https://developer.amazon.com/apps-and-games/blogs/2026/10/port-your-tv-app-to-react-native-with-adbt), including on the Fire TV Stick 4K Select. Fire OS 6 is experimental. Playback needs an up-to-date WebView, so install available Fire TV system updates.
+Requires [Fire OS 6+](https://developer.amazon.com/docs/fire-tv/fire-os-overview) (6 is experimental) and an up-to-date WebView. Check **Settings → My Fire TV → About**. [Vega OS](https://developer.amazon.com/apps-and-games/blogs/2026/10/port-your-tv-app-to-react-native-with-adbt) sticks, including the 4K Select, can’t run APKs.
 
-1. Install **Downloader** from the Amazon Appstore. Open **Settings → My Fire TV → Developer Options**. If [Developer Options](https://developer.amazon.com/docs/fire-tv/connecting-adb-to-device) is hidden, select the device name under **About** seven times, then go back. Under **Install unknown apps**, allow Downloader. Older sticks have a single **Apps from Unknown Sources** switch instead.
-2. In Downloader, visit [stremio.com/downloads](https://www.stremio.com/downloads) and choose **Stremio for Android TV**. Use **ARM APK** for a 32-bit stick. Open Stremio and sign in.
-3. Install the **Phone and TV (APK)** from [Download](#download) on the stick itself. To avoid typing with the remote, use the Fire TV mobile app’s keyboard to enter this direct link in Downloader.
+1. Install **Downloader** from the Amazon Appstore. Under **My Fire TV → Developer Options → Install unknown apps**, allow Downloader. If [Developer Options](https://developer.amazon.com/docs/fire-tv/connecting-adb-to-device) is hidden, select the device name under **About** seven times. Older sticks use **Apps from Unknown Sources**.
+2. Use Downloader to install [Stremio for Android TV](https://www.stremio.com/downloads) (**ARM APK** on 32-bit sticks). Sign in.
+3. Install the [StreamEast APK](#download) on the stick via Downloader. Use the Fire TV app’s keyboard to enter the URL.
 
    ```text
    https://github.com/OhOkThisIsFine/streameast-on-stremio/releases/latest/download/StreamEast-Android.apk
    ```
 
-4. Turn off the install permission you enabled in step 1. Open **StreamEast** and wait for **Ready on this device**.
+4. Revoke the install permission. Open **StreamEast** and wait for **Ready on this device**.
 
 ### Add StreamEast to Stremio on TV
 
-If StreamEast is already installed on your Stremio account, skip to **Browse games**. The add-on syncs across devices, but `127.0.0.1` always means the device you’re watching on. Keep the helper running on the TV.
+Already installed on your Stremio account? Skip to **Browse games**.
 
-1. In StreamEast, select **Copy URL & open Addons**. In Stremio, select **Add addon**.
-2. Paste if your keyboard offers it, or enter `http://127.0.0.1:7000/manifest.json` exactly. Select **Add → Install**.
-3. Return to StreamEast and select **Browse games**, or open **Discover → TV channels → StreamEast** in Stremio. Pick a live game and select **Watch Live**.
+Select **Copy URL & open Addons → Add addon**. Enter `http://127.0.0.1:7000/manifest.json` and choose **Add → Install**. If you see **Failed to fetch**, check that the URL starts with `http://`.
 
-**Failed to fetch** with `https://127.0.0.1`? Older helpers open a link that Stremio TV converts to HTTPS. Open Stremio’s **Addons → Add addon** yourself and enter the **http://** address above. After a restart, reopen **StreamEast** and select **Start helper** if stopped. You only need to install the add-on once per account.
+**Only see Sync Add-ons?** Update Stremio if you’re on [1.13.0](https://github.com/Stremio/stremio-bugs/issues/2967#issuecomment-7186613193). For setup on another device, use the [same Stremio account and profile](https://stremio.zendesk.com/hc/en-us/articles/41722785066642-Which-Supporter-features-work-on-my-device) as the TV. Run the helper there too, since `127.0.0.1` points to that device.
+
+- **Android phone** — Tap **Open in Stremio Web**, sign in and select **Install**.
+- **Computer** — In Stremio Desktop, open **Add-ons → Add add-on**, paste the HTTP URL above and select **Install**.
+
+On the TV, select **Sync Add-ons** or restart Stremio. You can now stop the phone or computer helper.
+
+Keep the TV helper running. In StreamEast, select **Browse games**, pick a game and choose **Watch Live**. After a reboot, reopen StreamEast and select **Start helper** if stopped.
 
 ## Linux Setup
 
