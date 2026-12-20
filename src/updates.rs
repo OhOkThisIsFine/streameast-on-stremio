@@ -138,13 +138,13 @@ fn linux_prompt(path: &Path, version: &str, asset: &Asset) -> Result<()> {
     {
         return Ok(());
     }
-    // PackageKit handles system authorization. Never ask for or handle passwords.
+    // Let the desktop's polkit agent authorize apt. Never ask for or handle passwords.
     if !still_installed()? {
         return Ok(());
     }
     verified(path, asset)?;
-    let success = Command::new("/usr/bin/pkcon")
-        .args(["--noninteractive", "install-local"])
+    let success = Command::new("/usr/bin/pkexec")
+        .args(["/usr/bin/apt-get", "--yes", "--no-remove", "install"])
         .arg(path)
         .status()?
         .success();

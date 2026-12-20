@@ -111,6 +111,10 @@ impl Player {
                 (c"config", c"no"),
                 (c"terminal", c"no"),
                 (c"ytdl", c"no"),
+                // Start at the first fixture segment. The default live-edge
+                // offset leaves a variable buffer when the fallback is one
+                // segment behind and the playlist refresh races publication.
+                (c"demuxer-lavf-o", c"live_start_index=0"),
             ] {
                 ensure!(
                     option(ctx, key.as_ptr(), value.as_ptr()) >= 0,
@@ -152,19 +156,21 @@ pub(super) fn playback(url: &str) -> Result<()> {
     let player = Player::start(url)?;
     println!("{}", player.property(c"mpv-version").unwrap_or_default());
 
-    // Allow one window to load and one to play, sampling once per frame.
+    // Allow one window to load. Play through the entire primary window and
+    // one more segment so the probe measures the replacement too.
     let window = Duration::from_secs(WINDOW as u64);
+    let playback = window + Duration::from_secs(1);
     let frame = Duration::from_secs_f64(1.0 / FPS as f64);
     let start = Instant::now();
     let mut samples = Vec::new();
-    while start.elapsed() < 2 * window {
+    while start.elapsed() < window + playback {
         let position = player.property(c"time-pos");
         let now = start.elapsed();
         if let Some(value) = position {
             let pos = value.parse::<f64>()?;
             ensure!(pos.is_finite(), "Invalid playback clock");
             samples.push((now, pos));
-            if now - samples[0].0 >= window {
+            if now - samples[0].0 >= playback {
                 break;
             }
         }
@@ -173,7 +179,7 @@ pub(super) fn playback(url: &str) -> Result<()> {
     let &(first_time, first) = samples.first().context("mpv never started playback")?;
     let &(last_time, last) = samples.last().unwrap();
     ensure!(
-        last_time - first_time >= window,
+        last_time - first_time >= playback,
         "mpv never played a complete fixture window"
     );
     ensure!(

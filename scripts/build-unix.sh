@@ -71,7 +71,7 @@ Architecture: $debarch
 Maintainer: StreamEast for Stremio <noreply@github.com>
 Section: video
 Priority: optional
-Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6, ca-certificates, zenity, packagekit-tools
+Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6, ca-certificates, zenity, pkexec | policykit-1
 Description: Local StreamEast add-on helper for Stremio
  Runs on the viewing device and starts at desktop login.
 EOF
