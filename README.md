@@ -6,7 +6,7 @@ Install the helper on each viewing device for now. We’ll revisit home network 
 
 ## Download
 
-> **Play Protect** blocked the 2.5.17 APK on an Android TV emulator. We’ve appealed. If you see a warning, stop the install and leave Play Protect on.
+> **Play Protect** blocked the 2.5.17 APK on an Android TV emulator. I appealed. If you see a warning, hopefully they rescind the block at some point.
 
 | Platform | Download | Instructions |
 | --- | --- | --- |
