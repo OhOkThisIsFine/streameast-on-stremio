@@ -915,6 +915,39 @@ fn an_ending_feed_can_supply_a_broken_mirror_clip_before_the_switch() {
 }
 
 #[test]
+fn a_failed_tail_read_cannot_trigger_an_unverified_cut() {
+    let (feeds, engine) = playing_with(&[PRIMARY, "https://hs.embedse.com/c/list.m3u8"]);
+    engine.state.lock().unwrap().peers[0].backups = broadcast(PRIMARY, &[SECONDARY]).backups.into();
+    feeds.edge.store(102, Ordering::Relaxed);
+    feeds.ended.store(true, Ordering::Relaxed);
+    // The live mirror starts at 103. Only the primary can serve its own tail.
+    feeds.backup.store(117, Ordering::Relaxed);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    assert!(!page.contains("#EXT-X-ENDLIST"));
+    let mut tail = page.lines().rev().filter(|s| s.ends_with(".ts"));
+    let last = tail.next().unwrap();
+    let first = tail.next().unwrap();
+    assert!(engine.segment(first).is_err());
+    feeds.missing_clip.store(false, Ordering::Relaxed);
+    let retry = engine.playlist().unwrap();
+    assert_eq!(engine.status()["activeSource"], 1);
+    assert!(retry.contains(first) && retry.contains(last));
+    for (name, sequence) in [(first, 101), (last, 102)] {
+        assert_eq!(
+            timing::first_video(&engine.segment(name).unwrap()),
+            Some(sequence * TICKS)
+        );
+    }
+    let page = engine.playlist().unwrap();
+    let next = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+    assert_eq!(
+        timing::first_video(&engine.segment(next).unwrap()),
+        Some(103 * TICKS)
+    );
+}
+
+#[test]
 fn a_single_clip_rescue_preserves_the_rest_of_the_ending_feed() {
     for (reload, peer) in [(false, false), (true, false), (true, true)] {
         let (feeds, engine) = if peer {

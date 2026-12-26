@@ -1621,6 +1621,11 @@ impl Engine {
         let mut ready = HashMap::new();
         {
             let s = self.state.lock().unwrap();
+            // A failed read in the final clips can be retried. It cannot
+            // authorize an emergency cut past a known ending.
+            if !ending && s.peers[from].ended() {
+                bail!("only an exact continuation can replace an ending");
+            }
             order = (0..s.peers.len())
                 .filter(|&i| i != from && (!ending || s.peers[i].verified()))
                 .collect();
