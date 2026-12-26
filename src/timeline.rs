@@ -14,13 +14,28 @@ pub struct Segment {
 }
 
 impl Segment {
+    // The position of date tags can change with observed 1ms rounding.
+    fn same_clock(a: f64, b: f64) -> bool {
+        ((a * 1000.0).round() - (b * 1000.0).round()).abs() <= 1.0
+    }
+
+    pub(crate) fn can_follow(&self, last: &Self) -> bool {
+        let (Some(start), Some(previous)) = (self.clock, last.clock) else {
+            return true;
+        };
+        let expected = previous + last.duration;
+        self.discontinuity != last.discontinuity
+            || Self::same_clock(start, expected)
+            // A sliding window can have already lost the exact successor.
+            || (start > expected && self.sequence.zip(last.sequence).is_some_and(|(n, prev)| n.saturating_sub(prev) > 1))
+    }
+
     pub(crate) fn same_timing(&self, other: &Self) -> bool {
         self.sequence == other.sequence
             && self.duration == other.duration
             && self.discontinuity == other.discontinuity
             && match (self.clock, other.clock) {
-                // The position of date tags can change with observed 1ms rounding.
-                (Some(a), Some(b)) => ((a * 1000.0).round() - (b * 1000.0).round()).abs() <= 1.0,
+                (Some(a), Some(b)) => Self::same_clock(a, b),
                 (None, None) => true,
                 _ => false,
             }

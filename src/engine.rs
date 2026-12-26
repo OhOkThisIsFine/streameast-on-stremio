@@ -921,17 +921,18 @@ impl Engine {
                 view.window
                     .segments
                     .iter()
-                    .find(|clip| clip.sequence == Some(next))?
+                    .find(|clip| clip.sequence == Some(next) && clip.can_follow(end.edge()))?
             } else if s.last.is_empty() {
                 view.start_segment()
             } else if let Some(last) = s.last_played(s.view.as_ref()?) {
-                if view.window.contains_segment(last) {
+                let next = if view.window.contains_segment(last) {
                     view.window.following(&s.last)?
                 } else {
                     // A slide can remove the anchor but leave its successor.
                     let first = view.window.segments.first()?;
                     (first.sequence? > last.sequence?).then_some(first)?
-                }
+                };
+                next.can_follow(last).then_some(next)?
             } else {
                 view.window.segments.first()?
             };

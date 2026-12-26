@@ -22,7 +22,7 @@ If the main addresses of the alternate feeds fail, the helper checks their mirro
 
 When switching mirrors, the helper keeps the previous links for matching clips until those clips expire. It can return to a previous playlist for new footage if the mirror stalls or a clip fails. A finished recording or a mirror that has fallen behind can supply a matching clip while the player stays on the live feed.
 
-When the current playlist ends, playback can continue on a live mirror that has newer footage and can serve the next clip. If a matching feed extends beyond the final clips, the helper lets the player finish those clips before switching. The next clip on a different feed must continue the playback clock.
+When the current playlist ends, playback can continue on a live mirror that has newer footage and can serve the next clip. If both playlists provide program dates on the same timeline, the next clip's start must match the previous clip's end. If a matching feed extends beyond the final clips, the helper lets the player finish those clips before switching. The next clip on a different feed must continue the playback clock.
 
 Switching playlists without a cut requires matching content, the expected next segment and a continuous transport clock. Otherwise the helper can retry the current feed while the buffer lasts, or switch broadcasts and adjust MPEG-TS timestamps. The helper uses playlist durations to keep the clock in order when parallel requests finish out of order. Camera angles or commentary can change. Different broadcast delays can still skip or repeat footage.
 

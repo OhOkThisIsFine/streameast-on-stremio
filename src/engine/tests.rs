@@ -811,6 +811,73 @@ fn a_live_mirror_can_advance_after_the_first_stall_check() {
 }
 
 #[test]
+fn a_mirror_successor_must_respect_known_program_dates() {
+    struct Dated {
+        ended: AtomicBool,
+        start: &'static str,
+        reset: bool,
+    }
+    impl Loader for Dated {
+        fn resolve(&self, _: &provider::Backup) -> Option<provider::PlaylistUrl> {
+            Some(SECONDARY.into())
+        }
+        fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+            if url.ends_with(".ts") {
+                return Ok(packet(TICKS));
+            }
+            let (seq, start, end) = if url == PRIMARY {
+                (
+                    100,
+                    "00",
+                    if self.ended.load(Ordering::Relaxed) {
+                        "#EXT-X-ENDLIST\n"
+                    } else {
+                        ""
+                    },
+                )
+            } else {
+                (101, self.start, "")
+            };
+            let reset = if url == SECONDARY && self.reset {
+                "#EXT-X-DISCONTINUITY\n"
+            } else {
+                ""
+            };
+            Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{seq}\n\
+                {reset}#EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:{start}Z\n#EXTINF:4,\n{seq}.ts\n{end}").into_bytes())
+        }
+    }
+    for (start, reset, accepted) in [
+        ("00", false, false),
+        ("02", false, false),
+        ("08", false, false),
+        ("04", false, true),
+        ("04.001", false, true),
+        ("00", true, true),
+    ] {
+        for ended in [true, false] {
+            let loader = Arc::new(Dated {
+                ended: false.into(),
+                start,
+                reset,
+            });
+            let engine = Engine::new(vec![broadcast(PRIMARY, &[SECONDARY])], loader.clone());
+            let first = engine.playlist().unwrap();
+            engine.segment(first.lines().last().unwrap()).unwrap();
+            loader.ended.store(ended, Ordering::Relaxed);
+            late(&engine, 0.0);
+            let page = engine.playlist().unwrap();
+            assert_eq!(
+                engine.state.lock().unwrap().peers[0].url == SECONDARY,
+                accepted,
+                "{start} reset {reset} ended {ended}"
+            );
+            assert_eq!(page.contains("#EXT-X-ENDLIST"), ended && !accepted);
+        }
+    }
+}
+
+#[test]
 fn an_ended_reload_yields_only_to_an_advancing_playable_mirror() {
     for edge in [100, 101, 116] {
         let (feeds, engine) = playing_with_mirror();
