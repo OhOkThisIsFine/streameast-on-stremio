@@ -751,11 +751,17 @@ impl Engine {
     fn mirror_playlist(&self, i: usize, ending: Option<&View>) -> Option<View> {
         // A replacement for a failed, stalled or ended playlist must serve media
         // at the playback position before it can displace the original URL.
-        let mut tail = None;
+        let mut keep_tail = false;
         let replacement = self.mirror(i, None, |view| {
             let s = self.state.lock().unwrap();
-            let mut skipped = None;
-            let item = if s.last.is_empty() {
+            let item = if let Some(end) = ending {
+                // The original can finish its own tail. Only the first clip
+                // beyond that tail needs to be playable on the mirror.
+                view.window
+                    .segments
+                    .iter()
+                    .find(|clip| clip.sequence > end.edge().sequence)?
+            } else if s.last.is_empty() {
                 view.start_segment()
             } else if let Some(last) = s.last_played(s.view.as_ref()?) {
                 if view.window.contains_segment(last) {
@@ -763,32 +769,28 @@ impl Engine {
                 } else {
                     // A slide can remove the anchor but leave its successor.
                     let first = view.window.segments.first()?;
-                    skipped = ending.filter(|end| {
-                        end.window.segments.iter().any(|clip| {
-                            last.sequence < clip.sequence && clip.sequence < first.sequence
-                        })
-                    });
                     (first.sequence? > last.sequence?).then_some(first)?
                 }
             } else {
                 view.window.segments.first()?
             };
+            let unplayed = ending.is_some_and(|end| end.edge().name != s.last);
             drop(s);
             let clip = self
                 .buffer
                 .fetch(&view.links[&item.name], None, interval(view.window.target))
                 .ok()?;
-            if let Some(end) = skipped {
-                // Keep the mirror queued while the player consumes clips
-                // still available only on the ending playlist.
-                tail = Some(end);
+            if unplayed {
+                keep_tail = true;
                 return None;
             }
             Some(clip)
         });
-        replacement
-            .map(|(view, _)| view)
-            .or_else(|| tail?.without_end().ok())
+        if keep_tail {
+            ending?.without_end().ok()
+        } else {
+            replacement.map(|(view, _)| view)
+        }
     }
 
     // A fresh mirror of the same feed may supply an existing URI only when

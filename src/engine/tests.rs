@@ -720,6 +720,26 @@ fn a_sliding_mirror_does_not_skip_the_final_primary_clip() {
 }
 
 #[test]
+fn an_ending_feed_can_supply_a_broken_mirror_clip_before_the_switch() {
+    let (feeds, engine) = playing_with_mirror();
+    feeds.edge.store(101, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    engine.segment(page.lines().last().unwrap()).unwrap();
+    feeds.edge.store(102, Ordering::Relaxed);
+    feeds.ended.store(true, Ordering::Relaxed);
+    feeds.backup.store(103, Ordering::Relaxed);
+    // Only the primary can serve 102, and only the mirror can serve 103.
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    for n in [102, 103] {
+        let page = engine.playlist().unwrap();
+        assert!(!page.contains("#EXT-X-ENDLIST"));
+        let clip = engine.segment(page.lines().last().unwrap()).unwrap();
+        assert_eq!(timing::first_video(&clip), Some(n * TICKS));
+    }
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
+}
+
+#[test]
 fn an_ended_reload_rechecks_the_mirror_if_playback_advanced() {
     let (feeds, engine) = playing_with_mirror();
     feeds.edge.store(101, Ordering::Relaxed);
