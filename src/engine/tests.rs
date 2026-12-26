@@ -842,7 +842,7 @@ fn a_playable_continuation_stops_the_mirror_search() {
 
 #[test]
 fn a_missing_playlist_does_not_erase_a_known_ending() {
-    for gap in [false, true] {
+    for (gap, stale) in [(false, false), (true, false), (true, true)] {
         let (feeds, engine) = playing_with_mirror();
         feeds.edge.store(101, Ordering::Relaxed);
         feeds.ended.store(true, Ordering::Relaxed);
@@ -859,7 +859,9 @@ fn a_missing_playlist_does_not_erase_a_known_ending() {
         feeds.fail.store(false, Ordering::Relaxed);
         let last = engine.segment(tail.lines().last().unwrap()).unwrap();
         assert_eq!(timing::first_video(&last), Some(101 * TICKS));
-        feeds.fail.store(true, Ordering::Relaxed);
+        feeds.fail.store(!stale, Ordering::Relaxed);
+        feeds.edge.store(101, Ordering::Relaxed);
+        feeds.ended.store(false, Ordering::Relaxed);
         late(&engine, 0.0);
         if gap {
             feeds.backup.store(117, Ordering::Relaxed);
@@ -914,8 +916,15 @@ fn an_ending_feed_can_supply_a_broken_mirror_clip_before_the_switch() {
 
 #[test]
 fn a_single_clip_rescue_preserves_the_rest_of_the_ending_feed() {
-    for reload in [false, true] {
-        let (feeds, engine) = playing_with_mirror();
+    for (reload, peer) in [(false, false), (true, false), (true, true)] {
+        let (feeds, engine) = if peer {
+            let (feeds, engine) = playing_with(&[PRIMARY, "https://hs.embedse.com/c/list.m3u8"]);
+            engine.state.lock().unwrap().peers[0].backups =
+                broadcast(PRIMARY, &[SECONDARY]).backups.into();
+            (feeds, engine)
+        } else {
+            playing_with_mirror()
+        };
         feeds.edge.store(102, Ordering::Relaxed);
         feeds.ended.store(true, Ordering::Relaxed);
         feeds.backup.store(103, Ordering::Relaxed);

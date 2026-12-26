@@ -78,6 +78,20 @@ struct Peer {
     departed: Option<u64>,
 }
 impl Peer {
+    // The player-facing page can hide ENDLIST while its tail plays out.
+    fn ended(&self) -> bool {
+        self.raw.as_ref().is_some_and(|view| !view.window.live)
+    }
+
+    fn regresses(&self, next: &View) -> bool {
+        self.raw.as_ref().is_some_and(|old| {
+            next.edge().sequence < old.edge().sequence
+                || (!old.window.live
+                    && next.window.live
+                    && next.edge().sequence == old.edge().sequence)
+        })
+    }
+
     fn has_mirrors(&self) -> bool {
         !self.backups.is_empty() || !self.previous.is_empty()
     }
@@ -965,11 +979,7 @@ impl Engine {
                 continue;
             };
             let mut s = self.state.lock().unwrap();
-            let behind = s.active == Some(i)
-                && s.peers[i]
-                    .raw
-                    .as_ref()
-                    .is_some_and(|old| loaded.view.edge().sequence < old.edge().sequence);
+            let behind = s.active == Some(i) && s.peers[i].regresses(&loaded.view);
             if behind && !check {
                 s.counters.rollbacks += 1;
                 if missing.is_none() {
@@ -981,8 +991,7 @@ impl Engine {
                 if s.active == Some(i)
                     && missing.is_none()
                     && !old.window.live
-                    && (!loaded.view.window.live
-                        || loaded.view.edge().sequence == old.edge().sequence)
+                    && !loaded.view.window.live
                 {
                     continue;
                 }
@@ -1027,9 +1036,9 @@ impl Engine {
         }
         let mut s = self.state.lock().unwrap();
         let stale = obsolete(&s);
-        if stale || (missing.is_some() && !current) {
-            // A finished or trailing copy can serve an exact match without
-            // ending or rolling back the current live feed.
+        if stale || (missing.is_some() && (!current || s.peers[i].ended())) {
+            // A clip rescue must not end a live feed, roll it back, or
+            // replace a known ending before its continuation is validated.
             let item = missing?;
             if !stale {
                 remember_link(
@@ -1100,10 +1109,7 @@ impl Engine {
         let updated = match self.refresh_playlist(i, &previous) {
             Ok((loaded, retried)) => {
                 let mut s = self.state.lock().unwrap();
-                let raw = &s.peers[i].raw;
-                let regressed = raw
-                    .as_ref()
-                    .is_some_and(|old| loaded.view.edge().sequence < old.edge().sequence);
+                let regressed = s.peers[i].regresses(&loaded.view);
                 if regressed {
                     s.counters.rollbacks += 1;
                 } else {
@@ -1282,7 +1288,7 @@ impl Engine {
             };
             let i = s.active.context("no source")?;
             let mut plan = s.plan(&item, &view.links[name], view.window.target);
-            if s.peers.len() == 1 || !view.window.live || s.last.is_empty() {
+            if s.peers.len() == 1 || s.peers[i].ended() || !view.window.live || s.last.is_empty() {
                 plan.timeout = SOCKET_TIMEOUT;
             }
             (i, view.links[name].clone(), item, plan, edited)
@@ -1373,6 +1379,7 @@ impl Engine {
             }
             if deliver
                 && s.peers.len() > 1
+                && !s.peers[i].ended()
                 && s.view.as_ref()?.window.live
                 && !s.last.is_empty()
                 && !s.passed(name)
