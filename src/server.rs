@@ -289,7 +289,14 @@ impl Channel {
     }
 
     fn in_use(self: &Arc<Self>) -> bool {
-        Arc::strong_count(self) > 1 || self.engine().is_some_and(|e| e.active())
+        if Arc::strong_count(self) > 1 {
+            return true;
+        }
+        let state = self.lookup.state.lock().unwrap();
+        // Discovery owns only the lookup between advertising a live URL and
+        // the first player request. Deferred lookups still have a pending ID.
+        (!state.complete && state.pending.is_none())
+            || state.engine.as_ref().is_some_and(|e| e.active())
     }
 
     fn engine(&self) -> Option<Arc<Playback>> {

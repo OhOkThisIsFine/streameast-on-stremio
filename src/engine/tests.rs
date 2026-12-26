@@ -536,6 +536,11 @@ impl Loader for Mirrors {
         }
         if url.ends_with(".m3u8") {
             let seq = if url.contains("/stale/") { 9 } else { 10 };
+            let end = if url.contains("/ended/") {
+                "#EXT-X-ENDLIST\n"
+            } else {
+                ""
+            };
             // Equivalent mirrors may anchor their program date on different clips.
             let (first, second) = if url == SECONDARY {
                 ("", "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:02.006Z\n")
@@ -544,7 +549,7 @@ impl Loader for Mirrors {
             };
             return Ok(format!(
                 "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{seq}\n\
-                {first}#EXTINF:1,\n1.ts\n{second}#EXTINF:1,\n2.ts\n#EXTINF:1,\n3.ts\n"
+                {first}#EXTINF:1,\n1.ts\n{second}#EXTINF:1,\n2.ts\n#EXTINF:1,\n3.ts\n{end}"
             )
             .into_bytes());
         }
@@ -560,6 +565,31 @@ impl Loader for Mirrors {
                     0
                 },
         ))
+    }
+}
+
+#[test]
+fn live_mirrors_take_priority_over_finished_playlists() {
+    let ended = "https://hs.embedse.com/ended/list.m3u8";
+    let broken = "https://hs.embedse.com/broken/list.m3u8";
+    for (primary, backups, expected) in [
+        (ended, vec![SECONDARY], SECONDARY),
+        (ended, vec![broken], ended),
+        (PRIMARY, vec![ended, SECONDARY], SECONDARY),
+        (PRIMARY, vec![ended, broken], ended),
+    ] {
+        let loader = Arc::new(Mirrors {
+            offline: false.into(),
+            wait_for_probe: None,
+        });
+        let engine = Engine::new(vec![broadcast(primary, &backups)], loader.clone());
+        if primary == PRIMARY {
+            engine.playlist().unwrap();
+            loader.offline.store(true, Ordering::Relaxed);
+        }
+        let page = engine.playlist().unwrap();
+        assert_eq!(engine.state.lock().unwrap().peers[0].url, expected);
+        assert_eq!(page.contains("#EXT-X-ENDLIST"), expected == ended);
     }
 }
 
@@ -594,15 +624,62 @@ fn startup_tries_the_next_mirror_when_the_first_has_no_media() {
 }
 
 #[test]
-fn frozen_playlist_uses_an_advancing_mirror_when_no_alternate_can_take_over() {
+fn a_sliding_mirror_must_serve_the_next_clip_not_just_the_newest() {
     let (feeds, engine) = playing_with(&[PRIMARY]);
-    engine.state.lock().unwrap().peers[0].backups = broadcast(PRIMARY, &[SECONDARY]).backups.into();
-    feeds.backup.store(101, Ordering::Relaxed);
-    late(&engine, 0.0);
+    feeds.edge.store(101, Ordering::Relaxed);
     let page = engine.playlist().unwrap();
-    assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
-    let clip = engine.segment(page.lines().last().unwrap()).unwrap();
-    assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+    engine.segment(page.lines().last().unwrap()).unwrap();
+    feeds.edge.store(103, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let next = page
+        .lines()
+        .rev()
+        .filter(|s| s.ends_with(".ts"))
+        .nth(1)
+        .unwrap();
+    engine.state.lock().unwrap().peers[0].backups = broadcast(PRIMARY, &[SECONDARY]).backups.into();
+    // The mirror has dropped 101. Its first clip 102 is missing but 116 works.
+    feeds.backup.store(116, Ordering::Relaxed);
+    feeds.fail.store(true, Ordering::Relaxed);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    engine.buffer.retain(&[]);
+    late(&engine, 0.0);
+    let _ = engine.playlist();
+    feeds.fail.store(false, Ordering::Relaxed);
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, PRIMARY);
+    assert_eq!(
+        timing::first_video(&engine.segment(next).unwrap()),
+        Some(102 * TICKS)
+    );
+}
+
+#[test]
+fn frozen_playlist_uses_an_advancing_mirror_when_no_alternate_can_take_over() {
+    for edge in [101, 115] {
+        let (feeds, engine) = playing_with(&[PRIMARY]);
+        engine.state.lock().unwrap().peers[0].backups =
+            broadcast(PRIMARY, &[SECONDARY]).backups.into();
+        feeds.backup.store(edge, Ordering::Relaxed);
+        late(&engine, 0.0);
+        engine.playlist().unwrap();
+        let next = {
+            let state = engine.state.lock().unwrap();
+            assert_eq!(state.peers[0].url, SECONDARY);
+            state
+                .view
+                .as_ref()
+                .unwrap()
+                .window
+                .segments
+                .iter()
+                .find(|s| s.sequence == Some(101))
+                .unwrap()
+                .name
+                .clone()
+        };
+        let clip = engine.segment(&next).unwrap();
+        assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+    }
 }
 
 #[test]

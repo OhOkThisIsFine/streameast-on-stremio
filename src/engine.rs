@@ -689,8 +689,16 @@ impl Engine {
             .into_iter()
             .filter_map(record)
             .inspect(|_| unranked -= 1);
+        let mut finished = None;
         let playable = ranked.chain(late).find_map(|i| {
-            let view = self.state.lock().unwrap().peers[i].raw.clone().unwrap();
+            let s = self.state.lock().unwrap();
+            let view = s.peers[i].raw.clone().unwrap();
+            if !view.window.live && !s.peers[i].backups.is_empty() {
+                // One broadcast can have both ended and still-live mirrors.
+                finished = Some((i, view));
+                return None;
+            }
+            drop(s);
             self.try_start(i, view)
         });
         self.state.lock().unwrap().counters.rejected += unranked as u64;
@@ -705,6 +713,7 @@ impl Engine {
         };
         let (i, view, clip) = playable
             .or_else(|| indices.into_iter().find_map(mirrored))
+            .or_else(|| finished.and_then(|(i, view)| self.try_start(i, view)))
             .context("no playable source")?;
         let mut s = self.state.lock().unwrap();
         s.peers[i].transfer = clip.elapsed;
@@ -715,13 +724,22 @@ impl Engine {
     fn mirror_playlist(&self, i: usize) -> Option<View> {
         // The current playlist failed. A replacement must also serve media
         // at the playback position before it can displace the original URL.
-        let last = self.state.lock().unwrap().last.clone();
         let (view, _) = self.mirror(i, None, |view| {
-            let item = if last.is_empty() {
+            let s = self.state.lock().unwrap();
+            let item = if s.last.is_empty() {
                 view.start_segment()
+            } else if let Some(last) = s.view.as_ref()?.window.get(&s.last) {
+                if view.window.contains_segment(last) {
+                    view.window.following(&s.last)?
+                } else {
+                    // A slide can remove the anchor but leave its successor.
+                    let first = view.window.segments.first()?;
+                    (first.sequence? > last.sequence?).then_some(first)?
+                }
             } else {
-                view.window.following(&last).unwrap_or_else(|| view.edge())
+                view.window.segments.first()?
             };
+            drop(s);
             self.buffer
                 .fetch(&view.links[&item.name], None, interval(view.window.target))
                 .ok()
@@ -740,13 +758,17 @@ impl Engine {
         // All callers hold reload. Keep the current option in the queue so
         // discovery can deduplicate it while the network read is in flight.
         let obsolete = |s: &State| missing.is_some_and(|item| s.passed(&item.name));
-        loop {
+        let mut finished = None;
+        let (backup, url, loaded, splice, replacement, result) = loop {
             let backup = {
                 let s = self.state.lock().unwrap();
                 if obsolete(&s) {
                     return None;
                 }
-                s.peers[i].backups.front()?.clone()
+                let Some(backup) = s.peers[i].backups.front() else {
+                    break finished?;
+                };
+                backup.clone()
             };
             let resolved = self.buffer.loader.resolve(&backup).and_then(|url| {
                 let loaded = Loaded::load(self.buffer.loader.as_ref(), &url, i).ok()?;
@@ -791,23 +813,29 @@ impl Engine {
             let Some(result) = validate(&replacement) else {
                 continue;
             };
-            let mut s = self.state.lock().unwrap();
-            if obsolete(&s) {
-                // A newer GET completed during validation. Serve this read
-                // without redirecting future requests or losing the mirror.
-                if !s.peers[i].backups.contains(&backup) {
-                    s.peers[i].backups.push_front(backup);
-                }
-                return Some((replacement, result));
+            let live = replacement.window.live;
+            let candidate = (backup, url, loaded, splice, replacement, result);
+            if live {
+                break candidate;
             }
-            if missing.is_some() {
-                s.view.as_mut()?.refresh_links(&replacement);
+            finished = Some(candidate);
+        };
+        let mut s = self.state.lock().unwrap();
+        if obsolete(&s) {
+            // A newer GET completed during validation. Serve this read
+            // without redirecting future requests or losing the mirror.
+            if !s.peers[i].backups.contains(&backup) {
+                s.peers[i].backups.push_front(backup);
             }
-            s.splice = splice;
-            s.peers[i].commit(loaded);
-            s.peers[i].url = url;
             return Some((replacement, result));
         }
+        if missing.is_some() {
+            s.view.as_mut()?.refresh_links(&replacement);
+        }
+        s.splice = splice;
+        s.peers[i].commit(loaded);
+        s.peers[i].url = url;
+        Some((replacement, result))
     }
     pub fn playlist(self: &Arc<Self>) -> Result<String> {
         let _guard = self.reload.lock().unwrap();
@@ -934,22 +962,8 @@ impl Engine {
             if let Ok(body) = self.handoff(i, &previous, "stalled") {
                 return Ok(body);
             }
-            let last = self.state.lock().unwrap().last.clone();
-            if let Some(item) = previous.window.get(&last)
-                && let Some((mirror, _)) = self.mirror(i, None, |view| {
-                    if !view.window.contains_segment(item) {
-                        return None;
-                    }
-                    let successor = view.window.following(&last)?;
-                    self.buffer
-                        .fetch(
-                            &view.links[&successor.name],
-                            None,
-                            interval(view.window.target),
-                        )
-                        .ok()
-                })
-            {
+            let started = !self.state.lock().unwrap().last.is_empty();
+            if started && let Some(mirror) = self.mirror_playlist(i) {
                 next = mirror;
             }
         }

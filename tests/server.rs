@@ -458,6 +458,40 @@ fn live_card_returns_a_playable_local_link_before_the_first_source() {
 }
 
 #[test]
+fn missing_game_keeps_its_live_url_while_discovery_is_running() {
+    let local = Local::start();
+    let (seen, release) = local.hold_first_source();
+    let path = local.selection();
+    seen.recv_timeout(SOCKET_TIMEOUT).unwrap();
+
+    local.fixture.hidden.store(true, Ordering::Relaxed);
+    local.json("/catalog/tv/sports.json");
+    release.send(()).unwrap();
+    assert!(local.get(&path).status().is_success());
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn missing_game_loses_idle_and_deferred_urls() {
+    for (lazy, lookups) in [(false, 1), (true, 0)] {
+        let fixture = Arc::new(Fixture::default());
+        let mut server = Server::with_source(0, fixture.clone(), fixture.clone()).unwrap();
+        if lazy {
+            server = server.with_lazy_live_sources();
+        }
+        let local = Local::serve(fixture, server);
+        let path = local.selection();
+        if !lazy {
+            local.wait_for_lookup(|lookup| lookup["complete"] == true);
+        }
+        local.fixture.hidden.store(true, Ordering::Relaxed);
+        local.json("/catalog/tv/sports.json");
+        assert_eq!(local.get(&path).status(), 404);
+        assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), lookups);
+    }
+}
+
+#[test]
 fn ufc_card_and_playback_do_not_wait_for_the_last_mirror() {
     let local = Local::start();
     let (started, seen) = mpsc::channel();
