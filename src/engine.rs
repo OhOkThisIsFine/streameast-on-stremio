@@ -15,7 +15,7 @@ use crate::{
     splice,
     timeline::{Segment, Window},
     timing,
-    view::{Loaded, View, interval},
+    view::{Loaded, View, interval, remember_link},
 };
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -152,7 +152,7 @@ struct State {
     #[cfg_attr(feature = "desktop", serde(skip))]
     retired: HashMap<String, (String, Instant)>,
     #[cfg_attr(feature = "desktop", serde(default))]
-    fallback_links: HashMap<String, String>,
+    fallback_links: HashMap<String, Vec<String>>,
     availability: HashMap<String, Duration>,
     shifts: HashMap<String, i64>,
     // An earlier GET may arrive after a cut, when its playlist is gone.
@@ -193,15 +193,27 @@ enum MirrorRequest<'a> {
 struct Plan {
     url: String,
     backup: Option<(String, Duration)>,
+    earlier: Vec<String>,
     timeout: Duration,
 }
 impl Plan {
     fn fetch(&self, buffer: &Buffer) -> Result<Clip> {
-        buffer.fetch(
+        let started = Instant::now();
+        let mut result = buffer.fetch(
             &self.url,
             self.backup.as_ref().map(|(url, t)| (url.as_str(), *t)),
             self.timeout,
-        )
+        );
+        // Older copies cost no traffic unless both preferred reads failed.
+        // All attempts share the original playback deadline.
+        for other in self.earlier.iter().rev() {
+            let left = self.timeout.saturating_sub(started.elapsed());
+            if result.is_ok() || left.is_zero() {
+                break;
+            }
+            result = buffer.fetch(other, None, left);
+        }
+        result
     }
 }
 
@@ -283,6 +295,25 @@ impl State {
         }
         false
     }
+    fn link_plan(
+        &self,
+        name: &str,
+        url: &str,
+        alternate: Option<&str>,
+        delay: Duration,
+        timeout: Duration,
+    ) -> Plan {
+        let mut earlier = self.fallback_links.get(name).cloned().unwrap_or_default();
+        earlier.retain(|u| u != url && Some(u.as_str()) != alternate);
+        let backup = alternate.map(str::to_owned).or_else(|| earlier.pop());
+        Plan {
+            url: url.into(),
+            backup: backup.map(|u| (u, delay)),
+            earlier,
+            timeout,
+        }
+    }
+
     fn plan(&self, segment: &Segment, url: &str, target: f64) -> Plan {
         let current = self.active.expect("published playlist");
         let primary = &self.peers[current];
@@ -323,11 +354,13 @@ impl State {
             if self.play_until.is_some() && p.transfer > 0.0 && primary.transfer > 0.0 {
                 delay = delay.min(self.runway().min(target).min(segment.duration) - transfer);
             }
-            return Plan {
-                url: url.into(),
-                backup: Some((backup.into(), interval(delay))),
-                timeout: interval(target),
-            };
+            return self.link_plan(
+                &segment.name,
+                url,
+                Some(backup),
+                interval(delay),
+                interval(target),
+            );
         }
         let standby = self
             .peers
@@ -339,14 +372,13 @@ impl State {
         } else {
             target
         };
-        Plan {
-            url: url.into(),
-            backup: self
-                .fallback_links
-                .get(&segment.name)
-                .map(|other| (other.clone(), interval(target / 2.0))),
-            timeout: interval(budget),
-        }
+        self.link_plan(
+            &segment.name,
+            url,
+            None,
+            interval(target / 2.0),
+            interval(budget),
+        )
     }
     fn through_cursor(&self, name: &str) -> Option<&[Segment]> {
         let segments = &self.view.as_ref()?.window.segments;
@@ -898,8 +930,11 @@ impl Engine {
             }
             let item = missing?;
             if !stale {
-                s.fallback_links
-                    .insert(item.name.clone(), replacement.links[&item.name].clone());
+                remember_link(
+                    &mut s.fallback_links,
+                    &item.name,
+                    replacement.links[&item.name].clone(),
+                );
             }
             return Some((replacement, result));
         }
@@ -1127,16 +1162,12 @@ impl Engine {
             let view = s.view.as_ref().context("no playlist")?;
             let edited = s.edits.get(name).cloned();
             let Some(item) = view.window.get(name).cloned() else {
-                if let Some((url, _)) = s.retired.get(name).cloned() {
-                    let backup = s.fallback_links.get(name).cloned();
+                if let Some((url, _)) = s.retired.get(name) {
+                    let plan = s.link_plan(name, url, None, SOCKET_TIMEOUT / 2, SOCKET_TIMEOUT);
                     drop(s);
                     let clip = match edited {
                         Some(clip) => clip,
-                        None => self.buffer.fetch(
-                            &url,
-                            backup.as_deref().map(|u| (u, SOCKET_TIMEOUT / 2)),
-                            SOCKET_TIMEOUT,
-                        )?,
+                        None => plan.fetch(&self.buffer)?,
                     };
                     return Ok(if deliver {
                         let shift = self.state.lock().unwrap().replay_offset(name, &clip.bytes);

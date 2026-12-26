@@ -25,6 +25,7 @@ struct Feeds {
     fail: AtomicBool,
     ended: AtomicBool,
     missing_clip: AtomicBool,
+    split_clips: AtomicBool,
     backup_clips: AtomicU64,
     backup_pages: AtomicU64,
     on_primary_playlist: Mutex<Option<PlaylistHook>>,
@@ -45,6 +46,14 @@ impl Loader for Feeds {
             if let Some(hook) = next {
                 hook()?;
             }
+        }
+        if self.split_clips.load(Ordering::Relaxed)
+            && url.ends_with(".ts")
+            && !url.ends_with("/b/101.ts")
+            && !url.ends_with("/c/102.ts")
+            && !url.ends_with("/a/103.ts")
+        {
+            bail!("clip unavailable on this mirror")
         }
         if (url.ends_with("/a/101.ts") || url.ends_with("/b/102.ts"))
             && self.missing_clip.load(Ordering::Relaxed)
@@ -139,6 +148,7 @@ fn playing_with(urls: &[&str]) -> (Arc<Feeds>, Arc<Engine>) {
         fail: false.into(),
         ended: false.into(),
         missing_clip: false.into(),
+        split_clips: false.into(),
         backup_clips: 0.into(),
         backup_pages: 0.into(),
         on_primary_playlist: Mutex::default(),
@@ -835,6 +845,39 @@ fn a_trailing_mirror_can_supply_one_clip_without_rewinding_the_playlist() {
         assert_eq!(s.view.as_ref().unwrap().edge().sequence, Some(102));
         assert!(s.view.as_ref().unwrap().links[next].ends_with("/a/101.ts"));
     }
+}
+
+#[test]
+fn consecutive_switches_keep_all_advertised_fallbacks_until_expiry() {
+    let (feeds, engine) = playing_with(&[PRIMARY]);
+    let third = "https://hs.embedse.com/c/list.m3u8";
+    engine.state.lock().unwrap().peers[0].backups =
+        broadcast(PRIMARY, &[SECONDARY, third]).backups.into();
+    feeds.edge.store(103, Ordering::Relaxed);
+    feeds.backup.store(103, Ordering::Relaxed);
+    feeds.split_clips.store(true, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+    let original = names.next().unwrap();
+    let second = names.next().unwrap();
+    let first = names.next().unwrap();
+    for (name, n) in [(first, 101), (second, 102), (original, 103)] {
+        let clip = engine.segment(name).unwrap();
+        assert_eq!(timing::first_video(&clip), Some(n * TICKS));
+    }
+    feeds.backup.store(118, Ordering::Relaxed);
+    engine.playlist().unwrap();
+    #[cfg(feature = "desktop")]
+    let engine = Engine::restore(&engine.checkpoint().unwrap(), feeds).unwrap();
+    engine.buffer.retain(&[]);
+    assert_eq!(
+        timing::first_video(&engine.segment(original).unwrap()),
+        Some(103 * TICKS)
+    );
+    let mut s = engine.state.lock().unwrap();
+    s.retired.get_mut(original).unwrap().1 = Instant::now();
+    s.prune();
+    assert!(!s.fallback_links.contains_key(original));
 }
 
 #[test]

@@ -52,14 +52,14 @@ Requires [Fire OS 6+](https://developer.amazon.com/docs/fire-tv/fire-os-overview
 
 ### Add StreamEast to Stremio on TV
 
-Already installed on your Stremio account? Skip to **Browse games**.
+If your Stremio profile already has StreamEast at `http://127.0.0.1:7000/manifest.json`, skip to **Browse games**. A Mac installation using another port won’t work on the TV.
 
 Select **Copy URL & open Addons → Add addon**. Enter `http://127.0.0.1:7000/manifest.json` and choose **Add → Install**. If you see **Failed to fetch**, check that the URL starts with `http://`.
 
 **Only see Sync Add-ons?** Update Stremio if you’re on [1.13.0](https://github.com/Stremio/stremio-bugs/issues/2967#issuecomment-7186613193). For setup on another device, use the [same Stremio account and profile](https://stremio.zendesk.com/hc/en-us/articles/41722785066642-Which-Supporter-features-work-on-my-device) as the TV. Run the helper there too, since `127.0.0.1` points to that device.
 
 - **Android phone** — Tap **Open in Stremio Web**, sign in and select **Install**.
-- **Computer** — In Stremio Desktop, open **Add-ons → Add add-on**, paste the HTTP URL above and select **Install**.
+- **Computer** — Check that the helper shows port `7000`. If it uses another port, use the phone or install directly on the TV. Otherwise, in Stremio Desktop open **Add-ons → Add add-on**, paste the HTTP URL above and select **Install**.
 
 On the TV, select **Sync Add-ons** or restart Stremio. You can now stop the phone or computer helper.
 

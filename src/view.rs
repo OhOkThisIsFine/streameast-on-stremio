@@ -142,7 +142,11 @@ impl View {
                 .sum::<f64>()
     }
 
-    pub(crate) fn refresh_links(&mut self, mirror: &View, originals: &mut HashMap<String, String>) {
+    pub(crate) fn refresh_links(
+        &mut self,
+        mirror: &View,
+        originals: &mut HashMap<String, Vec<String>>,
+    ) {
         for item in &self.window.segments {
             if mirror.window.contains_segment(item)
                 && self.links[&item.name] != mirror.links[&item.name]
@@ -150,7 +154,7 @@ impl View {
                     .links
                     .insert(item.name.clone(), mirror.links[&item.name].clone())
             {
-                originals.insert(item.name.clone(), old);
+                remember_link(originals, &item.name, old);
             }
         }
     }
@@ -206,6 +210,13 @@ impl View {
             first.name = name;
         }
         Ok(result)
+    }
+}
+
+pub(crate) fn remember_link(links: &mut HashMap<String, Vec<String>>, name: &str, url: String) {
+    let urls = links.entry(name.to_owned()).or_default();
+    if !urls.contains(&url) {
+        urls.push(url);
     }
 }
 
