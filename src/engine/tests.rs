@@ -748,9 +748,42 @@ fn a_newer_get_invalidates_a_playlist_mirror_check() {
 }
 
 #[test]
+fn a_slide_preserves_the_clock_only_for_a_known_successor() {
+    for (edge, expected) in [(117, 101), (118, 1)] {
+        let (feeds, engine) = playing_with(&[PRIMARY]);
+        feeds.reset_at.store(101, Ordering::Relaxed);
+        feeds.edge.store(edge, Ordering::Relaxed);
+        // A second reload can arrive before the next segment is requested.
+        engine.playlist().unwrap();
+        let page = engine.playlist().unwrap();
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), feeds).unwrap();
+        let first = page.lines().find(|line| line.ends_with(".ts")).unwrap();
+        let clip = engine.segment(first).unwrap();
+        assert_eq!(timing::first_video(&clip), Some(expected * TICKS));
+    }
+}
+
+#[test]
+fn a_cut_after_a_slide_keeps_the_first_unplayed_clip() {
+    let (feeds, engine) = playing();
+    feeds.edge.store(117, Ordering::Relaxed);
+    feeds.backup.store(115, Ordering::Relaxed);
+    engine.playlist().unwrap();
+    feeds.fail.store(true, Ordering::Relaxed);
+    late(&engine, 0.0);
+    let page = engine.playlist().unwrap();
+    let first = page.lines().find(|line| line.ends_with(".ts")).unwrap();
+    let s = engine.state.lock().unwrap();
+    assert_eq!(s.active, Some(1));
+    assert!(s.view.as_ref().unwrap().links[first].ends_with("/b/101.ts"));
+}
+
+#[test]
 fn frozen_playlist_uses_an_advancing_mirror_when_no_alternate_can_take_over() {
     for edge in [101, 115] {
         let (feeds, engine) = playing_with_mirror();
+        feeds.reset_at.store(101, Ordering::Relaxed);
         feeds.backup.store(edge, Ordering::Relaxed);
         late(&engine, 0.0);
         engine.playlist().unwrap();

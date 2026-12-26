@@ -162,6 +162,8 @@ struct State {
     last_media: Option<Bytes>,
     used: HashSet<String>,
     last: String,
+    #[cfg_attr(feature = "desktop", serde(default))]
+    predecessor: Option<Segment>,
     #[cfg_attr(feature = "desktop", serde(with = "checkpoint::clock"))]
     last_delivery: Option<Instant>,
     #[cfg_attr(feature = "desktop", serde(with = "checkpoint::clock"))]
@@ -220,6 +222,14 @@ impl State {
     // source change or a new current segment invalidates a successor check.
     fn cursor(&self) -> (u64, String) {
         (self.generation, self.last.clone())
+    }
+
+    fn last_played<'a>(&'a self, view: &'a View) -> Option<&'a Segment> {
+        view.window.get(&self.last).or_else(|| {
+            self.predecessor
+                .as_ref()
+                .filter(|item| item.name == self.last)
+        })
     }
 
     fn window_duration(&self) -> Option<f64> {
@@ -377,6 +387,16 @@ impl State {
         self.prune();
         let now = Instant::now();
         if let Some(old) = self.view.take() {
+            // The last delivery can fall just outside a sliding window.
+            // Keep its timing only when the new first clip is adjacent.
+            self.predecessor = self
+                .last_played(&old)
+                .filter(|last| {
+                    last.sequence
+                        .and_then(|n| n.checked_add(1))
+                        .is_some_and(|n| view.window.segments[0].sequence == Some(n))
+                })
+                .cloned();
             for (name, url) in old.links {
                 if !view.links.contains_key(&name)
                     && let Some(available) = self.availability.remove(&name)
@@ -416,7 +436,10 @@ impl State {
         let index = segments.iter().position(|s| s.name == item.name).unwrap();
         let before = &segments[..index];
         let previous = before.iter().rposition(|s| s.name == self.last);
-        let follows = previous.is_some_and(|i| i + 1 == index);
+        let predecessor = self.predecessor.take();
+        let prior = previous.map(|i| &before[i]).or(predecessor.as_ref());
+        let first_unseen = previous.map_or(0, |i| i + 1);
+        let follows = prior.is_some() && first_unseen == index;
         if !self.failed_segments.is_empty() {
             // A failure behind the cursor is stale regardless of which request finished first.
             self.retain_failures(|name| segments[index + 1..].iter().any(|s| s.name == *name));
@@ -426,24 +449,21 @@ impl State {
         let advance =
             |pts: i64, seg: &Segment| (pts + (duration_ticks(seg) & timing::MASK)) & timing::MASK;
         let expected = self.next_pts.map(|pts| {
-            before[previous.map_or(0, |i| i + 1)..]
-                .iter()
-                .fold(pts, |pts, skipped| {
-                    if previous.is_some() || self.awaiting_cut {
-                        self.pending_pts.insert(skipped.name.clone(), pts);
-                    }
-                    advance(pts, skipped)
-                })
+            before[first_unseen..].iter().fold(pts, |pts, skipped| {
+                if prior.is_some() || self.awaiting_cut {
+                    self.pending_pts.insert(skipped.name.clone(), pts);
+                }
+                advance(pts, skipped)
+            })
         });
         let pts = timing::first_video(&clip.bytes);
         if self.awaiting_cut {
             self.shift = expected
                 .zip(pts)
                 .map_or(0, |(expected, raw)| delta(expected, raw));
-        } else if let (Some(i), Some(expected), Some(raw)) = (previous, expected, pts) {
+        } else if let (Some(prior), Some(expected), Some(raw)) = (prior, expected, pts) {
             // Correct whole-segment errors without chasing rounding jitter.
             let error = delta(expected, raw + self.shift);
-            let prior = &before[i];
             if error.abs() >= duration_ticks(prior) || prior.discontinuity != item.discontinuity {
                 self.counters.resets += 1;
                 self.shift = delta(expected, raw);
@@ -558,6 +578,7 @@ impl Engine {
             && last.elapsed().as_secs_f64() >= duration
         {
             s.last.clear();
+            s.predecessor = None;
             s.last_media = None;
             s.last_access = None;
             s.used.clear();
@@ -734,7 +755,7 @@ impl Engine {
             let s = self.state.lock().unwrap();
             let item = if s.last.is_empty() {
                 view.start_segment()
-            } else if let Some(last) = s.view.as_ref()?.window.get(&s.last) {
+            } else if let Some(last) = s.last_played(s.view.as_ref()?) {
                 if view.window.contains_segment(last) {
                     view.window.following(&s.last)?
                 } else {
@@ -1399,7 +1420,7 @@ impl Engine {
             });
             // A known exact successor can go straight to validation even when
             // an unrelated playlist would have answered the network race first.
-            let after = successor(old.window.get(&s.last).unwrap_or_else(|| old.edge()));
+            let after = successor(s.last_played(old).unwrap_or_else(|| old.edge()));
             for &idx in &order {
                 let peer = &s.peers[idx];
                 if let (Some(view), Some(proof), Some(checked)) =
@@ -1440,7 +1461,7 @@ impl Engine {
                         s.counters.standby += loaded.bytes;
                         s.peers[j].update(loaded);
                     }
-                    let last = old.window.get(&s.last).cloned();
+                    let last = s.last_played(old).cloned();
                     let p = &s.peers[j];
                     let fresh = p.raw.as_ref().unwrap();
                     if !fresh.window.live {
