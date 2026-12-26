@@ -254,6 +254,10 @@ fn duration_ticks(segment: &Segment) -> i64 {
     (segment.duration * timing::HZ as f64).round() as i64
 }
 
+fn advance(pts: i64, segment: &Segment) -> i64 {
+    (pts + (duration_ticks(segment) & timing::MASK)) & timing::MASK
+}
+
 fn delta(expected: i64, raw: i64) -> i64 {
     let half = (timing::MASK + 1) / 2;
     ((expected - raw + half) & timing::MASK) - half
@@ -449,10 +453,30 @@ impl State {
             false
         });
     }
+    fn remember_pts(&mut self, mut pts: i64, segments: &[Segment]) -> i64 {
+        for item in segments {
+            self.pending_pts.insert(item.name.clone(), pts);
+            pts = advance(pts, item);
+        }
+        pts
+    }
+
     fn publish(&mut self, view: View) -> String {
         self.prune();
         let now = Instant::now();
         if let Some(old) = self.view.take() {
+            // Preserve the clock of outstanding URLs before a slide or
+            // handoff removes the anchor needed to calculate it.
+            if !view.links.contains_key(&self.last)
+                && let Some(pts) = self.next_pts
+            {
+                let clips = &old.window.segments;
+                if let Some(last) = clips.iter().rposition(|s| s.name == self.last) {
+                    self.remember_pts(pts, &clips[last + 1..]);
+                } else if self.predecessor.is_some() || self.awaiting_cut {
+                    self.remember_pts(pts, clips);
+                }
+            }
             // The last delivery can fall just outside a sliding window.
             // Keep its timing only when the new first clip is adjacent.
             self.predecessor = self
@@ -512,16 +536,10 @@ impl State {
         }
         // Parallel GETs can cross a cut or encoder reset out of order. next_pts
         // belongs to the first unseen clip, not necessarily the one that arrived.
-        let advance =
-            |pts: i64, seg: &Segment| (pts + (duration_ticks(seg) & timing::MASK)) & timing::MASK;
-        let expected = self.next_pts.map(|pts| {
-            before[first_unseen..].iter().fold(pts, |pts, skipped| {
-                if prior.is_some() || self.awaiting_cut {
-                    self.pending_pts.insert(skipped.name.clone(), pts);
-                }
-                advance(pts, skipped)
-            })
-        });
+        let expected = self
+            .next_pts
+            .filter(|_| prior.is_some() || self.awaiting_cut)
+            .map(|pts| self.remember_pts(pts, &before[first_unseen..]));
         let pts = timing::first_video(&clip.bytes);
         if self.awaiting_cut {
             self.shift = expected
@@ -1770,7 +1788,6 @@ impl Engine {
                     s.counters.overlap_trims += 1;
                     s.edits.insert(local.window.segments[0].name.clone(), clip);
                 }
-                s.awaiting_cut = s.last_delivery.is_some();
                 s.counters.cause = Some(cause.into());
                 s.counters.switched_at = Some(Instant::now());
                 s.counters.switched_from = Some(from + 1);
@@ -1785,7 +1802,6 @@ impl Engine {
                 );
                 s.counters.shortfall = None;
                 s.counters.gap = None;
-                s.last.clear();
                 s.last_media = None;
                 s.last_access = Some(Instant::now());
                 s.clear_failures();
@@ -1802,7 +1818,11 @@ impl Engine {
                 }
                 self.buffer
                     .retain(&[&local.links[&local.window.segments[0].name]]);
-                return Ok(s.publish(local));
+                let body = s.publish(local);
+                s.last.clear();
+                s.predecessor = None;
+                s.awaiting_cut = s.last_delivery.is_some();
+                return Ok(body);
             }
         }
         bail!("no advancing source")

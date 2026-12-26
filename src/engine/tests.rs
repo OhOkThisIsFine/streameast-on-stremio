@@ -1083,6 +1083,50 @@ fn a_newer_get_invalidates_a_playlist_mirror_check() {
 }
 
 #[test]
+fn an_unplayed_successor_keeps_its_clock_when_retired() {
+    for (reset, handoff) in [(101, false), (102, false), (102, true)] {
+        let (feeds, engine) = if handoff {
+            playing()
+        } else {
+            playing_with(&[PRIMARY])
+        };
+        feeds.reset_at.store(reset, Ordering::Relaxed);
+        feeds.edge.store(102, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+        let pending = names.next().unwrap();
+        let last = names.next().unwrap();
+        assert_eq!(
+            timing::first_video(&engine.segment(last).unwrap()),
+            Some(101 * TICKS)
+        );
+        if handoff {
+            feeds.backup.store(103, Ordering::Relaxed);
+            feeds.fail.store(true, Ordering::Relaxed);
+            late(&engine, 0.0);
+            engine.playlist().unwrap();
+            assert_eq!(engine.status()["activeSource"], 2);
+            feeds.fail.store(false, Ordering::Relaxed);
+        } else {
+            // Slide past 101, then 102, before the player collects 102.
+            for edge in [118, 119] {
+                feeds.edge.store(edge, Ordering::Relaxed);
+                engine.playlist().unwrap();
+            }
+        }
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), feeds).unwrap();
+        assert_eq!(
+            timing::first_video(&engine.segment(pending).unwrap()),
+            Some(102 * TICKS)
+        );
+        let s = engine.state.lock().unwrap();
+        assert_eq!(s.last, if handoff { "" } else { last });
+        assert!(s.retired.contains_key(pending));
+    }
+}
+
+#[test]
 fn a_slide_preserves_the_clock_only_for_a_known_successor() {
     for (edge, expected) in [(117, 101), (118, 1)] {
         let (feeds, engine) = playing_with(&[PRIMARY]);
