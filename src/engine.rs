@@ -836,20 +836,26 @@ impl Engine {
             let Some((url, mut loaded)) = resolved else {
                 continue;
             };
+            let behind = s.active == Some(i)
+                && s.peers[i]
+                    .raw
+                    .as_ref()
+                    .is_some_and(|old| loaded.view.edge().sequence < old.edge().sequence);
+            if behind {
+                s.counters.rollbacks += 1;
+                if missing.is_none() {
+                    continue;
+                }
+            }
             if let Some(old) = &s.peers[i].raw {
-                if s.active == Some(i) {
-                    let edge = loaded.view.edge().sequence;
-                    if edge < old.edge().sequence {
-                        s.counters.rollbacks += 1;
-                        continue;
-                    }
-                    // A valid end only yields to new live footage.
-                    if missing.is_none()
-                        && !old.window.live
-                        && (!loaded.view.window.live || edge == old.edge().sequence)
-                    {
-                        continue;
-                    }
+                // A valid end only yields to new live footage.
+                if s.active == Some(i)
+                    && missing.is_none()
+                    && !old.window.live
+                    && (!loaded.view.window.live
+                        || loaded.view.edge().sequence == old.edge().sequence)
+                {
+                    continue;
                 }
                 loaded.view.stabilize(old);
             }
@@ -875,18 +881,18 @@ impl Engine {
             let Some(result) = validate(&replacement) else {
                 continue;
             };
-            let live = replacement.window.live;
-            selected = Some((backup, url, loaded, splice, replacement, result));
-            if live {
+            let current = replacement.window.live && !behind;
+            selected = Some((backup, url, loaded, splice, replacement, result, current));
+            if current {
                 break;
             }
         }
-        let (backup, url, loaded, splice, replacement, result) = selected?;
+        let (backup, url, loaded, splice, replacement, result, current) = selected?;
         let mut s = self.state.lock().unwrap();
         let stale = obsolete(&s);
-        if stale || (missing.is_some() && !replacement.window.live) {
-            // A late clip can still be served. A finished recording can
-            // rescue a clip too, but must never end the current live feed.
+        if stale || (missing.is_some() && !current) {
+            // A finished or trailing copy can serve an exact match without
+            // ending or rolling back the current live feed.
             if !s.peers[i].backups.contains(&backup) {
                 s.peers[i].backups.push_front(backup);
             }
@@ -1083,7 +1089,7 @@ impl Engine {
                 return Ok(body);
             }
             if !defer && let Some((mirror, _)) = self.mirror_clip(i, &item, plan.timeout) {
-                if mirror.window.live {
+                if mirror.window.live && mirror.edge().sequence >= next.edge().sequence {
                     next.refresh_links(&mirror, &mut self.state.lock().unwrap().fallback_links);
                 }
             } else {

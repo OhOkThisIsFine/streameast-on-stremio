@@ -809,6 +809,35 @@ fn a_single_clip_rescue_preserves_the_rest_of_the_ending_feed() {
 }
 
 #[test]
+fn a_trailing_mirror_can_supply_one_clip_without_rewinding_the_playlist() {
+    for preflight in [false, true] {
+        let (feeds, engine) = if preflight {
+            playing_with(&[PRIMARY, "https://hs.embedse.com/offline/list.m3u8"])
+        } else {
+            playing_with(&[PRIMARY])
+        };
+        engine.state.lock().unwrap().peers[0].backups =
+            broadcast(PRIMARY, &[SECONDARY]).backups.into();
+        feeds.edge.store(102, Ordering::Relaxed);
+        feeds.backup.store(101, Ordering::Relaxed);
+        feeds.missing_clip.store(true, Ordering::Relaxed);
+        late(&engine, 0.0);
+        let page = engine.playlist().unwrap();
+        let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+        let newest = names.next().unwrap();
+        let next = names.next().unwrap();
+        for (name, n) in [(next, 101), (newest, 102)] {
+            let clip = engine.segment(name).unwrap();
+            assert_eq!(timing::first_video(&clip), Some(n * TICKS));
+        }
+        let s = engine.state.lock().unwrap();
+        assert_eq!(s.peers[0].url, PRIMARY);
+        assert_eq!(s.view.as_ref().unwrap().edge().sequence, Some(102));
+        assert!(s.view.as_ref().unwrap().links[next].ends_with("/a/101.ts"));
+    }
+}
+
+#[test]
 fn a_live_mirror_switch_keeps_usable_original_clip_links() {
     let (feeds, engine) = playing_with_mirror();
     feeds.edge.store(102, Ordering::Relaxed);
