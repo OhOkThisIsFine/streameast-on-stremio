@@ -540,7 +540,7 @@ impl Loader for Mirrors {
         if url.ends_with(".m3u8") {
             let seq = if url.contains("/stale/") { 9 } else { 10 };
             let end = if url.contains("/ended/") {
-                "#EXT-X-ENDLIST\n"
+                "#EXTINF:1,\n4.ts\n#EXT-X-ENDLIST\n"
             } else {
                 ""
             };
@@ -556,7 +556,7 @@ impl Loader for Mirrors {
             )
             .into_bytes());
         }
-        if url.contains("/broken/") {
+        if url.contains("/broken/") || url.ends_with("/missing-first/1.ts") {
             bail!("missing media")
         }
         let start = if url.contains("/b/") { TICKS } else { 0 };
@@ -574,10 +574,12 @@ impl Loader for Mirrors {
 #[test]
 fn live_mirrors_take_priority_over_finished_playlists() {
     let ended = "https://hs.embedse.com/ended/list.m3u8";
+    let incomplete = "https://hs.embedse.com/ended/missing-first/list.m3u8";
     let broken = "https://hs.embedse.com/broken/list.m3u8";
     for (primary, backups, expected) in [
         (ended, vec![SECONDARY], SECONDARY),
         (ended, vec![broken], ended),
+        (ended, vec![incomplete], ended),
         (PRIMARY, vec![ended, SECONDARY], SECONDARY),
         (PRIMARY, vec![ended, broken], ended),
     ] {
@@ -593,6 +595,10 @@ fn live_mirrors_take_priority_over_finished_playlists() {
         let page = engine.playlist().unwrap();
         assert_eq!(engine.state.lock().unwrap().peers[0].url, expected);
         assert_eq!(page.contains("#EXT-X-ENDLIST"), expected == ended);
+        if expected == ended {
+            let first = page.lines().find(|line| line.ends_with(".ts")).unwrap();
+            engine.segment(first).unwrap();
+        }
     }
 }
 
@@ -1274,6 +1280,33 @@ fn a_late_get_cannot_cancel_the_exact_successor_of_an_ended_feed() {
         reader.segment(&older).unwrap();
     }));
     check_continuation_after_end(&feeds, &e);
+}
+
+#[test]
+fn an_ended_reload_keeps_the_final_clip_before_a_verified_continuation() {
+    for advertised in [false, true] {
+        let (feeds, e) = playing_with_verified_peer(102);
+        feeds.edge.store(101, Ordering::Relaxed);
+        if advertised {
+            e.playlist().unwrap();
+        }
+        feeds.ended.store(true, Ordering::Relaxed);
+        for n in [101, 102] {
+            let page = e.playlist().unwrap();
+            assert!(!page.contains("#EXT-X-ENDLIST"));
+            let clip = e.segment(page.lines().last().unwrap()).unwrap();
+            assert_eq!(timing::first_video(&clip), Some(n * TICKS));
+        }
+        assert_eq!(e.status()["seamlessSwitches"], 1);
+    }
+}
+
+#[test]
+fn an_ended_reload_with_no_newer_footage_remains_terminal() {
+    let (feeds, e) = playing_with_verified_peer(101);
+    feeds.edge.store(101, Ordering::Relaxed);
+    feeds.ended.store(true, Ordering::Relaxed);
+    assert!(e.playlist().unwrap().contains("#EXT-X-ENDLIST"));
 }
 
 #[test]

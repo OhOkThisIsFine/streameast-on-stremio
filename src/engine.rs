@@ -1398,6 +1398,9 @@ impl Engine {
         // An end marker is valid unless another feed can continue exactly
         // where playback stopped. Never make an emergency cut past it.
         let ending = cause == "ended";
+        let next_clip = |last: Option<&Segment>| {
+            successor(last.filter(|_| !ending).unwrap_or_else(|| old.edge()))
+        };
         let mut order: Vec<usize>;
         let mut ready = HashMap::new();
         {
@@ -1420,7 +1423,7 @@ impl Engine {
             });
             // A known exact successor can go straight to validation even when
             // an unrelated playlist would have answered the network race first.
-            let after = successor(s.last_played(old).unwrap_or_else(|| old.edge()));
+            let after = next_clip(s.last_played(old));
             for &idx in &order {
                 let peer = &s.peers[idx];
                 if let (Some(view), Some(proof), Some(checked)) =
@@ -1491,11 +1494,20 @@ impl Engine {
                         s.cursor(),
                     )
                 };
-                let anchor = last.as_ref().unwrap_or_else(|| old.edge());
-                let after = successor(anchor);
+                let after = next_clip(last.as_ref());
                 let mut start = proof
                     .as_ref()
                     .and_then(|e| e.locate_in(&old.window.segments, &after, &fresh.window, false));
+                // The end marker can arrive with unplayed clips. If a matching
+                // feed extends beyond them, let the player finish the original
+                // tail before validating the new clip against its final PTS.
+                if ending && last.as_ref() != Some(old.edge()) {
+                    if start.and_then(|segment| segment.sequence) > floor {
+                        let pending = old.without_end()?;
+                        return Ok(self.state.lock().unwrap().publish(pending));
+                    }
+                    continue;
+                }
                 let mut seamless =
                     start.is_some() && last.as_ref() == Some(old.edge()) && next_pts.is_some();
                 if ending && !seamless {

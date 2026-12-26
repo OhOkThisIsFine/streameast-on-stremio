@@ -75,7 +75,20 @@ impl View {
     }
     pub(crate) fn start_segment(&self) -> &Segment {
         let segments = &self.window.segments;
-        &segments[segments.len().saturating_sub(3)]
+        if self.window.live {
+            &segments[segments.len().saturating_sub(3)]
+        } else {
+            &segments[0]
+        }
+    }
+
+    pub(crate) fn without_end(&self) -> Result<Self> {
+        let body = self
+            .body
+            .split_inclusive('\n')
+            .filter(|line| line.trim() != "#EXT-X-ENDLIST")
+            .collect();
+        self.rewritten(body)
     }
     fn filter_links(&mut self) {
         self.links.retain(|k, _| self.window.get(k).is_some());

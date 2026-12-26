@@ -20,7 +20,7 @@ An aligned backup can replace a stalled segment. A failed segment stops triggeri
 
 If no alternate feed can take over, the helper can try another mirror of the same feed. It checks the next clip, or the first available one if the playlist has moved past the last clip played. A live mirror that falls behind can catch up on a later check.
 
-When the current playlist ends, playback can continue on a live mirror that has newer footage and can serve the next clip. Another feed can take over at the end only if it matches the broadcast and the next clip continues the playback clock.
+When the current playlist ends, playback can continue on a live mirror that has newer footage and can serve the next clip. If a matching feed extends beyond the final clips, the helper lets the player finish those clips before switching. The next clip must continue the playback clock.
 
 Switching playlists without a cut requires matching content, the expected next segment and a continuous transport clock. Otherwise the helper can retry the current feed while the buffer lasts, or switch broadcasts and adjust MPEG-TS timestamps. The helper uses playlist durations to keep the clock in order when parallel requests finish out of order. Camera angles or commentary can change. Different broadcast delays can still skip or repeat footage.
 
