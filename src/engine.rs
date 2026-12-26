@@ -921,7 +921,18 @@ impl Engine {
         };
         let mut next = match updated {
             Ok(view) if previous.window.live && !view.window.live => {
-                self.mirror_playlist(i).unwrap_or(view)
+                let delivered = self.state.lock().unwrap().counters.delivered;
+                if let Some(mirror) = self.mirror_playlist(i) {
+                    mirror
+                } else if self.state.lock().unwrap().counters.delivered != delivered {
+                    // A GET moved the cursor during validation. Keep the player
+                    // polling until we can check the new successor.
+                    return Ok(previous.body);
+                } else if let Ok(body) = self.handoff(i, &view, "ended") {
+                    return Ok(body);
+                } else {
+                    view
+                }
             }
             Ok(view) => view,
             Err(err) => {
@@ -1357,11 +1368,16 @@ impl Engine {
     }
 
     fn handoff(&self, from: usize, old: &View, cause: &'static str) -> Result<String> {
+        // An end marker is valid unless another feed can continue exactly
+        // where playback stopped. Never make an emergency cut past it.
+        let ending = cause == "ended";
         let mut order: Vec<usize>;
         let mut ready = HashMap::new();
         {
             let s = self.state.lock().unwrap();
-            order = (0..s.peers.len()).filter(|&i| i != from).collect();
+            order = (0..s.peers.len())
+                .filter(|&i| i != from && (!ending || s.peers[i].verified()))
+                .collect();
             order.sort_by(|&a, &b| {
                 let rank = |p: &Peer| {
                     (
@@ -1455,6 +1471,9 @@ impl Engine {
                     .and_then(|e| e.locate_in(&old.window.segments, &after, &fresh.window, false));
                 let mut seamless =
                     start.is_some() && last.as_ref() == Some(old.edge()) && next_pts.is_some();
+                if ending && !seamless {
+                    continue;
+                }
                 start = start.or_else(|| {
                     proof
                         .as_ref()?
@@ -1501,6 +1520,9 @@ impl Engine {
                     continue;
                 };
                 let seamless = switch.seamless;
+                if ending && !seamless {
+                    continue;
+                }
                 let (mut alignment, trim) = if seamless {
                     ("seamless", None)
                 } else {

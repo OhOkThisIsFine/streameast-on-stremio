@@ -695,6 +695,30 @@ fn an_ended_reload_yields_only_to_an_advancing_playable_mirror() {
 }
 
 #[test]
+fn an_ended_reload_rechecks_the_mirror_if_playback_advanced() {
+    let (feeds, engine) = playing_with_mirror();
+    feeds.edge.store(101, Ordering::Relaxed);
+    let next = engine
+        .playlist()
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .to_owned();
+    feeds.ended.store(true, Ordering::Relaxed);
+    feeds.backup.store(102, Ordering::Relaxed);
+    let reader = engine.clone();
+    *feeds.on_backup_clip.lock().unwrap() = Some(Box::new(move || {
+        reader.segment(&next).unwrap();
+    }));
+    assert!(!engine.playlist().unwrap().contains("#EXT-X-ENDLIST"));
+    let page = engine.playlist().unwrap();
+    assert!(!page.contains("#EXT-X-ENDLIST"));
+    let clip = engine.segment(page.lines().last().unwrap()).unwrap();
+    assert_eq!(timing::first_video(&clip), Some(102 * TICKS));
+}
+
+#[test]
 fn a_newer_get_invalidates_a_playlist_mirror_check() {
     let (feeds, engine) = playing_with_mirror();
     feeds.edge.store(102, Ordering::Relaxed);
@@ -1174,10 +1198,9 @@ fn depleted_buffer_switches_and_does_not_recycle_the_previous_window() {
     assert!(e.handoff(1, &view, "stalled").is_err());
     assert_eq!(e.status()["skippedRepeatWindows"], 1);
 }
-#[test]
-fn recent_verified_successor_can_rescue_a_failed_playlist_without_another_lookup() {
+fn playing_with_verified_peer(edge: u64) -> (Arc<Feeds>, Arc<Engine>) {
     let (feeds, e) = playing();
-    feeds.backup.store(101, Ordering::Relaxed);
+    feeds.backup.store(edge, Ordering::Relaxed);
     let fresh = Loaded::load(feeds.as_ref(), &SECONDARY.into(), 1).unwrap();
     {
         let mut s = e.state.lock().unwrap();
@@ -1187,6 +1210,39 @@ fn recent_verified_successor_can_rescue_a_failed_playlist_without_another_lookup
         s.peers[1].evidence = Some(alignment::identify(&item, &p, &other, &p));
         s.peers[1].update(fresh);
     }
+    (feeds, e)
+}
+
+#[test]
+fn an_ended_feed_can_continue_on_an_exact_verified_successor() {
+    let (feeds, e) = playing_with_verified_peer(101);
+    feeds.ended.store(true, Ordering::Relaxed);
+    let page = e.playlist().unwrap();
+    assert!(!page.contains("#EXT-X-ENDLIST"));
+    assert_eq!(e.status()["seamlessSwitches"], 1);
+    let clip = e.segment(page.lines().last().unwrap()).unwrap();
+    assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+}
+
+#[test]
+fn a_real_end_is_preserved_when_an_exact_successor_is_unavailable() {
+    for (edge, verified, reset) in [(100, true, false), (101, false, false), (101, true, true)] {
+        let (feeds, e) = playing_with_verified_peer(edge);
+        if !verified {
+            e.state.lock().unwrap().peers[1].evidence = None;
+        }
+        if reset {
+            feeds.reset_at.store(101, Ordering::Relaxed);
+        }
+        feeds.ended.store(true, Ordering::Relaxed);
+        assert!(e.playlist().unwrap().contains("#EXT-X-ENDLIST"));
+        assert_eq!(e.status()["activeSource"], 1);
+    }
+}
+
+#[test]
+fn recent_verified_successor_can_rescue_a_failed_playlist_without_another_lookup() {
+    let (feeds, e) = playing_with_verified_peer(101);
     let reads = feeds.backup_pages.load(Ordering::Relaxed);
     feeds.fail.store(true, Ordering::Relaxed);
     let page = e.playlist().unwrap();
