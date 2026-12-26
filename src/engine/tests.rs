@@ -740,6 +740,60 @@ fn an_ending_feed_can_supply_a_broken_mirror_clip_before_the_switch() {
 }
 
 #[test]
+fn a_single_clip_rescue_preserves_the_rest_of_the_ending_feed() {
+    for reload in [false, true] {
+        let (feeds, engine) = playing_with_mirror();
+        feeds.edge.store(102, Ordering::Relaxed);
+        feeds.ended.store(true, Ordering::Relaxed);
+        feeds.backup.store(103, Ordering::Relaxed);
+        // The mirror has 101 and 103, but only the original has 102.
+        feeds.missing_clip.store(true, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+        let final_clip = names.next().unwrap();
+        let rescued = engine.segment(names.next().unwrap()).unwrap();
+        assert_eq!(timing::first_video(&rescued), Some(101 * TICKS));
+        if reload {
+            engine.playlist().unwrap();
+        }
+        let original = engine.segment(final_clip).unwrap();
+        assert_eq!(timing::first_video(&original), Some(102 * TICKS));
+        let next = engine.playlist().unwrap();
+        let continued = engine.segment(next.lines().last().unwrap()).unwrap();
+        assert_eq!(timing::first_video(&continued), Some(103 * TICKS));
+    }
+}
+
+#[test]
+fn a_live_mirror_switch_keeps_usable_original_clip_links() {
+    let (feeds, engine) = playing_with_mirror();
+    feeds.edge.store(102, Ordering::Relaxed);
+    feeds.backup.store(102, Ordering::Relaxed);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+    let newest = names.next().unwrap();
+    let rescued = engine.segment(names.next().unwrap()).unwrap();
+    assert_eq!(timing::first_video(&rescued), Some(101 * TICKS));
+    engine.playlist().unwrap();
+    #[cfg(feature = "desktop")]
+    let engine = Engine::restore(&engine.checkpoint().unwrap(), feeds.clone()).unwrap();
+    let original = engine.segment(newest).unwrap();
+    assert_eq!(timing::first_video(&original), Some(102 * TICKS));
+    feeds.backup.store(118, Ordering::Relaxed);
+    engine.playlist().unwrap();
+    engine.buffer.retain(&[]);
+    assert_eq!(
+        timing::first_video(&engine.segment(newest).unwrap()),
+        Some(102 * TICKS)
+    );
+    let mut s = engine.state.lock().unwrap();
+    s.retired.get_mut(newest).unwrap().1 = Instant::now();
+    s.prune();
+    assert!(!s.original_links.contains_key(newest));
+}
+
+#[test]
 fn an_ended_reload_rechecks_the_mirror_if_playback_advanced() {
     let (feeds, engine) = playing_with_mirror();
     feeds.edge.store(101, Ordering::Relaxed);

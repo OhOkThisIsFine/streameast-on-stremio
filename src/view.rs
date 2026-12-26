@@ -142,11 +142,15 @@ impl View {
                 .sum::<f64>()
     }
 
-    pub(crate) fn refresh_links(&mut self, mirror: &View) {
+    pub(crate) fn refresh_links(&mut self, mirror: &View, originals: &mut HashMap<String, String>) {
         for item in &self.window.segments {
-            if mirror.window.contains_segment(item) {
-                self.links
-                    .insert(item.name.clone(), mirror.links[&item.name].clone());
+            if mirror.window.contains_segment(item)
+                && self.links[&item.name] != mirror.links[&item.name]
+                && let Some(old) = self
+                    .links
+                    .insert(item.name.clone(), mirror.links[&item.name].clone())
+            {
+                originals.insert(item.name.clone(), old);
             }
         }
     }

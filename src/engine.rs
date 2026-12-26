@@ -151,6 +151,8 @@ struct State {
     counters: Counters,
     #[cfg_attr(feature = "desktop", serde(skip))]
     retired: HashMap<String, (String, Instant)>,
+    #[cfg_attr(feature = "desktop", serde(default))]
+    original_links: HashMap<String, String>,
     availability: HashMap<String, Duration>,
     shifts: HashMap<String, i64>,
     // An earlier GET may arrive after a cut, when its playlist is gone.
@@ -333,7 +335,10 @@ impl State {
         };
         Plan {
             url: url.into(),
-            backup: None,
+            backup: self
+                .original_links
+                .get(&segment.name)
+                .map(|other| (other.clone(), interval(target / 2.0))),
             timeout: interval(budget),
         }
     }
@@ -378,6 +383,7 @@ impl State {
                 return true;
             }
             self.shifts.remove(name);
+            self.original_links.remove(name);
             self.pending_pts.remove(name);
             self.edits.remove(name);
             false
@@ -887,8 +893,15 @@ impl Engine {
             return missing.map(|_| (replacement, result));
         }
         s.peers[i].backups.retain(|b| b != &backup);
-        if missing.is_some() {
-            s.view.as_mut()?.refresh_links(&replacement);
+        // A mirror that rescued one clip may be missing its neighbor. Retain
+        // the original URLs for matching clips until their normal expiry.
+        if s.active == Some(i) {
+            let State {
+                view,
+                original_links,
+                ..
+            } = &mut *s;
+            view.as_mut()?.refresh_links(&replacement, original_links);
         }
         s.splice = splice;
         s.peers[i].commit(loaded);
@@ -1057,7 +1070,7 @@ impl Engine {
                 return Ok(body);
             }
             if !defer && let Some((mirror, _)) = self.mirror_clip(i, &item, plan.timeout) {
-                next.refresh_links(&mirror);
+                next.refresh_links(&mirror, &mut self.state.lock().unwrap().original_links);
             } else {
                 // Keep the last good page when the successor isn't playable yet.
                 self.buffer
@@ -1094,10 +1107,15 @@ impl Engine {
             let edited = s.edits.get(name).cloned();
             let Some(item) = view.window.get(name).cloned() else {
                 if let Some((url, _)) = s.retired.get(name).cloned() {
+                    let backup = s.original_links.get(name).cloned();
                     drop(s);
                     let clip = match edited {
                         Some(clip) => clip,
-                        None => self.buffer.fetch(&url, None, SOCKET_TIMEOUT)?,
+                        None => self.buffer.fetch(
+                            &url,
+                            backup.as_deref().map(|u| (u, SOCKET_TIMEOUT / 2)),
+                            SOCKET_TIMEOUT,
+                        )?,
                     };
                     return Ok(if deliver {
                         let shift = self.state.lock().unwrap().replay_offset(name, &clip.bytes);
