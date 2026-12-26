@@ -841,6 +841,39 @@ fn a_playable_continuation_stops_the_mirror_search() {
 }
 
 #[test]
+fn a_missing_playlist_does_not_erase_a_known_ending() {
+    for gap in [false, true] {
+        let (feeds, engine) = playing_with_mirror();
+        feeds.edge.store(101, Ordering::Relaxed);
+        feeds.ended.store(true, Ordering::Relaxed);
+        feeds.backup.store(116, Ordering::Relaxed);
+        let tail = engine.playlist().unwrap();
+        assert!(!tail.contains("#EXT-X-ENDLIST"));
+        // An older page and an unavailable page must both preserve the tail.
+        feeds.edge.store(100, Ordering::Relaxed);
+        late(&engine, 0.0);
+        assert_eq!(engine.playlist().unwrap(), tail);
+        feeds.fail.store(true, Ordering::Relaxed);
+        late(&engine, 0.0);
+        assert_eq!(engine.playlist().unwrap(), tail);
+        feeds.fail.store(false, Ordering::Relaxed);
+        let last = engine.segment(tail.lines().last().unwrap()).unwrap();
+        assert_eq!(timing::first_video(&last), Some(101 * TICKS));
+        feeds.fail.store(true, Ordering::Relaxed);
+        late(&engine, 0.0);
+        if gap {
+            feeds.backup.store(117, Ordering::Relaxed);
+        }
+        let page = engine.playlist().unwrap();
+        assert_eq!(page.contains("#EXT-X-ENDLIST"), gap);
+        assert_eq!(
+            engine.state.lock().unwrap().peers[0].url,
+            if gap { PRIMARY } else { SECONDARY }
+        );
+    }
+}
+
+#[test]
 fn a_sliding_mirror_does_not_skip_the_final_primary_clip() {
     let (feeds, engine) = playing_with_mirror();
     feeds.edge.store(101, Ordering::Relaxed);

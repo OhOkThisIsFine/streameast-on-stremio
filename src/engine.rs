@@ -326,6 +326,16 @@ impl State {
             .map(|v| v.window.duration())
     }
 
+    fn local_view(&mut self, raw: View) -> Result<View> {
+        if let Some(switch) = &mut self.splice {
+            raw.rewritten(switch.rewrite(&raw.body)?)
+        } else if self.last.is_empty() {
+            Ok(raw.startup())
+        } else {
+            Ok(raw)
+        }
+    }
+
     fn runway(&self) -> f64 {
         self.play_until.map_or(0.0, |t| {
             t.saturating_duration_since(Instant::now()).as_secs_f64()
@@ -1100,19 +1110,12 @@ impl Engine {
                     s.peers[i].update(loaded);
                 }
                 let raw = s.peers[i].raw.clone().unwrap();
-                let same = raw.edge().name == previous.edge().name;
-                let mut next = if let Some(switch) = &mut s.splice {
-                    switch
-                        .rewrite(&raw.body)
-                        .and_then(|body| raw.rewritten(body))
-                } else if s.last.is_empty() {
-                    Ok(raw.startup())
-                } else {
-                    Ok(raw)
-                };
-                if same && regressed {
-                    next = Ok(previous.clone())
-                }
+                let next =
+                    if regressed && raw.window.live && raw.edge().name == previous.edge().name {
+                        Ok(previous.clone())
+                    } else {
+                        s.local_view(raw)
+                    };
                 if next.is_err() {
                     s.counters.refresh.rewrite += 1;
                 } else if retried && !regressed {
@@ -1120,7 +1123,15 @@ impl Engine {
                 }
                 next
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                // The local page may still be open so the player can finish
+                // the original tail. A failed reload cannot revoke its end.
+                let mut s = self.state.lock().unwrap();
+                match s.peers[i].raw.clone() {
+                    Some(raw) if !raw.window.live => s.local_view(raw),
+                    _ => Err(err),
+                }
+            }
         };
         let mut next = match updated {
             Ok(view) if previous.window.live && !view.window.live => {
