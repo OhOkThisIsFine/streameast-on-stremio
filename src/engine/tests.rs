@@ -197,8 +197,8 @@ fn late_segment_cannot_rewind_or_interrupt_newer_playback() {
 
 #[test]
 fn a_late_request_cannot_move_playback_to_a_mirror() {
-    for in_flight in [false, true] {
-        let (feeds, engine) = playing_with_mirror();
+    for (in_flight, other_feed) in [(false, false), (true, false), (false, true)] {
+        let (feeds, engine) = playing_with_mirror_and_peer(other_feed);
         feeds.edge.store(102, Ordering::Relaxed);
         feeds.backup.store(102, Ordering::Relaxed);
         let page = engine.playlist().unwrap();
@@ -216,9 +216,11 @@ fn a_late_request_cannot_move_playback_to_a_mirror() {
         } else {
             engine.segment(&newest).unwrap();
         }
-        let _ = engine.segment(older);
+        let clip = engine.segment(older).unwrap();
+        assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
         let s = engine.state.lock().unwrap();
         assert_eq!(s.last, newest);
+        assert!(!s.pending);
         assert_eq!(s.peers[0].url, PRIMARY);
         assert_eq!(s.peers[0].backups.len(), 1);
         drop(s);
@@ -331,9 +333,7 @@ fn live_edge_mirror_keeps_the_local_clock_after_an_emergency_switch() {
 #[test]
 fn unavailable_feed_does_not_block_same_source_mirror_recovery() {
     for live_edge in [false, true] {
-        let (feeds, engine) = playing_with(&[PRIMARY, "https://hs.embedse.com/offline/list.m3u8"]);
-        let peer = broadcast(PRIMARY, &[SECONDARY]);
-        engine.state.lock().unwrap().peers[0].backups = peer.backups.into();
+        let (feeds, engine) = playing_with_mirror_and_peer(true);
         feeds.edge.store(102, Ordering::Relaxed);
         feeds.backup.store(102, Ordering::Relaxed);
         if !live_edge {
@@ -703,7 +703,15 @@ fn a_sliding_mirror_must_serve_the_next_clip_not_just_the_newest() {
 }
 
 fn playing_with_mirror() -> (Arc<Feeds>, Arc<Engine>) {
-    let (feeds, engine) = playing_with(&[PRIMARY]);
+    playing_with_mirror_and_peer(false)
+}
+
+fn playing_with_mirror_and_peer(offline_peer: bool) -> (Arc<Feeds>, Arc<Engine>) {
+    let (feeds, engine) = if offline_peer {
+        playing_with(&[PRIMARY, "https://hs.embedse.com/offline/list.m3u8"])
+    } else {
+        playing_with(&[PRIMARY])
+    };
     engine.state.lock().unwrap().peers[0].backups = broadcast(PRIMARY, &[SECONDARY]).backups.into();
     (feeds, engine)
 }
@@ -821,13 +829,7 @@ fn a_single_clip_rescue_preserves_the_rest_of_the_ending_feed() {
 #[test]
 fn a_trailing_mirror_can_supply_one_clip_without_rewinding_the_playlist() {
     for preflight in [false, true] {
-        let (feeds, engine) = if preflight {
-            playing_with(&[PRIMARY, "https://hs.embedse.com/offline/list.m3u8"])
-        } else {
-            playing_with(&[PRIMARY])
-        };
-        engine.state.lock().unwrap().peers[0].backups =
-            broadcast(PRIMARY, &[SECONDARY]).backups.into();
+        let (feeds, engine) = playing_with_mirror_and_peer(preflight);
         feeds.edge.store(102, Ordering::Relaxed);
         feeds.backup.store(101, Ordering::Relaxed);
         feeds.missing_clip.store(true, Ordering::Relaxed);

@@ -851,7 +851,9 @@ impl Engine {
         };
         let mut selected = None;
         for backup in backups {
-            if obsolete(&self.state.lock().unwrap()) {
+            // A late media request still needs its exact clip. The final
+            // cursor check prevents it from redirecting future playback.
+            if missing.is_none() && obsolete(&self.state.lock().unwrap()) {
                 return None;
             }
             let resolved = self.buffer.loader.resolve(&backup).and_then(|url| {
@@ -1269,7 +1271,11 @@ impl Engine {
             if s.active != Some(i) {
                 return None;
             }
-            if s.peers.len() > 1 && s.view.as_ref()?.window.live && !s.last.is_empty() {
+            if s.peers.len() > 1
+                && s.view.as_ref()?.window.live
+                && !s.last.is_empty()
+                && !s.passed(name)
+            {
                 // Let a playlist reload switch feeds without waiting for mirror discovery.
                 s.segment_failed(i, name);
                 return None;
