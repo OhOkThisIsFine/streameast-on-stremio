@@ -617,6 +617,23 @@ fn live_mirrors_take_priority_over_finished_playlists() {
 }
 
 #[test]
+fn a_miss_does_not_discard_the_recording_for_later_clips() {
+    let loader = Arc::new(Mirrors {
+        offline: false.into(),
+        wait_for_probe: None,
+    });
+    let backup = "https://hs.embedse.com/ended/missing-first/list.m3u8";
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[backup])], loader.clone());
+    let page = engine.playlist().unwrap();
+    let mut clips = page.lines().filter(|line| line.ends_with(".ts"));
+    engine.buffer.retain(&[]);
+    loader.offline.store(true, Ordering::Relaxed);
+    assert!(engine.segment(clips.next().unwrap()).is_err());
+    engine.segment(clips.next().unwrap()).unwrap();
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, PRIMARY);
+}
+
+#[test]
 fn a_finished_mirror_can_rescue_a_clip_without_ending_live_playback() {
     let loader = Arc::new(Mirrors {
         offline: false.into(),
@@ -913,18 +930,22 @@ fn segment_head_can_check_a_mirror_without_starting_a_switch() {
 
 #[test]
 fn a_mirror_selected_at_startup_can_still_use_the_original_playlist() {
-    let feeds = test_feeds();
-    // The first visible playback position is 101, unavailable on A. B lacks 102.
-    feeds.edge.store(104, Ordering::Relaxed);
-    feeds.backup.store(104, Ordering::Relaxed);
-    feeds.missing_clip.store(true, Ordering::Relaxed);
-    let engine = Engine::new(vec![broadcast(PRIMARY, &[SECONDARY])], feeds);
-    let page = engine.playlist().unwrap();
-    assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
-    let clips: Vec<_> = page.lines().filter(|l| l.ends_with(".ts")).collect();
-    for (name, seq) in clips[clips.len() - 3..].iter().zip([101, 102, 103]) {
-        let data = engine.segment(name).unwrap();
-        assert_eq!(timing::first_video(&data), Some(seq * TICKS));
+    for offline in [false, true] {
+        let feeds = test_feeds();
+        // The first visible playback position is 101, unavailable on A. B lacks 102.
+        feeds.edge.store(104, Ordering::Relaxed);
+        feeds.backup.store(104, Ordering::Relaxed);
+        feeds.missing_clip.store(true, Ordering::Relaxed);
+        feeds.fail.store(offline, Ordering::Relaxed);
+        let engine = Engine::new(vec![broadcast(PRIMARY, &[SECONDARY])], feeds.clone());
+        let page = engine.playlist().unwrap();
+        assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
+        feeds.fail.store(false, Ordering::Relaxed);
+        let clips: Vec<_> = page.lines().filter(|l| l.ends_with(".ts")).collect();
+        for (name, seq) in clips[clips.len() - 3..].iter().zip([101, 102, 103]) {
+            let data = engine.segment(name).unwrap();
+            assert_eq!(timing::first_video(&data), Some(seq * TICKS));
+        }
     }
 }
 

@@ -60,9 +60,9 @@ impl Peer {
     }
 
     fn switch_to(&mut self, url: provider::PlaylistUrl, loaded: Loaded) {
-        // A playlist that lacked one clip can still supply later footage.
+        // A failed playlist or clip can recover before the next request.
         let previous = std::mem::replace(&mut self.url, url);
-        if self.raw.is_some() && previous != self.url {
+        if previous != self.url {
             self.previous.retain(|old| old != &self.url);
             self.previous.push(previous);
         }
@@ -861,9 +861,9 @@ impl Engine {
             MirrorRequest::Clip(item) | MirrorRequest::Check(item) => Some(item),
             _ => None,
         };
-        // All callers hold reload. Try each mirror once. Keep live copies
-        // queued until selected so discovery can deduplicate them and a
-        // later reload can retry a copy that hasn't caught up yet.
+        // All callers hold reload. Try each mirror once per request. Only
+        // remove a mirror when switching to it. Even a finished recording
+        // that lacks this clip can supply a different one later.
         enum Mirror {
             New(provider::Backup),
             Known(provider::PlaylistUrl),
@@ -888,29 +888,19 @@ impl Engine {
             if missing.is_none() && obsolete(&self.state.lock().unwrap()) {
                 return None;
             }
-            let (backup, address) = match mirror {
+            let (backup, url) = match mirror {
                 Mirror::New(b) => {
-                    let url = self.buffer.loader.resolve(&b);
+                    let Some(url) = self.buffer.loader.resolve(&b) else {
+                        continue;
+                    };
                     (Some(b), url)
                 }
-                Mirror::Known(url) => (None, Some(url)),
+                Mirror::Known(url) => (None, url),
             };
-            let resolved = address.and_then(|url| {
-                let loaded = Loaded::load(self.buffer.loader.as_ref(), &url, i).ok()?;
-                Some((url, loaded))
-            });
-            let mut s = self.state.lock().unwrap();
-            if let Some(backup) = &backup
-                && !check
-                && resolved
-                    .as_ref()
-                    .is_none_or(|(_, loaded)| !loaded.view.window.live)
-            {
-                s.peers[i].backups.retain(|b| b != backup);
-            }
-            let Some((url, mut loaded)) = resolved else {
+            let Ok(mut loaded) = Loaded::load(self.buffer.loader.as_ref(), &url, i) else {
                 continue;
             };
+            let mut s = self.state.lock().unwrap();
             let behind = s.active == Some(i)
                 && s.peers[i]
                     .raw
@@ -971,11 +961,6 @@ impl Engine {
         if stale || (missing.is_some() && !current) {
             // A finished or trailing copy can serve an exact match without
             // ending or rolling back the current live feed.
-            if let Some(backup) = backup
-                && !s.peers[i].backups.contains(&backup)
-            {
-                s.peers[i].backups.push_front(backup);
-            }
             let item = missing?;
             if !stale {
                 remember_link(
