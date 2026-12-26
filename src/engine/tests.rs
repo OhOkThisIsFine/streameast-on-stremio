@@ -701,6 +701,25 @@ fn an_ended_reload_yields_only_to_an_advancing_playable_mirror() {
 }
 
 #[test]
+fn a_sliding_mirror_does_not_skip_the_final_primary_clip() {
+    let (feeds, engine) = playing_with_mirror();
+    feeds.edge.store(101, Ordering::Relaxed);
+    feeds.ended.store(true, Ordering::Relaxed);
+    feeds.backup.store(116, Ordering::Relaxed);
+    assert!(!engine.playlist().unwrap().contains("#EXT-X-ENDLIST"));
+    let page = engine.playlist().unwrap();
+    assert!(!page.contains("#EXT-X-ENDLIST"));
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, PRIMARY);
+    let clip = engine.segment(page.lines().last().unwrap()).unwrap();
+    assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+    let page = engine.playlist().unwrap();
+    let first = page.lines().find(|line| line.ends_with(".ts")).unwrap();
+    let clip = engine.segment(first).unwrap();
+    assert_eq!(timing::first_video(&clip), Some(102 * TICKS));
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
+}
+
+#[test]
 fn an_ended_reload_rechecks_the_mirror_if_playback_advanced() {
     let (feeds, engine) = playing_with_mirror();
     feeds.edge.store(101, Ordering::Relaxed);
@@ -1562,7 +1581,7 @@ fn merge_sources_while_resolving_a_mirror_does_not_repeat_it() {
     let e = Engine::new(vec![source], loader.clone());
     *loader.0.lock().unwrap() = Some(Arc::downgrade(&e));
     let _guard = e.reload.lock().unwrap();
-    assert!(e.mirror_playlist(0).is_none());
+    assert!(e.mirror_playlist(0, None).is_none());
     assert!(loader.0.lock().unwrap().is_none());
 }
 

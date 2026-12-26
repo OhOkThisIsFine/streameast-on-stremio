@@ -748,11 +748,13 @@ impl Engine {
         Ok(s.publish(view))
     }
 
-    fn mirror_playlist(&self, i: usize) -> Option<View> {
+    fn mirror_playlist(&self, i: usize, ending: Option<&View>) -> Option<View> {
         // A replacement for a failed, stalled or ended playlist must serve media
         // at the playback position before it can displace the original URL.
-        let (view, _) = self.mirror(i, None, |view| {
+        let mut tail = None;
+        let replacement = self.mirror(i, None, |view| {
             let s = self.state.lock().unwrap();
+            let mut skipped = None;
             let item = if s.last.is_empty() {
                 view.start_segment()
             } else if let Some(last) = s.last_played(s.view.as_ref()?) {
@@ -761,17 +763,32 @@ impl Engine {
                 } else {
                     // A slide can remove the anchor but leave its successor.
                     let first = view.window.segments.first()?;
+                    skipped = ending.filter(|end| {
+                        end.window.segments.iter().any(|clip| {
+                            last.sequence < clip.sequence && clip.sequence < first.sequence
+                        })
+                    });
                     (first.sequence? > last.sequence?).then_some(first)?
                 }
             } else {
                 view.window.segments.first()?
             };
             drop(s);
-            self.buffer
+            let clip = self
+                .buffer
                 .fetch(&view.links[&item.name], None, interval(view.window.target))
-                .ok()
-        })?;
-        Some(view)
+                .ok()?;
+            if let Some(end) = skipped {
+                // Keep the mirror queued while the player consumes clips
+                // still available only on the ending playlist.
+                tail = Some(end);
+                return None;
+            }
+            Some(clip)
+        });
+        replacement
+            .map(|(view, _)| view)
+            .or_else(|| tail?.without_end().ok())
     }
 
     // A fresh mirror of the same feed may supply an existing URI only when
@@ -780,7 +797,7 @@ impl Engine {
         &self,
         i: usize,
         missing: Option<&Segment>,
-        validate: impl Fn(&View) -> Option<T>,
+        mut validate: impl FnMut(&View) -> Option<T>,
     ) -> Option<(View, T)> {
         // All callers hold reload. Try each mirror once. Keep live copies
         // queued until selected so discovery can deduplicate them and a
@@ -949,8 +966,8 @@ impl Engine {
         let mut next = match updated {
             Ok(view) if previous.window.live && !view.window.live => {
                 let cursor = self.state.lock().unwrap().cursor();
-                if let Some(mirror) = self.mirror_playlist(i) {
-                    mirror
+                if let Some(mirror) = self.mirror_playlist(i, Some(&view)) {
+                    return Ok(self.state.lock().unwrap().publish(mirror));
                 } else if self.state.lock().unwrap().cursor() != cursor {
                     // A GET moved the cursor during validation. Keep the player
                     // polling until we can check the new successor.
@@ -974,7 +991,7 @@ impl Engine {
                 if let Ok(body) = self.handoff(i, &previous, "playlist") {
                     return Ok(body);
                 }
-                let Some(view) = self.mirror_playlist(i) else {
+                let Some(view) = self.mirror_playlist(i, None) else {
                     return Err(err);
                 };
                 view
@@ -1016,7 +1033,7 @@ impl Engine {
                 return Ok(body);
             }
             let started = !self.state.lock().unwrap().last.is_empty();
-            if started && let Some(mirror) = self.mirror_playlist(i) {
+            if started && let Some(mirror) = self.mirror_playlist(i, None) {
                 next = mirror;
             }
         }
