@@ -210,6 +210,29 @@ fn out_of_order_read_across_a_clock_reset_preserves_both_timestamps() {
     }
 }
 
+#[test]
+fn late_clip_keeps_its_clock_after_a_handoff() {
+    for reset in [101, 102] {
+        let (feeds, engine) = playing();
+        feeds.reset_at.store(reset, Ordering::Relaxed);
+        feeds.edge.store(102, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+        engine.segment(names.next().unwrap()).unwrap();
+        let older = names.next().unwrap();
+        feeds.backup.store(103, Ordering::Relaxed);
+        feeds.fail.store(true, Ordering::Relaxed);
+        late(&engine, 0.0);
+        engine.playlist().unwrap();
+        assert_eq!(engine.status()["activeSource"], 2);
+        feeds.fail.store(false, Ordering::Relaxed);
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), feeds).unwrap();
+        let clip = engine.segment(older).unwrap();
+        assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+    }
+}
+
 fn assert_reverse_timestamps(engine: &Arc<Engine>, page: &str, edge: i64) {
     let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
     let newest = names.next().unwrap();
@@ -650,18 +673,26 @@ fn retry_unavailable_successor_while_buffered() {
 
 #[test]
 fn failed_live_edge_preserves_the_unpublished_tail() {
-    let (feeds, e) = playing();
-    feeds.edge.store(102, Ordering::Relaxed);
-    feeds.backup.store(102, Ordering::Relaxed);
-    feeds.missing_clip.store(true, Ordering::Relaxed);
-    late(&e, 0.0);
-    let page = e.playlist().unwrap();
-    let name = page.lines().find(|line| line.ends_with(".ts")).unwrap();
-    let state = e.state.lock().unwrap();
-    assert_eq!(
-        state.view.as_ref().unwrap().links[name],
-        "https://hs.embedse.com/b/101.ts"
-    );
+    for defer in [false, true] {
+        let (feeds, e) = playing();
+        feeds.edge.store(102, Ordering::Relaxed);
+        feeds.backup.store(102, Ordering::Relaxed);
+        feeds.missing_clip.store(true, Ordering::Relaxed);
+        if defer {
+            e.playlist().unwrap();
+            assert_eq!(e.status()["deferredSwitches"], 1);
+            feeds.missing_clip.store(false, Ordering::Relaxed);
+            feeds.fail.store(true, Ordering::Relaxed);
+        }
+        late(&e, 0.0);
+        let page = e.playlist().unwrap();
+        let name = page.lines().find(|line| line.ends_with(".ts")).unwrap();
+        let state = e.state.lock().unwrap();
+        assert_eq!(
+            state.view.as_ref().unwrap().links[name],
+            "https://hs.embedse.com/b/101.ts"
+        );
+    }
 }
 
 #[test]

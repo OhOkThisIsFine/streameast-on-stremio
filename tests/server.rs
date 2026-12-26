@@ -47,6 +47,7 @@ struct Fixture {
     ended: AtomicBool,
     ended_read: Mutex<Option<mpsc::Sender<()>>>,
     only_preview: AtomicBool,
+    instant_expiry: AtomicBool,
     lookups: AtomicUsize,
     reads: AtomicUsize,
 }
@@ -146,8 +147,15 @@ impl Loader for Fixture {
         self.reads.fetch_add(1, Ordering::Relaxed);
         match url {
             INDEX | "https://hs.embedse.com/backup.m3u8" => {
+                // One nanosecond is the smallest positive Duration. Keep the
+                // normal request budget while making the media window expire.
+                let duration = if self.instant_expiry.load(Ordering::Relaxed) {
+                    "0.000000001"
+                } else {
+                    "6"
+                };
                 let mut playlist = format!(
-                    "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:6,\n{SEGMENT}\n"
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:{duration},\n{SEGMENT}\n"
                 );
                 if url == INDEX && self.ended.load(Ordering::Relaxed) {
                     playlist.push_str("#EXT-X-ENDLIST\n");
@@ -359,6 +367,45 @@ fn lazy_catalog_refresh_releases_unplayed_sources_and_preserves_the_saved_url() 
     let page = local.get(path).error_for_status().unwrap().text().unwrap();
     assert!(page.starts_with("#EXTM3U\n"));
     assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn lazy_expiry_releases_players_without_refresh_and_reopens_the_saved_url() {
+    for preview in [false, true] {
+        let fixture = Arc::new(Fixture::default());
+        fixture.instant_expiry.store(true, Ordering::Relaxed);
+        let server = Server::with_source(0, fixture.clone(), fixture.clone())
+            .unwrap()
+            .with_lazy_live_sources();
+        let local = Local::serve(fixture, server);
+        let path = local.selection();
+        let (started, seen) = mpsc::channel();
+        let (finish, wait) = mpsc::channel();
+        if preview {
+            *local.fixture.gate.lock().unwrap() = Some((started, wait));
+        }
+        assert!(local.get(&path).status().is_success());
+        if preview {
+            seen.recv_timeout(SOCKET_TIMEOUT).unwrap();
+            let report = local.json("/diagnostics.json");
+            assert_eq!(report["playback"][0]["sourceCount"], 1);
+            assert_eq!(report["lookups"][0]["complete"], false);
+            finish.send(()).unwrap();
+        }
+        let start = std::time::Instant::now();
+        loop {
+            let report = local.json("/diagnostics.json");
+            if report["playback"] == serde_json::json!([]) {
+                assert_eq!(report["lookups"][0]["complete"], false);
+                assert_eq!(report["catalogRequests"], 0);
+                break;
+            }
+            assert!(start.elapsed() < SOCKET_TIMEOUT, "{report}");
+        }
+        local.fixture.instant_expiry.store(false, Ordering::Relaxed);
+        assert!(local.get(&path).status().is_success());
+        assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 2);
+    }
 }
 
 #[test]

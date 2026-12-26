@@ -153,6 +153,9 @@ struct State {
     retired: HashMap<String, (String, Instant)>,
     availability: HashMap<String, Duration>,
     shifts: HashMap<String, i64>,
+    // An earlier GET may arrive after a cut, when its playlist is gone.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    pending_pts: HashMap<String, i64>,
     #[cfg_attr(feature = "desktop", serde(skip))]
     edits: HashMap<String, Clip>,
     #[cfg_attr(feature = "desktop", serde(skip))]
@@ -351,6 +354,7 @@ impl State {
                 return true;
             }
             self.shifts.remove(name);
+            self.pending_pts.remove(name);
             self.edits.remove(name);
             false
         });
@@ -383,6 +387,15 @@ impl State {
         self.view = Some(view);
         body
     }
+    fn replay_offset(&self, name: &str, data: &[u8]) -> i64 {
+        if let Some(&expected) = self.pending_pts.get(name)
+            && let Some(raw) = timing::first_video(data)
+        {
+            return delta(expected, raw);
+        }
+        self.shifts.get(name).copied().unwrap_or_default()
+    }
+
     fn deliver(&mut self, item: &Segment, view: &View, clip: &Clip) -> Bytes {
         let now = Instant::now();
         let segments = &view.window.segments;
@@ -403,7 +416,12 @@ impl State {
         let expected = self.next_pts.map(|pts| {
             before[previous.map_or(0, |i| i + 1)..]
                 .iter()
-                .fold(pts, advance)
+                .fold(pts, |pts, skipped| {
+                    if previous.is_some() || self.awaiting_cut {
+                        self.pending_pts.insert(skipped.name.clone(), pts);
+                    }
+                    advance(pts, skipped)
+                })
         });
         let pts = timing::first_video(&clip.bytes);
         if self.awaiting_cut {
@@ -422,6 +440,7 @@ impl State {
         let (output, shift) = shifted(&clip.bytes, self.shift);
         self.shift = shift;
         self.next_pts = pts.map(|t| advance(t + shift, item));
+        self.pending_pts.remove(&item.name);
         self.shifts.insert(item.name.clone(), shift);
         if let Some(last) = self.last_delivery
             && (self.awaiting_cut || !self.last.is_empty())
@@ -896,18 +915,17 @@ impl Engine {
         {
             // A segment can be advertised before its media is available. Recheck
             // the remaining buffer after the failed read, including a retry budget.
+            // Keep the published sequence, but remember withheld footage
+            // even if a later reload has to switch without a fresh playlist.
+            previous.held_back = next.unseen_after(&previous.edge().name);
             let defer = {
                 let mut s = self.state.lock().unwrap();
+                s.view.as_mut().unwrap().held_back = previous.held_back;
                 s.counters.errors += 1;
                 s.defer_error(i, next.window.target, plan.timeout)
             };
-            if !defer {
-                // Keep the published sequence, but measure distance to the
-                // current live edge, including all clips we couldn't publish.
-                previous.held_back = next.unseen_after(&previous.edge().name);
-                if let Ok(body) = self.handoff(i, &previous, "liveEdge") {
-                    return Ok(body);
-                }
+            if !defer && let Ok(body) = self.handoff(i, &previous, "liveEdge") {
+                return Ok(body);
             }
             if !defer && let Some((mirror, _)) = self.mirror_clip(i, &item, plan.timeout) {
                 next.refresh_links(&mirror);
@@ -948,13 +966,13 @@ impl Engine {
             let edited = s.edits.get(name).cloned();
             let Some(item) = view.window.get(name).cloned() else {
                 if let Some((url, _)) = s.retired.get(name).cloned() {
-                    let shift = *s.shifts.get(name).unwrap_or(&0);
                     drop(s);
                     let clip = match edited {
                         Some(clip) => clip,
                         None => self.buffer.fetch(&url, None, SOCKET_TIMEOUT)?,
                     };
                     return Ok(if deliver {
+                        let shift = self.state.lock().unwrap().replay_offset(name, &clip.bytes);
                         shifted(&clip.bytes, shift).0
                     } else {
                         clip.bytes
@@ -986,7 +1004,9 @@ impl Engine {
             || s.used.contains(name)
             || !s.view.as_ref().is_some_and(|v| v.links.contains_key(name))
         {
-            return Ok(shifted(&clip.bytes, *s.shifts.get(name).unwrap_or(&0)).0);
+            let offset = s.replay_offset(name, &clip.bytes);
+            drop(s);
+            return Ok(shifted(&clip.bytes, offset).0);
         }
         if let Some(span) = s.through_cursor(name) {
             // A reset can fall between two parallel requests. Check the later
@@ -998,15 +1018,18 @@ impl Engine {
                 .filter(|seg| s.used.contains(&seg.name))
                 .find_map(|seg| s.shifts.get(&seg.name).copied())
                 .unwrap_or_default();
-            if let (Some(next), Some(raw)) = (s.next_pts, timing::first_video(&clip.bytes)) {
-                let expected = span.iter().fold(next, |pts, segment| {
+            let expected = s.pending_pts.get(name).copied().or_else(|| {
+                Some(span.iter().fold(s.next_pts?, |pts, segment| {
                     (pts - duration_ticks(segment)) & timing::MASK
-                });
-                if delta(expected, raw + offset).abs() >= duration_ticks(&item) {
-                    offset = delta(expected, raw);
-                }
+                }))
+            });
+            if let (Some(expected), Some(raw)) = (expected, timing::first_video(&clip.bytes))
+                && delta(expected, raw + offset).abs() >= duration_ticks(&item)
+            {
+                offset = delta(expected, raw);
             }
             let (output, shift) = shifted(&clip.bytes, offset);
+            s.pending_pts.remove(name);
             s.shifts.insert(name.into(), shift);
             s.used.insert(name.into());
             s.counters.delivered += clip.bytes.len() as u64;
@@ -1237,6 +1260,10 @@ impl Engine {
         };
         if Instant::now() >= until {
             return ("noBuffer", None);
+        }
+        // The Android build has no overlap trimmer to run on a worker thread.
+        if cfg!(target_os = "android") {
+            return ("unconfirmed", None);
         }
         let incoming = clip.bytes.clone();
         let gate = self.aligning.clone();

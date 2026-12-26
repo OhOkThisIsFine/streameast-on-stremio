@@ -26,7 +26,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tiny_http::{Header, Method, Request, Response};
 use url::form_urlencoded;
@@ -296,6 +296,30 @@ impl Channel {
         self.lookup.state.lock().unwrap().engine.clone()
     }
 
+    // Keep the saved Android URL but release its WebViews. A schedule refresh
+    // can also discard unplayed results. Expiry only applies to the player
+    // that reached its last media deadline, never a replacement lookup.
+    fn release_idle(&mut self, id: &str, generation: u64, expired: Option<&Arc<Playback>>) {
+        let mut state = self.lookup.state.lock().unwrap();
+        if !state.complete || state.engine.as_ref().is_some_and(|e| e.active()) {
+            return;
+        }
+        if let Some(expired) = expired
+            && (!state.requested
+                || state
+                    .engine
+                    .as_ref()
+                    .is_none_or(|e| !Arc::ptr_eq(e, expired)))
+        {
+            return;
+        }
+        self.generation = generation;
+        *state = Discovery {
+            pending: Some(id.to_owned()),
+            ..Discovery::default()
+        };
+    }
+
     fn reusable(self: &Arc<Self>, generation: u64, retry_empty: bool) -> bool {
         let s = self.lookup.state.lock().unwrap();
         if s.pending.is_some() {
@@ -408,6 +432,15 @@ impl Lookup {
         s.complete = true;
         s.total = Some(began.elapsed().as_secs_f64());
         self.changed.notify_all();
+        // A preview can expire before the last mirror finishes, after the
+        // expiry thread has already gone back to sleep.
+        if app.lazy_live_sources
+            && s.requested
+            && let Some(engine) = s.engine.clone()
+        {
+            drop(s);
+            app.expire(id, &engine);
+        }
     }
 }
 
@@ -504,19 +537,10 @@ impl App {
             if !ids.contains(id) {
                 return ch.in_use();
             }
-            // A saved Android URL only needs its key. Release idle WebViews
-            // when no HTTP request holds this channel, then resolve on demand.
             if self.lazy_live_sources
                 && let Some(ch) = Arc::get_mut(ch)
             {
-                let mut state = ch.lookup.state.lock().unwrap();
-                if state.complete && !state.engine.as_ref().is_some_and(|e| e.active()) {
-                    ch.generation = generation;
-                    *state = Discovery {
-                        pending: Some(id.clone()),
-                        ..Discovery::default()
-                    };
-                }
+                ch.release_idle(id, generation, None);
             }
             true
         });
@@ -527,14 +551,27 @@ impl App {
         Ok(())
     }
 
-    fn engines(&self) -> Vec<Arc<Playback>> {
+    fn engines(&self) -> Vec<(String, Arc<Playback>)> {
         self.catalog
             .lock()
             .unwrap()
             .channels
-            .values()
-            .filter_map(|c| c.engine())
+            .iter()
+            .filter_map(|(id, c)| c.engine().map(|engine| (id.clone(), engine)))
             .collect()
+    }
+
+    fn expire(&self, id: &str, engine: &Arc<Playback>) -> Option<Duration> {
+        let next = engine.expire();
+        if self.lazy_live_sources && next.is_none() {
+            let mut catalog = self.catalog.lock().unwrap();
+            let generation = catalog.generation;
+            // A live HTTP request holds a channel reference until it finishes.
+            if let Some(ch) = catalog.channels.get_mut(id).and_then(Arc::get_mut) {
+                ch.release_idle(id, generation, Some(engine));
+            }
+        }
+        next
     }
 
     fn prepare(self: &Arc<Self>, game: &Event, retry_empty: bool) -> Result<Arc<Channel>> {
@@ -580,7 +617,7 @@ impl App {
             let sessions: Vec<_> = self
                 .engines()
                 .iter()
-                .map(|e| e.status())
+                .map(|(_, e)| e.status())
                 .filter(|s| !s["activeSource"].is_null())
                 .collect();
             let catalog = self.catalog.lock().unwrap();
@@ -853,7 +890,7 @@ impl Server {
                     let next = app
                         .engines()
                         .iter()
-                        .filter_map(|engine| engine.expire())
+                        .filter_map(|(id, engine)| app.expire(id, engine))
                         .min();
                     match next {
                         Some(delay) => {
