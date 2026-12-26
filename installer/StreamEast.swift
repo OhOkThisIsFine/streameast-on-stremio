@@ -92,25 +92,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     NSApp.terminate(nil)
                 }
             } catch {
-                let verified = update.verified
-                DispatchQueue.main.async {
-                    self.installing = false
-                    guard self.currentOffer(update) else { return }
-                    self.updateMenu()
-                    let alert = NSAlert()
-                    alert.messageText = "StreamEast couldn’t install the update"
-                    if verified {
-                        alert.informativeText = "You can open the disk image and drag StreamEast to Applications after quitting."
-                        alert.addButton(withTitle: "Open Disk Image")
-                        alert.addButton(withTitle: "Later")
-                        if alert.runModal() == .alertFirstButtonReturn, self.currentOffer(update) {
-                            NSWorkspace.shared.open(update.image)
-                        }
-                    } else {
-                        alert.informativeText = "The download couldn’t be verified. Reopen StreamEast to retry."
-                        alert.runModal()
-                    }
+                DispatchQueue.main.async { self.manualUpdate(update) }
+            }
+        }
+    }
+
+    private func manualUpdate(_ package: MacUpdate, confirmed: Bool = false) {
+        DispatchQueue.global().async {
+            let image = package.verifiedImage
+            DispatchQueue.main.async {
+                self.installing = false
+                guard self.currentOffer(package) else { return }
+                if image == nil { self.update = nil }
+                self.updateMenu()
+                if confirmed, let image {
+                    NSWorkspace.shared.open(image)
+                    return
                 }
+                let alert = NSAlert()
+                alert.messageText = "StreamEast couldn’t install the update"
+                guard image != nil else {
+                    alert.informativeText = "The download couldn’t be verified. Reopen StreamEast to retry."
+                    alert.runModal()
+                    return
+                }
+                alert.informativeText = "You can open the disk image and drag StreamEast to Applications after quitting."
+                alert.addButton(withTitle: "Open Disk Image")
+                alert.addButton(withTitle: "Later")
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+                self.installing = true
+                self.updateMenu()
+                self.manualUpdate(package, confirmed: true)
             }
         }
     }

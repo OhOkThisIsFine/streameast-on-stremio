@@ -396,18 +396,37 @@ impl State {
     }
     fn deliver(&mut self, item: &Segment, view: &View, clip: &Clip) -> Bytes {
         let now = Instant::now();
-        let follows = view.window.following(&self.last) == Some(item);
+        let segments = &view.window.segments;
+        let index = segments.iter().position(|s| s.name == item.name).unwrap();
+        let before = &segments[..index];
+        let previous = before.iter().rposition(|s| s.name == self.last);
+        let follows = previous.is_some_and(|i| i + 1 == index);
+        if !self.failed_segments.is_empty() {
+            // A failure behind the cursor is stale regardless of which request finished first.
+            self.failed_segments
+                .retain(|name| segments[index + 1..].iter().any(|s| s.name == *name));
+            self.pending = !self.failed_segments.is_empty();
+        }
+        // Parallel GETs can cross a cut or encoder reset out of order. next_pts
+        // belongs to the first unseen clip, not necessarily the one that arrived.
+        let advance = |pts: i64, seg: &Segment| {
+            (pts + ((seg.duration * timing::HZ as f64).round() as i64 & timing::MASK))
+                & timing::MASK
+        };
+        let expected = self.next_pts.map(|pts| {
+            before[previous.map_or(0, |i| i + 1)..]
+                .iter()
+                .fold(pts, advance)
+        });
         let pts = timing::first_video(&clip.bytes);
         if self.awaiting_cut {
-            self.shift = self
-                .next_pts
+            self.shift = expected
                 .zip(pts)
                 .map_or(0, |(expected, raw)| delta(expected, raw));
-        } else if follows && let (Some(expected), Some(raw)) = (self.next_pts, pts) {
-            // A PTS reset can occur within one source. Detect a whole missing
-            // segment on otherwise consecutive media, without chasing rounding jitter.
+        } else if let (Some(i), Some(expected), Some(raw)) = (previous, expected, pts) {
+            // Correct whole-segment errors without chasing rounding jitter.
             let error = delta(expected, raw + self.shift);
-            let prior = view.window.get(&self.last).unwrap();
+            let prior = &before[i];
             if error.abs() >= (prior.duration * timing::HZ as f64).round() as i64
                 || prior.discontinuity != item.discontinuity
             {
@@ -417,10 +436,7 @@ impl State {
         }
         let (output, shift) = shifted(&clip.bytes, self.shift);
         self.shift = shift;
-        self.next_pts = pts.map(|t| {
-            (t + shift + ((item.duration * timing::HZ as f64).round() as i64 & timing::MASK))
-                & timing::MASK
-        });
+        self.next_pts = pts.map(|t| advance(t + shift, item));
         self.shifts.insert(item.name.clone(), shift);
         if let Some(last) = self.last_delivery
             && (self.awaiting_cut || !self.last.is_empty())
@@ -717,17 +733,23 @@ impl Engine {
                 continue;
             }
             peer.url = url;
-            let replacement = peer.raw.clone()?;
-            if required.is_some()
-                && let Some(view) = &mut s.view
-            {
-                // Existing local URLs must keep working before the next reload.
-                for item in &view.window.segments {
-                    if replacement.window.contains_segment(item) {
-                        view.links
-                            .insert(item.name.clone(), replacement.links[&item.name].clone());
-                    }
+            let mut replacement = peer.raw.clone()?;
+            if let Some(name) = required {
+                // Match the published sequence and discontinuity, even after a feed switch.
+                if let Some(mut switch) = s.splice.clone() {
+                    let Ok(local) = switch
+                        .rewrite(&replacement.body)
+                        .and_then(|body| replacement.rewritten(body))
+                    else {
+                        continue;
+                    };
+                    replacement = local;
                 }
+                if !replacement.links.contains_key(name) {
+                    continue;
+                }
+                // Existing local URLs must keep working before the next reload.
+                s.view.as_mut()?.refresh_links(&replacement);
             }
             return Some(replacement);
         }
@@ -742,8 +764,22 @@ impl Engine {
             return self.startup();
         };
         let previous = old.context("no initial view")?;
-        if pending && let Ok(body) = self.handoff(i, &previous, "segment") {
-            return Ok(body);
+        if pending {
+            if let Ok(body) = self.handoff(i, &previous, "segment") {
+                return Ok(body);
+            }
+            // The playlist can be healthy while its media server is down.
+            let failed = {
+                let s = self.state.lock().unwrap();
+                previous
+                    .window
+                    .segments
+                    .iter()
+                    .find(|seg| s.failed_segments.contains(&seg.name))
+            };
+            if let Some(seg) = failed {
+                self.mirror_clip(i, &seg.name, interval(previous.window.target));
+            }
         }
         self.probe(None);
         let updated = match self.refresh_playlist(i, &previous) {
@@ -781,7 +817,7 @@ impl Engine {
             }
             Err(err) => Err(err),
         };
-        let next = match updated {
+        let mut next = match updated {
             Ok(view) => view,
             Err(err) => {
                 if self
@@ -826,9 +862,12 @@ impl Engine {
                 && s.last == previous.edge().name
                 && next.window.live
             {
-                next.window
-                    .following(&s.last)
-                    .map(|item| s.plan(item, &next.links[&item.name], next.window.target))
+                next.window.following(&s.last).map(|item| {
+                    (
+                        item.name.clone(),
+                        s.plan(item, &next.links[&item.name], next.window.target),
+                    )
+                })
             } else {
                 None
             };
@@ -837,7 +876,7 @@ impl Engine {
         if stalled && let Ok(body) = self.handoff(i, &previous, "stalled") {
             return Ok(body);
         }
-        if let Some(plan) = plan
+        if let Some((name, plan)) = plan
             && plan.fetch(&self.buffer).is_err()
         {
             // A segment can be advertised before its media is available. Recheck
@@ -850,10 +889,14 @@ impl Engine {
             if !defer && let Ok(body) = self.handoff(i, &previous, "liveEdge") {
                 return Ok(body);
             }
-            // Keep the last good page when the successor isn't playable yet.
-            self.buffer
-                .retain(&[&previous.links[&previous.edge().name]]);
-            return Ok(previous.body);
+            if !defer && let Some((mirror, _)) = self.mirror_clip(i, &name, plan.timeout) {
+                next.refresh_links(&mirror);
+            } else {
+                // Keep the last good page when the successor isn't playable yet.
+                self.buffer
+                    .retain(&[&previous.links[&previous.edge().name]]);
+                return Ok(previous.body);
+            }
         }
         let mut s = self.state.lock().unwrap();
         // Only consume failures known before this reload started.
@@ -924,9 +967,6 @@ impl Engine {
             || !s.view.as_ref().is_some_and(|v| v.links.contains_key(name))
         {
             return Ok(shifted(&clip.bytes, *s.shifts.get(name).unwrap_or(&0)).0);
-        }
-        if s.failed_segments.remove(name) {
-            s.pending = !s.failed_segments.is_empty();
         }
         let view = s.view.clone().unwrap();
         if s.behind_cursor(name) {
@@ -1002,12 +1042,18 @@ impl Engine {
         {
             return Some(clip);
         }
-        while let Some(view) = self.mirror(i, Some(name)) {
-            if let Ok(clip) = self.buffer.fetch(&view.links[name], None, timeout) {
-                return Some(clip);
-            }
+        if let Some((_, clip)) = self.mirror_clip(i, name, timeout) {
+            return Some(clip);
         }
         self.state.lock().unwrap().segment_failed(i, name);
+        None
+    }
+    fn mirror_clip(&self, i: usize, name: &str, timeout: Duration) -> Option<(View, Clip)> {
+        while let Some(view) = self.mirror(i, Some(name)) {
+            if let Ok(clip) = self.buffer.fetch(&view.links[name], None, timeout) {
+                return Some((view, clip));
+            }
+        }
         None
     }
     fn probe(self: &Arc<Self>, reference: Option<ProbeReference>) {
@@ -1327,9 +1373,9 @@ impl Engine {
                     let clip = self
                         .buffer
                         .fetch(first, None, interval(fresh.window.target))?;
-                    let seamless = seamless
-                        && next_pts.is_some_and(|pts| timing::continues(&clip.bytes, shift, pts));
-                    if !seamless {
+                    if seamless
+                        && !next_pts.is_some_and(|pts| timing::continues(&clip.bytes, shift, pts))
+                    {
                         switch = Switch::new(Some(&old.window), &fresh.window, start, false)?;
                         local = fresh.rewritten(switch.rewrite(&fresh.body)?)?;
                     }

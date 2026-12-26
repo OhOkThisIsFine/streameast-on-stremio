@@ -129,15 +129,8 @@ fn still_installed() -> Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_prompt(path: &Path, version: &str, asset: &Asset) -> Result<()> {
+fn linux_install(path: &Path, asset: &Asset) -> Result<()> {
     use std::process::Command;
-    if !Command::new("/usr/bin/zenity")
-        .args(["--question", "--title=StreamEast", "--ok-label=Install", "--cancel-label=Later"])
-        .arg(format!("--text=Install StreamEast {version}? Your current helper keeps running until you log out."))
-        .status()?.success()
-    {
-        return Ok(());
-    }
     // Let the desktop's polkit agent authorize apt. Never ask for or handle passwords.
     if !still_installed()? {
         return Ok(());
@@ -174,9 +167,15 @@ fn linux_prompt(path: &Path, version: &str, asset: &Asset) -> Result<()> {
 fn linux_offer(
     after: &mut Version,
     version: &str,
-    prompt: impl FnOnce() -> Result<()>,
+    answer: Option<i32>,
+    install: impl FnOnce() -> Result<()>,
 ) -> Result<bool> {
-    prompt()?;
+    // zenity --question reports 0 for Install and 1 for Later.
+    match answer {
+        Some(0) => install()?,
+        Some(1) => {}
+        _ => anyhow::bail!("Update prompt failed"),
+    }
     *after = Version::parse(version)?;
     Ok(false)
 }
@@ -241,8 +240,13 @@ fn check(root: &Path, after: &mut Version) -> Result<bool> {
     }
     #[cfg(target_os = "linux")]
     {
-        linux_offer(after, &feed.version, || {
-            linux_prompt(&path, &feed.version, asset)
+        let version = &feed.version;
+        let answer = std::process::Command::new("/usr/bin/zenity")
+            .args(["--question", "--title=StreamEast", "--ok-label=Install", "--cancel-label=Later"])
+            .arg(format!("--text=Install StreamEast {version}? Your current helper keeps running until you log out."))
+            .status()?;
+        linux_offer(after, version, answer.code(), || {
+            linux_install(&path, asset)
         })
     }
     #[cfg(target_os = "macos")]
@@ -280,11 +284,15 @@ mod tests {
     #[test]
     fn deferring_a_linux_update_keeps_checking_for_later_releases() {
         let mut after = Version::new(2, 5, 8);
-        assert!(!linux_offer(&mut after, "2.5.9", || Ok(())).unwrap());
+        assert!(!linux_offer(&mut after, "2.5.9", Some(1), || panic!()).unwrap());
         assert_eq!(after, Version::new(2, 5, 9));
-        // If the prompt could not start, the next check may retry it.
-        assert!(linux_offer(&mut after, "2.5.10", || anyhow::bail!("no dialog")).is_err());
-        assert_eq!(after, Version::new(2, 5, 9));
+        // A failed or interrupted prompt should be retried at the next check.
+        for answer in [Some(255), None] {
+            assert!(linux_offer(&mut after, "2.5.10", answer, || panic!()).is_err());
+            assert_eq!(after, Version::new(2, 5, 9));
+        }
+        assert!(!linux_offer(&mut after, "2.5.10", Some(0), || Ok(())).unwrap());
+        assert_eq!(after, Version::new(2, 5, 10));
     }
 
     #[test]
@@ -329,9 +337,9 @@ mod tests {
         }
         let linux = "StreamEast-Linux-x64.deb";
         let mut after = Version::new(2, 5, 8);
-        assert!(!linux_offer(&mut after, "2.5.9", || Ok(())).unwrap());
+        assert!(!linux_offer(&mut after, "2.5.9", Some(1), || panic!()).unwrap());
         assert!(feed.newer(&after, linux, key).unwrap().is_some());
-        assert!(!linux_offer(&mut after, &feed.version, || Ok(())).unwrap());
+        assert!(!linux_offer(&mut after, &feed.version, Some(1), || panic!()).unwrap());
         assert!(feed.newer(&after, linux, key).unwrap().is_none());
         assert!(feed.newer(&old, &name, PUBLIC_KEY).is_err());
         assert!(feed.newer(&old, "unknown", key).is_err());

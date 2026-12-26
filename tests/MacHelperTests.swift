@@ -104,6 +104,14 @@ enum MacHelperTests {
         let digest = hash.map { String(format: "%02x", $0) }.joined()
         let update = MacUpdate("UPDATE \(version) \(digest) \(image.path)")!
         precondition(update.isNewer(than: app))
+        // A manual-install confirmation can outlive the verified file.
+        precondition(update.verifiedImage == image)
+        let original = tmp.appendingPathComponent("original.dmg")
+        try files.moveItem(at: image, to: original)
+        try Data("changed".utf8).write(to: image)
+        precondition(update.verifiedImage == nil)
+        try files.removeItem(at: image)
+        try files.moveItem(at: original, to: image)
         try update.install(over: app)
         let installed = try MacUpdate.version(of: app)
         precondition(installed == version)

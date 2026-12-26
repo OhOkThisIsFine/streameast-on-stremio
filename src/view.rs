@@ -113,6 +113,14 @@ impl View {
         }
         self
     }
+    pub(crate) fn refresh_links(&mut self, mirror: &View) {
+        for item in &self.window.segments {
+            if mirror.window.contains_segment(item) {
+                self.links
+                    .insert(item.name.clone(), mirror.links[&item.name].clone());
+            }
+        }
+    }
     pub fn stabilize(&mut self, prev: &View) {
         // Signed URLs and the position of program-date tags can both change on a slide.
         for s in &mut self.window.segments {

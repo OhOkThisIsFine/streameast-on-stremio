@@ -499,9 +499,27 @@ impl App {
         let ids: HashSet<_> = games.iter().map(event_id).collect();
         let mut catalog = self.catalog.lock().unwrap();
         catalog.generation += 1;
-        catalog
-            .channels
-            .retain(|id, ch| ids.contains(id) || ch.in_use());
+        let generation = catalog.generation;
+        catalog.channels.retain(|id, ch| {
+            if !ids.contains(id) {
+                return ch.in_use();
+            }
+            // A saved Android URL only needs its key. Release idle WebViews
+            // when no HTTP request holds this channel, then resolve on demand.
+            if self.lazy_live_sources
+                && let Some(ch) = Arc::get_mut(ch)
+            {
+                let mut state = ch.lookup.state.lock().unwrap();
+                if state.complete && !state.engine.as_ref().is_some_and(|e| e.active()) {
+                    ch.generation = generation;
+                    *state = Discovery {
+                        pending: Some(id.clone()),
+                        ..Discovery::default()
+                    };
+                }
+            }
+            true
+        });
         catalog.mirrors = mirrors;
         catalog.games = games;
         // Anyone who sees this generation can start the next refresh.

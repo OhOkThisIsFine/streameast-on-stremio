@@ -30,7 +30,14 @@ struct Feeds {
     on_backup_clip: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl Loader for Feeds {
+    fn resolve(&self, backup: &provider::Backup) -> Option<provider::PlaylistUrl> {
+        Some(backup.name.clone().into())
+    }
+
     fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+        if url.contains("/offline/") {
+            bail!("unavailable feed")
+        }
         let primary = url.contains("/a/");
         if url == PRIMARY {
             let next = self.on_primary_playlist.lock().unwrap().take();
@@ -38,7 +45,9 @@ impl Loader for Feeds {
                 hook()?;
             }
         }
-        if primary && url.ends_with("/101.ts") && self.missing_clip.load(Ordering::Relaxed) {
+        if (url.ends_with("/a/101.ts") || url.ends_with("/b/102.ts"))
+            && self.missing_clip.load(Ordering::Relaxed)
+        {
             bail!("segment advertised before it is ready")
         }
         if primary && self.fail.load(Ordering::Relaxed) {
@@ -175,6 +184,45 @@ fn late_segment_cannot_rewind_or_interrupt_newer_playback() {
 }
 
 #[test]
+fn newer_delivery_supersedes_an_earlier_failure() {
+    let (feeds, engine) = playing();
+    feeds.edge.store(102, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+    let newest = names.next().unwrap();
+    let older = names.next().unwrap();
+    engine.buffer.retain(&[]);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    assert!(engine.segment(older).is_err());
+    engine.segment(newest).unwrap();
+    feeds.backup.store(103, Ordering::Relaxed);
+    feeds.edge.store(103, Ordering::Relaxed);
+    engine.playlist().unwrap();
+    assert_eq!(engine.status()["activeSource"], 1);
+    assert!(!engine.state.lock().unwrap().pending);
+}
+
+#[test]
+fn out_of_order_read_across_a_clock_reset_preserves_both_timestamps() {
+    let (feeds, engine) = playing_with(&[PRIMARY]);
+    feeds.resets.store(true, Ordering::Relaxed);
+    feeds.edge.store(102, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    assert_reverse_timestamps(&engine, &page, 102);
+}
+
+fn assert_reverse_timestamps(engine: &Arc<Engine>, page: &str, edge: i64) {
+    let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+    let newest = names.next().unwrap();
+    let older = names.next().unwrap();
+    for (name, n) in [(newest, edge), (older, edge - 1)].repeat(2) {
+        let clip = engine.segment(name).unwrap();
+        assert_eq!(timing::first_video(&clip), Some(n * TICKS));
+        assert_eq!(engine.state.lock().unwrap().last, newest);
+    }
+}
+
+#[test]
 fn an_out_of_order_read_uses_the_current_clock_after_a_reset() {
     let (feeds, engine) = playing_with(&[PRIMARY]);
     feeds.resets.store(true, Ordering::Relaxed);
@@ -183,15 +231,67 @@ fn an_out_of_order_read_uses_the_current_clock_after_a_reset() {
     engine.segment(first.lines().last().unwrap()).unwrap();
     feeds.edge.store(103, Ordering::Relaxed);
     let page = engine.playlist().unwrap();
-    let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
-    let newest = names.next().unwrap();
-    let older = names.next().unwrap();
-    for (name, n) in [(newest, 103), (older, 102), (newest, 103), (older, 102)] {
+    assert_reverse_timestamps(&engine, &page, 103);
+}
+
+#[test]
+fn live_edge_mirror_keeps_the_local_clock_after_an_emergency_switch() {
+    let (feeds, engine) = playing();
+    engine.state.lock().unwrap().play_until = Some(Instant::now());
+    feeds.fail.store(true, Ordering::Relaxed);
+    feeds.backup.store(101, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    assert_eq!(engine.status()["emergencySwitches"], 1);
+    engine.segment(page.lines().last().unwrap()).unwrap();
+    let mirror = "https://hs.embedse.com/c/list.m3u8";
+    {
+        let mut state = engine.state.lock().unwrap();
+        state.peers[1].backups = broadcast(SECONDARY, &[mirror]).backups.into();
+        state.play_until = Some(Instant::now());
+    }
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    feeds.backup.store(102, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    assert_eq!(engine.state.lock().unwrap().peers[1].url, mirror);
+    let data = engine.segment(page.lines().last().unwrap()).unwrap();
+    assert_eq!(timing::first_video(&data), Some(102 * TICKS));
+}
+
+#[test]
+fn unavailable_feed_does_not_block_same_source_mirror_recovery() {
+    for live_edge in [false, true] {
+        let (feeds, engine) = playing_with(&[PRIMARY, "https://hs.embedse.com/offline/list.m3u8"]);
+        let peer = broadcast(PRIMARY, &[SECONDARY]);
+        engine.state.lock().unwrap().peers[0].backups = peer.backups.into();
+        feeds.edge.store(102, Ordering::Relaxed);
+        feeds.backup.store(102, Ordering::Relaxed);
+        if !live_edge {
+            let page = engine.playlist().unwrap();
+            let name = page
+                .lines()
+                .rev()
+                .filter(|s| s.ends_with(".ts"))
+                .nth(1)
+                .unwrap();
+            engine.buffer.retain(&[]);
+            feeds.missing_clip.store(true, Ordering::Relaxed);
+            assert!(engine.segment(name).is_err());
+        } else {
+            feeds.missing_clip.store(true, Ordering::Relaxed);
+            engine.state.lock().unwrap().play_until = Some(Instant::now());
+        }
+        let page = engine.playlist().unwrap();
+        assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
+        let name = page
+            .lines()
+            .rev()
+            .filter(|s| s.ends_with(".ts"))
+            .nth(1)
+            .unwrap();
         assert_eq!(
             timing::first_video(&engine.segment(name).unwrap()),
-            Some(n * TICKS)
+            Some(101 * TICKS)
         );
-        assert_eq!(engine.state.lock().unwrap().last, newest);
     }
 }
 
@@ -759,6 +859,15 @@ fn a_healthy_refresh_needs_no_retry_and_a_failed_read_can_be_recovered() {
 }
 #[test]
 fn verified_handoff_requires_the_next_video_time() {
+    check_handoff_order(false);
+}
+
+#[test]
+fn out_of_order_read_after_handoff_preserves_both_timestamps() {
+    check_handoff_order(true);
+}
+
+fn check_handoff_order(reverse: bool) {
     for reset in [false, true] {
         let (feeds, e) = playing();
         {
@@ -770,11 +879,17 @@ fn verified_handoff_requires_the_next_video_time() {
         }
         feeds.fail.store(true, Ordering::Relaxed);
         feeds.resets.store(reset, Ordering::Relaxed);
-        feeds.backup.store(101, Ordering::Relaxed);
+        feeds
+            .backup
+            .store(if reverse { 102 } else { 101 }, Ordering::Relaxed);
         let body = e.playlist().unwrap();
         assert_eq!(body.contains("#EXT-X-DISCONTINUITY\n"), reset);
-        let data = e.segment(body.lines().last().unwrap()).unwrap();
-        assert_eq!(timing::first_video(&data), Some(101 * TICKS));
+        if reverse {
+            assert_reverse_timestamps(&e, &body, 102);
+        } else {
+            let data = e.segment(body.lines().last().unwrap()).unwrap();
+            assert_eq!(timing::first_video(&data), Some(101 * TICKS));
+        }
         assert_eq!(e.status()["seamlessSwitches"], u64::from(!reset));
     }
 }

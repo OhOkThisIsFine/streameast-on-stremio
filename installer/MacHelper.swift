@@ -30,10 +30,11 @@ struct MacUpdate: Sendable {
         image = URL(fileURLWithPath: String(fields[3]))
     }
 
-    // The signed download may have been sitting in the cache for a whole game.
-    var verified: Bool {
-        guard let data = try? Data(contentsOf: image, options: .mappedIfSafe) else { return false }
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() == digest
+    // Read the cache again after each user decision, even for the same offer.
+    var verifiedImage: URL? {
+        guard let data = try? Data(contentsOf: image, options: .mappedIfSafe) else { return nil }
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return hash == digest ? image : nil
     }
 
     private func run(_ tool: String, _ arguments: [String]) throws {
@@ -61,7 +62,7 @@ struct MacUpdate: Sendable {
     }
 
     func install(over app: URL) throws {
-        guard verified else { throw CocoaError(.fileReadCorruptFile) }
+        guard let image = verifiedImage else { throw CocoaError(.fileReadCorruptFile) }
         let files = FileManager.default
         let mount = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try files.createDirectory(at: mount, withIntermediateDirectories: false)
