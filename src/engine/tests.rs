@@ -21,7 +21,7 @@ type PlaylistHook = Box<dyn FnOnce() -> Result<()> + Send>;
 struct Feeds {
     edge: AtomicU64,
     backup: AtomicU64,
-    resets: AtomicBool,
+    reset_at: AtomicU64,
     fail: AtomicBool,
     missing_clip: AtomicBool,
     backup_clips: AtomicU64,
@@ -80,11 +80,8 @@ impl Loader for Feeds {
             .unwrap()
             .trim_end_matches(".ts")
             .parse()?;
-        let position = if self.resets.load(Ordering::Relaxed) && n >= 101 {
-            n - 101
-        } else {
-            n
-        };
+        let reset = self.reset_at.load(Ordering::Relaxed) as i64;
+        let position = if n >= reset { n - reset } else { n };
         Ok(packet(position * TICKS))
     }
 }
@@ -134,7 +131,7 @@ fn playing_with(urls: &[&str]) -> (Arc<Feeds>, Arc<Engine>) {
     let feeds = Arc::new(Feeds {
         edge: 100.into(),
         backup: 100.into(),
-        resets: false.into(),
+        reset_at: 0.into(),
         fail: false.into(),
         missing_clip: false.into(),
         backup_clips: 0.into(),
@@ -204,11 +201,13 @@ fn newer_delivery_supersedes_an_earlier_failure() {
 
 #[test]
 fn out_of_order_read_across_a_clock_reset_preserves_both_timestamps() {
-    let (feeds, engine) = playing_with(&[PRIMARY]);
-    feeds.resets.store(true, Ordering::Relaxed);
-    feeds.edge.store(102, Ordering::Relaxed);
-    let page = engine.playlist().unwrap();
-    assert_reverse_timestamps(&engine, &page, 102);
+    for reset in [101, 102] {
+        let (feeds, engine) = playing_with(&[PRIMARY]);
+        feeds.reset_at.store(reset, Ordering::Relaxed);
+        feeds.edge.store(102, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        assert_reverse_timestamps(&engine, &page, 102);
+    }
 }
 
 fn assert_reverse_timestamps(engine: &Arc<Engine>, page: &str, edge: i64) {
@@ -225,7 +224,7 @@ fn assert_reverse_timestamps(engine: &Arc<Engine>, page: &str, edge: i64) {
 #[test]
 fn an_out_of_order_read_uses_the_current_clock_after_a_reset() {
     let (feeds, engine) = playing_with(&[PRIMARY]);
-    feeds.resets.store(true, Ordering::Relaxed);
+    feeds.reset_at.store(101, Ordering::Relaxed);
     feeds.edge.store(101, Ordering::Relaxed);
     let first = engine.playlist().unwrap();
     engine.segment(first.lines().last().unwrap()).unwrap();
@@ -479,6 +478,45 @@ fn startup_tries_the_next_mirror_when_the_first_has_no_media() {
     );
     engine.playlist().unwrap();
     assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
+}
+
+#[test]
+fn frozen_playlist_uses_an_advancing_mirror_when_no_alternate_can_take_over() {
+    let (feeds, engine) = playing_with(&[PRIMARY]);
+    engine.state.lock().unwrap().peers[0].backups = broadcast(PRIMARY, &[SECONDARY]).backups.into();
+    feeds.backup.store(101, Ordering::Relaxed);
+    late(&engine, 0.0);
+    let page = engine.playlist().unwrap();
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
+    let clip = engine.segment(page.lines().last().unwrap()).unwrap();
+    assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+}
+
+#[test]
+fn a_mirror_with_missing_media_cannot_replace_the_working_playlist() {
+    let loader = Arc::new(Mirrors {
+        offline: false.into(),
+        wait_for_probe: None,
+    });
+    let engine = Engine::new(
+        vec![broadcast(
+            PRIMARY,
+            &["https://hs.embedse.com/broken/list.m3u8"],
+        )],
+        loader.clone(),
+    );
+    let page = engine.playlist().unwrap();
+    let second = page
+        .lines()
+        .filter(|line| line.ends_with(".ts"))
+        .nth(1)
+        .unwrap();
+    loader.offline.store(true, Ordering::Relaxed);
+    engine.buffer.retain(&[]);
+    assert!(engine.segment(second).is_err());
+    loader.offline.store(false, Ordering::Relaxed);
+    engine.segment(second).unwrap();
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, PRIMARY);
 }
 
 #[test]
@@ -769,7 +807,7 @@ fn recent_verified_successor_can_rescue_a_failed_playlist_without_another_lookup
         let other = s.peers[1].raw.as_ref().unwrap().edge().clone();
         let p = packet(100 * TICKS);
         s.peers[1].evidence = Some(alignment::identify(&item, &p, &other, &p));
-        s.peers[1].update(fresh, None);
+        s.peers[1].update(fresh);
     }
     let reads = feeds.backup_pages.load(Ordering::Relaxed);
     feeds.fail.store(true, Ordering::Relaxed);
@@ -878,7 +916,9 @@ fn check_handoff_order(reverse: bool) {
             s.peers[1].evidence = Some(alignment::identify(&main, &p, &other, &p));
         }
         feeds.fail.store(true, Ordering::Relaxed);
-        feeds.resets.store(reset, Ordering::Relaxed);
+        feeds
+            .reset_at
+            .store(if reset { 101 } else { 0 }, Ordering::Relaxed);
         feeds
             .backup
             .store(if reverse { 102 } else { 101 }, Ordering::Relaxed);
@@ -896,7 +936,7 @@ fn check_handoff_order(reverse: bool) {
 #[test]
 fn same_source_pts_reset_is_corrected_and_repeat_reads_are_stable() {
     let (feeds, e) = playing();
-    feeds.resets.store(true, Ordering::Relaxed);
+    feeds.reset_at.store(101, Ordering::Relaxed);
     for n in [101, 102] {
         feeds.edge.store(n, Ordering::Relaxed);
         let body = e.playlist().unwrap();
@@ -1003,7 +1043,7 @@ fn merge_sources_while_resolving_a_mirror_does_not_repeat_it() {
     let e = Engine::new(vec![source], loader.clone());
     *loader.0.lock().unwrap() = Some(Arc::downgrade(&e));
     let _guard = e.reload.lock().unwrap();
-    assert!(e.mirror(0, None).is_none());
+    assert!(e.mirror_playlist(0).is_none());
     assert!(loader.0.lock().unwrap().is_none());
 }
 

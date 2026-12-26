@@ -32,6 +32,19 @@ function New-ObsoleteRelease([string]$Content) {
     return $dir
 }
 
+function Invoke-UpgradeFixture([string]$ExpectedWorker) {
+    $mode = if ($ExpectedWorker) { 'Automatic' } else { 'Manual' }
+    $busy = New-ObsoleteRelease "$mode busy"
+    $idle = New-ObsoleteRelease "$mode idle"
+    [IO.File]::WriteAllText("$idle/keep.txt", 'unrelated')
+    $lock = [IO.File]::Open("$busy/streameast.exe", 'Open', 'Read', 'Read')
+    try { Invoke-FixtureSetup $setup @PSBoundParameters } finally { $lock.Dispose() }
+    if (!(Test-Path -LiteralPath "$busy/node.exe") -or
+        ((Get-ChildItem -LiteralPath $idle -Name) -join ',') -cne 'keep.txt') {
+        throw "$mode upgrade should remove only idle obsolete release files."
+    }
+}
+
 $worker = Get-FixtureHash "$target/windows-payload/streameast.exe"
 $launcher = Get-FixtureHash "$target/windows-payload/streameast-launcher.exe"
 $release = Join-Path $app "releases\$worker"
@@ -62,9 +75,13 @@ try {
             $previous = [IO.Directory]::CreateDirectory("$app/releases/$old").FullName
             Move-Item -LiteralPath $candidate -Destination "$previous/streameast.exe"
             [IO.File]::WriteAllText("$app/current.txt", $old)
+            [IO.File]::WriteAllText("$app/manual-updates.txt", '')
+            Invoke-UpgradeFixture
+            Remove-Item -LiteralPath "$app/manual-updates.txt"
+        } else {
+            if ($pass -eq 'Reinstall') { New-Item -ItemType File -Path "$sandbox/decline.txt" | Out-Null }
+            Invoke-FixtureSetup $setup
         }
-        if ($pass -eq 'Reinstall') { New-Item -ItemType File -Path "$sandbox/decline.txt" | Out-Null }
-        Invoke-FixtureSetup $setup
         $offer = Join-Path $sandbox 'offered.txt'
         $opened = Join-Path $sandbox 'opened.txt'
         if ((Test-Path -LiteralPath $offer) -ne ($pass -ne 'Install')) {
@@ -115,19 +132,13 @@ try {
     Remove-Item -LiteralPath "$app/manual-updates.txt"
     if ([IO.File]::ReadAllText("$app/current.txt") -cne $old) { throw 'Rejected update changed the selection.' }
 
-    $busy = New-ObsoleteRelease 'busy'
-    $idle = New-ObsoleteRelease 'idle'
-    [IO.File]::WriteAllText("$idle/keep.txt", 'unrelated')
-    $lock = [IO.File]::Open("$busy/streameast.exe", 'Open', 'Read', 'Read')
-    try { Invoke-FixtureSetup $setup -ExpectedWorker $old } finally { $lock.Dispose() }
+    Invoke-UpgradeFixture -ExpectedWorker $old
     if ((Test-Path -LiteralPath $offer) -or (Test-Path -LiteralPath $opened) -or
         [IO.File]::ReadAllText("$app/current.txt") -cne $worker -or
         [IO.File]::ReadAllText("$app/previous.txt") -cne $old -or
         (Get-FixtureHash "$previous/streameast.exe") -ne $old -or
-        (Get-FixtureHash "$release/streameast.exe") -ne $worker -or
-        !(Test-Path -LiteralPath "$busy/node.exe") -or
-        ((Get-ChildItem -LiteralPath $idle -Name) -join ',') -cne 'keep.txt') {
-        throw 'Automatic setup prompted, selected the wrong release, or removed the wrong files.'
+        (Get-FixtureHash "$release/streameast.exe") -ne $worker) {
+        throw 'Automatic setup prompted or selected the wrong release.'
     }
     Write-Output 'Automatic setup checked eligibility and preserved busy, previous and unrelated files.'
 

@@ -206,9 +206,8 @@ mod desktop {
         ))
     }
 
-    // Share a script download across parallel server choices on the same mirror.
-    // Scope the cache to discovery, so errors and obsolete scripts cannot persist.
-    type Library = Arc<Mutex<Option<Arc<String>>>>;
+    // Share both success and failure across choices. A new discovery retries the URL.
+    type Library = Arc<OnceLock<Option<Arc<String>>>>;
     #[derive(Default)]
     struct Player {
         scripts: Mutex<HashMap<String, Library>>,
@@ -225,7 +224,11 @@ mod desktop {
             Ok(Arc::new(library))
         }
 
-        fn script(&self, url: &str) -> Result<Arc<String>> {
+        fn script(
+            &self,
+            url: &str,
+            load: impl FnOnce(&str) -> Result<String>,
+        ) -> Option<Arc<String>> {
             let slot = self
                 .scripts
                 .lock()
@@ -233,14 +236,13 @@ mod desktop {
                 .entry(url.to_owned())
                 .or_default()
                 .clone();
-            let mut cached = slot.lock().unwrap();
-            if let Some(script) = &*cached {
-                return Ok(script.clone());
-            }
-            let (_, library) = Visit::new(&[])?.page(url)?;
-            let library = Self::checked_library(library)?;
-            *cached = Some(library.clone());
-            Ok(library)
+            slot.get_or_init(|| {
+                load(url)
+                    .and_then(Self::checked_library)
+                    .inspect_err(|_| diagnostics::report("Player download or version error", url))
+                    .ok()
+            })
+            .clone()
         }
 
         fn resolve(&self, option: &Backup, first: Option<&str>) -> Option<PlaylistUrl> {
@@ -262,12 +264,7 @@ mod desktop {
                 &fresh
             };
             let (script, config) = player_config(&option.origin, page)?;
-            let library = self
-                .script(&script)
-                .inspect_err(|_| {
-                    diagnostics::report("Player download or version error", &option.origin);
-                })
-                .ok()?;
+            let library = self.script(&script, |url| Ok(Visit::new(&[])?.page(url)?.1))?;
             let url = match run_player(&library, &config, &option.origin) {
                 Ok(url) => url?,
                 Err(_) => {
@@ -775,8 +772,31 @@ mod desktop {
         }
 
         #[test]
-        fn unrecognized_player_never_enters_the_script_cache() {
-            assert!(Player::checked_library("window.seEsMain = () => {};".into()).is_err());
+        fn script_failures_are_shared_until_the_next_discovery() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let url = "https://streameast.invalid/js/se-es-main.js";
+            let attempts = AtomicUsize::new(0);
+            let load = |_: &str| {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    anyhow::bail!("offline");
+                }
+                Ok("window.seEsMain = () => {};".into())
+            };
+            let player = Player::default();
+            let read = || player.script(url, load);
+            let (first, second) = rayon::join(read, read);
+            assert!(first.is_none() && second.is_none());
+            assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+            // A fresh discovery retries, but still rejects the unrecognized script.
+            let next = Player::default();
+            assert!(next.script(url, load).is_none());
+            assert!(next.script(url, load).is_none());
+            assert_eq!(attempts.load(Ordering::Relaxed), 2);
+            assert!(diagnostics::snapshot().as_array().unwrap().contains(&serde_json::json!({
+                "reason": "Player download or version error", "host": "streameast.invalid", "count": 2
+            })));
         }
 
         #[test]

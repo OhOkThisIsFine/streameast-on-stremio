@@ -14,7 +14,7 @@ The helper groups matching paths, numbers and labels, removes duplicate playlist
 
 The helper ranks feeds by playable buffer and response time. It checks the first segment, fetches one segment ahead and monitors backup playlists. Optional comparison downloads cost up to four bytes per 188 unique MPEG-TS bytes served. Playlist checks, retries, recovery and unused prefetches add traffic.
 
-An aligned backup can replace a stalled segment. A failed segment stops triggering a switch once the player receives it or advances past it. If no alternate feed can take over, the helper can recover the segment from another mirror of the same feed.
+An aligned backup can replace a stalled segment. A failed segment stops triggering a switch once the player receives it or advances past it. If no alternate feed can take over, the helper can try another mirror of the same feed. It checks that the mirror serves the failed segment, or the next segment if the live playlist has stopped advancing, before switching.
 
 Switching playlists without a cut requires matching content, the expected next segment and a continuous transport clock. Otherwise the helper can retry the current feed while the buffer lasts, or switch broadcasts and adjust MPEG-TS timestamps. The helper uses playlist durations to keep the clock in order when parallel requests finish out of order. Camera angles or commentary can change. Different broadcast delays can still skip or repeat footage.
 

@@ -250,7 +250,12 @@ begin
   if Previous <> '' then begin
     if not WriteSelection(ExpandConstant('{app}\previous.txt'), AnsiString(Previous)) then
       Log('Could not update the previous release. Keeping the existing fallback.')
+#ifdef AutomaticUpdates
+    // Official installers also clean up when the user upgrades manually.
+    else begin
+#else
     else if ExpectedWorker <> '' then begin
+#endif
       try
         PruneWorkers(Previous);
       except

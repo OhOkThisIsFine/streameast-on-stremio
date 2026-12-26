@@ -61,26 +61,18 @@ impl Peer {
         }
     }
 
-    fn update(&mut self, mut loaded: Loaded, required: Option<&str>) -> bool {
+    fn update(&mut self, mut loaded: Loaded) {
         if let Some(old) = &self.raw {
             loaded.view.stabilize(old);
-            // A mirror may place its program date on another segment. Compare
-            // the stabilized names before committing any change to this peer.
-            if let Some(name) = required
-                && !old
-                    .window
-                    .get(name)
-                    .is_some_and(|item| loaded.view.window.contains_segment(item))
-            {
-                return false;
-            }
-            if loaded.view.window.get(&old.edge().name).is_none()
-                || old.edge().discontinuity != loaded.view.edge().discontinuity
-            {
-                self.evidence = None;
-            }
-        } else if required.is_some() {
-            return false;
+        }
+        self.commit(loaded);
+    }
+    fn commit(&mut self, loaded: Loaded) {
+        if let Some(old) = &self.raw
+            && (loaded.view.window.get(&old.edge().name).is_none()
+                || old.edge().discontinuity != loaded.view.edge().discontinuity)
+        {
+            self.evidence = None;
         }
         let now = Instant::now();
         if self
@@ -94,7 +86,6 @@ impl Peer {
         self.checked = Some(now);
         self.latency = loaded.elapsed;
         self.raw = Some(loaded.view);
-        true
     }
     fn age(&self) -> f64 {
         self.advanced.map_or(0.0, |t| t.elapsed().as_secs_f64())
@@ -212,6 +203,10 @@ fn shifted(data: &Bytes, offset: i64) -> (Bytes, i64) {
         (data.clone(), 0)
     }
 }
+fn duration_ticks(segment: &Segment) -> i64 {
+    (segment.duration * timing::HZ as f64).round() as i64
+}
+
 fn delta(expected: i64, raw: i64) -> i64 {
     let half = (timing::MASK + 1) / 2;
     ((expected - raw + half) & timing::MASK) - half
@@ -323,22 +318,16 @@ impl State {
             timeout: interval(budget),
         }
     }
-    fn behind_cursor(&self, name: &str) -> bool {
-        let Some(view) = &self.view else { return false };
-        let index = |key: &str| {
-            view.window
-                .segments
-                .iter()
-                .position(|segment| segment.name == key)
-        };
-        index(name)
-            .zip(index(&self.last))
-            .is_some_and(|(requested, last)| requested < last)
+    fn through_cursor(&self, name: &str) -> Option<&[Segment]> {
+        let segments = &self.view.as_ref()?.window.segments;
+        let index = |key: &str| segments.iter().position(|segment| segment.name == key);
+        let (first, last) = (index(name)?, index(&self.last)?);
+        (first < last).then(|| &segments[first..=last])
     }
 
     fn segment_failed(&mut self, i: usize, name: &str) {
         if !self.used.contains(name)
-            && !self.behind_cursor(name)
+            && self.through_cursor(name).is_none()
             && self
                 .view
                 .as_ref()
@@ -409,10 +398,8 @@ impl State {
         }
         // Parallel GETs can cross a cut or encoder reset out of order. next_pts
         // belongs to the first unseen clip, not necessarily the one that arrived.
-        let advance = |pts: i64, seg: &Segment| {
-            (pts + ((seg.duration * timing::HZ as f64).round() as i64 & timing::MASK))
-                & timing::MASK
-        };
+        let advance =
+            |pts: i64, seg: &Segment| (pts + (duration_ticks(seg) & timing::MASK)) & timing::MASK;
         let expected = self.next_pts.map(|pts| {
             before[previous.map_or(0, |i| i + 1)..]
                 .iter()
@@ -427,9 +414,7 @@ impl State {
             // Correct whole-segment errors without chasing rounding jitter.
             let error = delta(expected, raw + self.shift);
             let prior = &before[i];
-            if error.abs() >= (prior.duration * timing::HZ as f64).round() as i64
-                || prior.discontinuity != item.discontinuity
-            {
+            if error.abs() >= duration_ticks(prior) || prior.discontinuity != item.discontinuity {
                 self.counters.resets += 1;
                 self.shift = delta(expected, raw);
             }
@@ -652,7 +637,7 @@ impl Engine {
             }
             let mut s = self.state.lock().unwrap();
             s.counters.startup += loaded.bytes;
-            s.peers[i].update(loaded, None);
+            s.peers[i].update(loaded);
             Some(i)
         };
         let mut ready = Vec::new();
@@ -692,7 +677,7 @@ impl Engine {
             return Ok(body);
         }
         for i in indices {
-            while let Some(view) = self.mirror(i, None) {
+            while let Some(view) = self.mirror_playlist(i) {
                 if (!live_only || view.window.live)
                     && let Some(body) = self.try_start(i, view)
                 {
@@ -703,9 +688,18 @@ impl Engine {
         bail!("no playable source")
     }
 
+    fn mirror_playlist(&self, i: usize) -> Option<View> {
+        self.mirror(i, None, |_| Some(())).map(|(view, ())| view)
+    }
+
     // A fresh mirror of the same feed may supply an existing URI only when
     // its validated local identity matches the advertised sequence and timing.
-    fn mirror(&self, i: usize, required: Option<&str>) -> Option<View> {
+    fn mirror<T>(
+        &self,
+        i: usize,
+        required: Option<&str>,
+        validate: impl Fn(&View) -> Option<T>,
+    ) -> Option<(View, T)> {
         // All callers hold reload. Keep the current option in the queue so
         // discovery can deduplicate it while the network read is in flight.
         loop {
@@ -716,7 +710,7 @@ impl Engine {
             });
             let mut s = self.state.lock().unwrap();
             s.peers[i].backups.pop_front();
-            let Some((url, loaded)) = resolved else {
+            let Some((url, mut loaded)) = resolved else {
                 continue;
             };
             if s.active == Some(i)
@@ -728,30 +722,43 @@ impl Engine {
                 s.counters.rollbacks += 1;
                 continue;
             }
-            let peer = &mut s.peers[i];
-            if !peer.update(loaded, required) {
-                continue;
-            }
-            peer.url = url;
-            let mut replacement = peer.raw.clone()?;
-            if let Some(name) = required {
-                // Match the published sequence and discontinuity, even after a feed switch.
-                if let Some(mut switch) = s.splice.clone() {
-                    let Ok(local) = switch
-                        .rewrite(&replacement.body)
-                        .and_then(|body| replacement.rewritten(body))
-                    else {
-                        continue;
-                    };
-                    replacement = local;
-                }
-                if !replacement.links.contains_key(name) {
+            if let Some(old) = &s.peers[i].raw {
+                loaded.view.stabilize(old);
+                if let Some(name) = required
+                    && !old
+                        .window
+                        .get(name)
+                        .is_some_and(|item| loaded.view.window.contains_segment(item))
+                {
                     continue;
                 }
-                // Existing local URLs must keep working before the next reload.
+            }
+            let mut splice = s.splice.clone();
+            drop(s);
+            let replacement = if let Some(switch) = &mut splice {
+                let Ok(local) = switch
+                    .rewrite(&loaded.view.body)
+                    .and_then(|body| loaded.view.rewritten(body))
+                else {
+                    continue;
+                };
+                local
+            } else {
+                loaded.view.clone()
+            };
+            // Playlist success alone cannot justify replacing a working media
+            // server. Finish the requested media read outside the state lock.
+            let Some(result) = validate(&replacement) else {
+                continue;
+            };
+            let mut s = self.state.lock().unwrap();
+            if required.is_some() {
                 s.view.as_mut()?.refresh_links(&replacement);
             }
-            return Some(replacement);
+            s.splice = splice;
+            s.peers[i].commit(loaded);
+            s.peers[i].url = url;
+            return Some((replacement, result));
         }
     }
     pub fn playlist(self: &Arc<Self>) -> Result<String> {
@@ -792,7 +799,7 @@ impl Engine {
                 if regressed {
                     s.counters.rollbacks += 1;
                 } else {
-                    s.peers[i].update(loaded, None);
+                    s.peers[i].update(loaded);
                 }
                 let raw = s.peers[i].raw.clone().unwrap();
                 let same = raw.edge().name == previous.edge().name;
@@ -831,20 +838,15 @@ impl Engine {
                 if let Ok(body) = self.handoff(i, &previous, "playlist") {
                     return Ok(body);
                 }
-                let Some(view) = self.mirror(i, None) else {
+                let Some(view) = self.mirror_playlist(i) else {
                     return Err(err);
                 };
-                let mut s = self.state.lock().unwrap();
-                if let Some(switch) = &mut s.splice {
-                    view.rewritten(switch.rewrite(&view.body)?)?
-                } else {
-                    view
-                }
+                view
             }
         };
         let (stalled, plan) = {
             let mut s = self.state.lock().unwrap();
-            let warning = s.peers.len() > 1
+            let warning = (s.peers.len() > 1 || !s.peers[i].backups.is_empty())
                 && next.window.live
                 && s.peers[i].age() >= 1.5 * next.window.target;
             let mut cut = warning;
@@ -873,8 +875,25 @@ impl Engine {
             };
             (cut, plan)
         };
-        if stalled && let Ok(body) = self.handoff(i, &previous, "stalled") {
-            return Ok(body);
+        if stalled {
+            if let Ok(body) = self.handoff(i, &previous, "stalled") {
+                return Ok(body);
+            }
+            let last = self.state.lock().unwrap().last.clone();
+            if !last.is_empty()
+                && let Some((mirror, _)) = self.mirror(i, Some(&last), |view| {
+                    let successor = view.window.following(&last)?;
+                    self.buffer
+                        .fetch(
+                            &view.links[&successor.name],
+                            None,
+                            interval(view.window.target),
+                        )
+                        .ok()
+                })
+            {
+                next = mirror;
+            }
         }
         if let Some((name, plan)) = plan
             && plan.fetch(&self.buffer).is_err()
@@ -968,26 +987,31 @@ impl Engine {
         {
             return Ok(shifted(&clip.bytes, *s.shifts.get(name).unwrap_or(&0)).0);
         }
-        let view = s.view.clone().unwrap();
-        if s.behind_cursor(name) {
-            // Parallel reads can finish in reverse order. Use the nearest
-            // later adjustment in this continuity interval without rewinding.
-            let offset = view
-                .window
-                .segments
+        if let Some(span) = s.through_cursor(name) {
+            // A reset can fall between two parallel requests. Check the later
+            // adjustment against the output clock without rewinding the cursor.
+            let mut offset = span
                 .iter()
-                .skip_while(|seg| seg.name != name)
                 .skip(1)
                 .take_while(|seg| seg.discontinuity == item.discontinuity)
                 .filter(|seg| s.used.contains(&seg.name))
                 .find_map(|seg| s.shifts.get(&seg.name).copied())
                 .unwrap_or_default();
+            if let (Some(next), Some(raw)) = (s.next_pts, timing::first_video(&clip.bytes)) {
+                let expected = span.iter().fold(next, |pts, segment| {
+                    (pts - duration_ticks(segment)) & timing::MASK
+                });
+                if delta(expected, raw + offset).abs() >= duration_ticks(&item) {
+                    offset = delta(expected, raw);
+                }
+            }
             let (output, shift) = shifted(&clip.bytes, offset);
             s.shifts.insert(name.into(), shift);
             s.used.insert(name.into());
             s.counters.delivered += clip.bytes.len() as u64;
             return Ok(output);
         }
+        let view = s.view.clone().unwrap();
         let output = s.deliver(&item, &view, &clip);
         let ahead = view
             .window
@@ -1049,12 +1073,9 @@ impl Engine {
         None
     }
     fn mirror_clip(&self, i: usize, name: &str, timeout: Duration) -> Option<(View, Clip)> {
-        while let Some(view) = self.mirror(i, Some(name)) {
-            if let Ok(clip) = self.buffer.fetch(&view.links[name], None, timeout) {
-                return Some((view, clip));
-            }
-        }
-        None
+        self.mirror(i, Some(name), |view| {
+            self.buffer.fetch(view.links.get(name)?, None, timeout).ok()
+        })
     }
     fn probe(self: &Arc<Self>, reference: Option<ProbeReference>) {
         let mut s = self.state.lock().unwrap();
@@ -1099,7 +1120,7 @@ impl Engine {
                 return;
             };
             s.counters.standby += loaded.bytes;
-            s.peers[i].update(loaded, None);
+            s.peers[i].update(loaded);
             s.probing = false;
             let Some((main, item, Some(data))) = reference else {
                 return;
@@ -1293,7 +1314,7 @@ impl Engine {
                             continue;
                         };
                         s.counters.standby += loaded.bytes;
-                        s.peers[j].update(loaded, None);
+                        s.peers[j].update(loaded);
                     }
                     let last = old.window.get(&s.last).cloned();
                     let p = &s.peers[j];
