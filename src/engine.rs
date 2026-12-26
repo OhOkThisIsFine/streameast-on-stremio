@@ -722,7 +722,7 @@ impl Engine {
     }
 
     fn mirror_playlist(&self, i: usize) -> Option<View> {
-        // The current playlist failed. A replacement must also serve media
+        // A replacement for a failed, stalled or ended playlist must serve media
         // at the playback position before it can displace the original URL.
         let (view, _) = self.mirror(i, None, |view| {
             let s = self.state.lock().unwrap();
@@ -755,40 +755,51 @@ impl Engine {
         missing: Option<&Segment>,
         validate: impl Fn(&View) -> Option<T>,
     ) -> Option<(View, T)> {
-        // All callers hold reload. Keep the current option in the queue so
-        // discovery can deduplicate it while the network read is in flight.
-        let obsolete = |s: &State| missing.is_some_and(|item| s.passed(&item.name));
-        let mut finished = None;
-        let (backup, url, loaded, splice, replacement, result) = loop {
-            let backup = {
-                let s = self.state.lock().unwrap();
-                if obsolete(&s) {
-                    return None;
-                }
-                let Some(backup) = s.peers[i].backups.front() else {
-                    break finished?;
-                };
-                backup.clone()
-            };
+        // All callers hold reload. Try each mirror once. Keep live copies
+        // queued until selected so discovery can deduplicate them and a
+        // later reload can retry a copy that hasn't caught up yet.
+        let (backups, cursor) = {
+            let s = self.state.lock().unwrap();
+            (s.peers[i].backups.clone(), s.last.clone())
+        };
+        let obsolete = |s: &State| match missing {
+            Some(item) => s.passed(&item.name),
+            None => s.last != cursor,
+        };
+        let mut selected = None;
+        for backup in backups {
+            if obsolete(&self.state.lock().unwrap()) {
+                return None;
+            }
             let resolved = self.buffer.loader.resolve(&backup).and_then(|url| {
                 let loaded = Loaded::load(self.buffer.loader.as_ref(), &url, i).ok()?;
                 Some((url, loaded))
             });
             let mut s = self.state.lock().unwrap();
-            s.peers[i].backups.pop_front();
+            if resolved
+                .as_ref()
+                .is_none_or(|(_, loaded)| !loaded.view.window.live)
+            {
+                s.peers[i].backups.retain(|b| b != &backup);
+            }
             let Some((url, mut loaded)) = resolved else {
                 continue;
             };
-            if s.active == Some(i)
-                && s.peers[i]
-                    .raw
-                    .as_ref()
-                    .is_some_and(|old| loaded.view.edge().sequence < old.edge().sequence)
-            {
-                s.counters.rollbacks += 1;
-                continue;
-            }
             if let Some(old) = &s.peers[i].raw {
+                if s.active == Some(i) {
+                    let edge = loaded.view.edge().sequence;
+                    if edge < old.edge().sequence {
+                        s.counters.rollbacks += 1;
+                        continue;
+                    }
+                    // A valid end only yields to new live footage.
+                    if missing.is_none()
+                        && !old.window.live
+                        && (!loaded.view.window.live || edge == old.edge().sequence)
+                    {
+                        continue;
+                    }
+                }
                 loaded.view.stabilize(old);
             }
             let mut splice = s.splice.clone();
@@ -814,21 +825,22 @@ impl Engine {
                 continue;
             };
             let live = replacement.window.live;
-            let candidate = (backup, url, loaded, splice, replacement, result);
+            selected = Some((backup, url, loaded, splice, replacement, result));
             if live {
-                break candidate;
+                break;
             }
-            finished = Some(candidate);
-        };
+        }
+        let (backup, url, loaded, splice, replacement, result) = selected?;
         let mut s = self.state.lock().unwrap();
         if obsolete(&s) {
-            // A newer GET completed during validation. Serve this read
-            // without redirecting future requests or losing the mirror.
+            // A GET advanced playback during validation. Its old clip is
+            // safe to return, but a playlist now needs a different clip.
             if !s.peers[i].backups.contains(&backup) {
                 s.peers[i].backups.push_front(backup);
             }
-            return Some((replacement, result));
+            return missing.map(|_| (replacement, result));
         }
+        s.peers[i].backups.retain(|b| b != &backup);
         if missing.is_some() {
             s.view.as_mut()?.refresh_links(&replacement);
         }
@@ -908,6 +920,9 @@ impl Engine {
             Err(err) => Err(err),
         };
         let mut next = match updated {
+            Ok(view) if previous.window.live && !view.window.live => {
+                self.mirror_playlist(i).unwrap_or(view)
+            }
             Ok(view) => view,
             Err(err) => {
                 if self

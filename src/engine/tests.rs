@@ -23,6 +23,7 @@ struct Feeds {
     backup: AtomicU64,
     reset_at: AtomicU64,
     fail: AtomicBool,
+    ended: AtomicBool,
     missing_clip: AtomicBool,
     backup_clips: AtomicU64,
     backup_pages: AtomicU64,
@@ -65,6 +66,9 @@ impl Loader for Feeds {
                 format!("#EXTM3U\n#EXT-X-TARGETDURATION:{TARGET}\n#EXT-X-MEDIA-SEQUENCE:{start}\n");
             for n in start..=edge {
                 body += &format!("#EXTINF:{DURATION},\n{n}.ts\n");
+            }
+            if primary && self.ended.load(Ordering::Relaxed) {
+                body += "#EXT-X-ENDLIST\n";
             }
             return Ok(body.into_bytes());
         }
@@ -133,6 +137,7 @@ fn playing_with(urls: &[&str]) -> (Arc<Feeds>, Arc<Engine>) {
         backup: 100.into(),
         reset_at: 0.into(),
         fail: false.into(),
+        ended: false.into(),
         missing_clip: false.into(),
         backup_clips: 0.into(),
         backup_pages: 0.into(),
@@ -183,9 +188,7 @@ fn late_segment_cannot_rewind_or_interrupt_newer_playback() {
 #[test]
 fn a_late_request_cannot_move_playback_to_a_mirror() {
     for in_flight in [false, true] {
-        let (feeds, engine) = playing_with(&[PRIMARY]);
-        engine.state.lock().unwrap().peers[0].backups =
-            broadcast(PRIMARY, &[SECONDARY]).backups.into();
+        let (feeds, engine) = playing_with_mirror();
         feeds.edge.store(102, Ordering::Relaxed);
         feeds.backup.store(102, Ordering::Relaxed);
         let page = engine.playlist().unwrap();
@@ -653,12 +656,77 @@ fn a_sliding_mirror_must_serve_the_next_clip_not_just_the_newest() {
     );
 }
 
+fn playing_with_mirror() -> (Arc<Feeds>, Arc<Engine>) {
+    let (feeds, engine) = playing_with(&[PRIMARY]);
+    engine.state.lock().unwrap().peers[0].backups = broadcast(PRIMARY, &[SECONDARY]).backups.into();
+    (feeds, engine)
+}
+
+#[test]
+fn a_live_mirror_can_advance_after_the_first_stall_check() {
+    let (feeds, engine) = playing_with_mirror();
+    late(&engine, 0.0);
+    engine.playlist().unwrap();
+    assert_eq!(feeds.backup_pages.load(Ordering::Relaxed), 1);
+    feeds.backup.store(101, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
+    assert_eq!(
+        timing::first_video(&engine.segment(page.lines().last().unwrap()).unwrap()),
+        Some(101 * TICKS)
+    );
+}
+
+#[test]
+fn an_ended_reload_yields_only_to_an_advancing_playable_mirror() {
+    for edge in [100, 101, 116] {
+        let (feeds, engine) = playing_with_mirror();
+        feeds.ended.store(true, Ordering::Relaxed);
+        feeds.backup.store(edge, Ordering::Relaxed);
+        // The sliding mirror at 116 starts with an unavailable clip.
+        feeds.missing_clip.store(edge == 116, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        assert_eq!(page.contains("#EXT-X-ENDLIST"), edge != 101);
+        assert_eq!(
+            engine.state.lock().unwrap().peers[0].url,
+            if edge == 101 { SECONDARY } else { PRIMARY }
+        );
+    }
+}
+
+#[test]
+fn a_newer_get_invalidates_a_playlist_mirror_check() {
+    let (feeds, engine) = playing_with_mirror();
+    feeds.edge.store(102, Ordering::Relaxed);
+    feeds.backup.store(102, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+    let newest = names.next().unwrap();
+    let next = names.next().unwrap().to_owned();
+    engine.buffer.retain(&[]);
+    feeds.fail.store(true, Ordering::Relaxed);
+    late(&engine, 0.0);
+    let reader = engine.clone();
+    let source = feeds.clone();
+    *feeds.on_backup_clip.lock().unwrap() = Some(Box::new(move || {
+        source.fail.store(false, Ordering::Relaxed);
+        reader.segment(&next).unwrap();
+        source.missing_clip.store(true, Ordering::Relaxed);
+    }));
+    let _ = engine.playlist();
+    assert!(feeds.missing_clip.load(Ordering::Relaxed));
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, PRIMARY);
+    assert_eq!(engine.state.lock().unwrap().peers[0].backups.len(), 1);
+    assert_eq!(
+        timing::first_video(&engine.segment(newest).unwrap()),
+        Some(102 * TICKS)
+    );
+}
+
 #[test]
 fn frozen_playlist_uses_an_advancing_mirror_when_no_alternate_can_take_over() {
     for edge in [101, 115] {
-        let (feeds, engine) = playing_with(&[PRIMARY]);
-        engine.state.lock().unwrap().peers[0].backups =
-            broadcast(PRIMARY, &[SECONDARY]).backups.into();
+        let (feeds, engine) = playing_with_mirror();
         feeds.backup.store(edge, Ordering::Relaxed);
         late(&engine, 0.0);
         engine.playlist().unwrap();
