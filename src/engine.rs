@@ -626,20 +626,15 @@ impl Engine {
         rx
     }
 
-    fn try_start(&self, index: usize, view: View) -> Option<String> {
+    fn try_start(&self, index: usize, view: View) -> Option<(usize, View, Clip)> {
         let view = view.startup();
-        let first = &view.window.segments[view.window.segments.len().saturating_sub(3)];
+        let first = view.start_segment();
         let url = &view.links[&first.name];
         self.buffer.retain(&[url]);
-        let result = self.buffer.fetch(url, None, interval(view.window.target));
-        let mut s = self.state.lock().unwrap();
-        match result {
-            Ok(clip) => {
-                s.peers[index].transfer = clip.elapsed;
-                s.active = Some(index);
-                Some(s.publish(view))
-            }
+        match self.buffer.fetch(url, None, interval(view.window.target)) {
+            Ok(clip) => Some((index, view, clip)),
             Err(_) => {
+                let mut s = self.state.lock().unwrap();
                 s.counters.rejected += 1;
                 s.peers[index].failures += 1;
                 None
@@ -699,23 +694,39 @@ impl Engine {
             self.try_start(i, view)
         });
         self.state.lock().unwrap().counters.rejected += unranked as u64;
-        if let Some(body) = playable {
-            return Ok(body);
-        }
-        for i in indices {
-            while let Some(view) = self.mirror_playlist(i) {
-                if (!live_only || view.window.live)
-                    && let Some(body) = self.try_start(i, view)
-                {
-                    return Ok(body);
+        let mirrored = |i| {
+            self.mirror(i, None, |view| {
+                if live_only && !view.window.live {
+                    return None;
                 }
-            }
-        }
-        bail!("no playable source")
+                self.try_start(i, view.clone())
+            })
+            .map(|(_, start)| start)
+        };
+        let (i, view, clip) = playable
+            .or_else(|| indices.into_iter().find_map(mirrored))
+            .context("no playable source")?;
+        let mut s = self.state.lock().unwrap();
+        s.peers[i].transfer = clip.elapsed;
+        s.active = Some(i);
+        Ok(s.publish(view))
     }
 
     fn mirror_playlist(&self, i: usize) -> Option<View> {
-        self.mirror(i, None, |_| Some(())).map(|(view, ())| view)
+        // The current playlist failed. A replacement must also serve media
+        // at the playback position before it can displace the original URL.
+        let last = self.state.lock().unwrap().last.clone();
+        let (view, _) = self.mirror(i, None, |view| {
+            let item = if last.is_empty() {
+                view.start_segment()
+            } else {
+                view.window.following(&last).unwrap_or_else(|| view.edge())
+            };
+            self.buffer
+                .fetch(&view.links[&item.name], None, interval(view.window.target))
+                .ok()
+        })?;
+        Some(view)
     }
 
     // A fresh mirror of the same feed may supply an existing URI only when
@@ -1492,7 +1503,15 @@ impl Engine {
                 {
                     return Ok(old.body.clone());
                 }
-                s.peers[from].departed = s.peers[from].raw.as_ref().and_then(|v| v.edge().sequence);
+                // A later cut can return to clips advertised but never delivered.
+                // Compare raw source sequences, even after a previous splice.
+                s.peers[from].departed = match last.as_ref().and_then(|item| item.sequence) {
+                    Some(n) => s
+                        .splice
+                        .as_ref()
+                        .map_or(Some(n), |cut| cut.source_sequence(n)),
+                    None => s.peers[from].raw.as_ref().and_then(|v| v.edge().sequence),
+                };
                 s.peers[j].departed = None;
                 s.active = Some(j);
                 s.splice = Some(switch);

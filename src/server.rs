@@ -449,7 +449,7 @@ struct Catalog {
     generation: u64,
     requests: u64,
     mirrors: Vec<String>,
-    games: Vec<Event>,
+    games: Arc<[Event]>,
     channels: HashMap<String, Arc<Channel>>,
 }
 
@@ -530,6 +530,7 @@ impl App {
     fn load_catalog(&self, leader: MutexGuard<'_, ()>) -> Result<()> {
         let (mirrors, games) = self.source.discover()?;
         let ids: HashSet<_> = games.iter().map(event_id).collect();
+        let games = Arc::from(games);
         let mut catalog = self.catalog.lock().unwrap();
         catalog.generation += 1;
         let generation = catalog.generation;
@@ -679,9 +680,10 @@ impl App {
             let metas: Vec<_> = games
                 .iter()
                 .filter(|g| {
-                    format!("{} {}", g.sport, g.name)
-                        .to_lowercase()
-                        .contains(&query)
+                    query.is_empty()
+                        || format!("{} {}", g.sport, g.name)
+                            .to_lowercase()
+                            .contains(&query)
                 })
                 .map(|game| meta(game, &self.base, now))
                 .collect();

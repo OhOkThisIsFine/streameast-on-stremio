@@ -73,6 +73,10 @@ impl View {
     pub fn edge(&self) -> &Segment {
         self.window.segments.last().expect("validated media")
     }
+    pub(crate) fn start_segment(&self) -> &Segment {
+        let segments = &self.window.segments;
+        &segments[segments.len().saturating_sub(3)]
+    }
     fn filter_links(&mut self) {
         self.links.retain(|k, _| self.window.get(k).is_some());
     }

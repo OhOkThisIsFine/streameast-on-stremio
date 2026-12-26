@@ -25,7 +25,8 @@
     async load(context, config, callbacks) {
       try {
         const response = await window.fetch(context.url, { signal: this.controller.signal });
-        if (!response.ok) {
+        // No range was requested. A partial response can look like a valid playlist.
+        if (response.status !== 200) {
           callbacks.onError({ code: response.status }, context, response, this.stats);
           return;
         }

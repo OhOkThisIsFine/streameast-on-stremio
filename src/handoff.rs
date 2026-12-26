@@ -67,6 +67,10 @@ impl Switch {
         Ok(switch)
     }
 
+    pub(crate) fn source_sequence(&self, local: u64) -> Option<u64> {
+        u64::try_from(i128::from(local) - self.offset).ok()
+    }
+
     /// The first replacement clip has lost this much duplicated content.
     /// Keep the upstream window intact for validation on every reload.
     pub fn trim_start(&mut self, seconds: f64) -> Result<()> {

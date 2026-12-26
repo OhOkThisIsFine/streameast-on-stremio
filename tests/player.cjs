@@ -89,11 +89,20 @@ test("an independent retry can win without discarding the outstanding read", () 
   assert.deepEqual(destroyed, [2, 1]);
 });
 
+test("the base loader rejects unsolicited partial playlists", async () => {
+  const { window, messages } = player(null, async url => ({
+    ok: true, status: 206, url, text: async () => "#EXTM3U\n#EXTINF:4,\n1.ts\n"
+  }));
+  window.loadPlaylist(1, level, false);
+  await new Promise(setImmediate);
+  assert.deepEqual(messages, [[1, null]]);
+});
+
 test("the base loader only reads playlists from the configured HTTPS host", async () => {
   const requests = [];
   const { window, messages } = player(null, async (url, options) => {
     requests.push([url, options.redirect, options.credentials]);
-    return { ok: true, url, text: async () => "#EXTM3U" };
+    return { ok: true, status: 200, url, text: async () => "#EXTM3U" };
   });
   window.loadPlaylist(1, level, false);
   await new Promise(setImmediate);

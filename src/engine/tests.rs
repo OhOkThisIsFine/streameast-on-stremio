@@ -643,9 +643,9 @@ fn a_frozen_trimmed_cut_can_use_an_advancing_mirror() {
 }
 
 #[test]
-fn a_mirror_with_missing_media_cannot_replace_the_working_playlist() {
+fn a_broken_startup_mirror_leaves_the_original_available_for_retry() {
     let loader = Arc::new(Mirrors {
-        offline: false.into(),
+        offline: true.into(),
         wait_for_probe: None,
     });
     let engine = Engine::new(
@@ -655,18 +655,43 @@ fn a_mirror_with_missing_media_cannot_replace_the_working_playlist() {
         )],
         loader.clone(),
     );
-    let page = engine.playlist().unwrap();
-    let second = page
-        .lines()
-        .filter(|line| line.ends_with(".ts"))
-        .nth(1)
-        .unwrap();
-    loader.offline.store(true, Ordering::Relaxed);
-    engine.buffer.retain(&[]);
-    assert!(engine.segment(second).is_err());
+    assert!(engine.playlist().is_err());
     loader.offline.store(false, Ordering::Relaxed);
-    engine.segment(second).unwrap();
+    engine.playlist().unwrap();
     assert_eq!(engine.state.lock().unwrap().peers[0].url, PRIMARY);
+}
+
+#[test]
+fn a_mirror_with_missing_media_cannot_replace_the_working_playlist() {
+    for reload in [false, true] {
+        let loader = Arc::new(Mirrors {
+            offline: false.into(),
+            wait_for_probe: None,
+        });
+        let engine = Engine::new(
+            vec![broadcast(
+                PRIMARY,
+                &["https://hs.embedse.com/broken/list.m3u8"],
+            )],
+            loader.clone(),
+        );
+        let page = engine.playlist().unwrap();
+        let second = page
+            .lines()
+            .filter(|line| line.ends_with(".ts"))
+            .nth(1)
+            .unwrap();
+        loader.offline.store(true, Ordering::Relaxed);
+        engine.buffer.retain(&[]);
+        if reload {
+            let _ = engine.playlist();
+        } else {
+            assert!(engine.segment(second).is_err());
+        }
+        loader.offline.store(false, Ordering::Relaxed);
+        engine.segment(second).unwrap();
+        assert_eq!(engine.state.lock().unwrap().peers[0].url, PRIMARY);
+    }
 }
 
 #[test]
@@ -783,6 +808,29 @@ fn failed_live_edge_preserves_the_unpublished_tail() {
             "https://hs.embedse.com/b/101.ts"
         );
     }
+}
+
+#[test]
+fn returning_to_an_earlier_source_can_use_its_undelivered_tail() {
+    let (feeds, engine) = playing();
+    feeds.edge.store(102, Ordering::Relaxed);
+    feeds.backup.store(102, Ordering::Relaxed);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    late(&engine, 0.0);
+    let page = engine.playlist().unwrap();
+    let mut clips = page.lines().filter(|line| line.ends_with(".ts"));
+    engine.segment(clips.next().unwrap()).unwrap();
+    assert!(engine.segment(clips.next().unwrap()).is_err());
+    let returned = engine.playlist().unwrap();
+    let next = returned.lines().find(|line| line.ends_with(".ts")).unwrap();
+    assert_eq!(
+        engine.state.lock().unwrap().view.as_ref().unwrap().links[next],
+        "https://hs.embedse.com/a/102.ts"
+    );
+    assert_eq!(
+        timing::first_video(&engine.segment(next).unwrap()),
+        Some(102 * TICKS)
+    );
 }
 
 #[test]
