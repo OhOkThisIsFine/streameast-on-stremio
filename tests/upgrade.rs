@@ -35,6 +35,10 @@ struct Feed(PathBuf);
 impl Loader for Feed {
     fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
         if url == INDEX {
+            let expiry = self.0.join("expiry.m3u8");
+            if expiry.try_exists()? {
+                return Ok(fs::read(expiry)?);
+            }
             let edge: u64 = fs::read_to_string(self.0.join("edge"))?.parse()?;
             let mut playlist =
                 format!("#EXTM3U\n#EXT-X-TARGETDURATION:{SECONDS}\n#EXT-X-MEDIA-SEQUENCE:0\n");
@@ -129,7 +133,7 @@ fn main() -> Result<()> {
 
     let catalog = Arc::new(Catalog::default());
     let server = Server::with_source(0, catalog.clone(), Arc::new(Feed(root.clone())))?
-        .with_updates(root.clone(), first);
+        .with_updates(root.clone(), first.clone());
     let listener = server.clone();
     let serving = thread::spawn(move || listener.serve());
     let base = Url::parse(&format!("http://127.0.0.1:{}/", server.port()))?;
@@ -152,10 +156,11 @@ fn main() -> Result<()> {
     let playlist = || -> Result<_> {
         timeline::parse(std::str::from_utf8(&read(&live)?)?)?.context("missing media playlist")
     };
-    let status = || -> Result<Value> {
-        let report: Value = serde_json::from_slice(&read(&base.join("diagnostics.json")?)?)?;
-        Ok(report["playback"][0].clone())
+    let diagnostics = || -> Result<Value> {
+        let report = read(&base.join("diagnostics.json")?)?;
+        Ok(serde_json::from_slice(&report)?)
     };
+    let status = || -> Result<Value> { Ok(diagnostics()?["playback"][0].clone()) };
 
     let settled = || -> Result<Value> {
         let start = Instant::now();
@@ -169,7 +174,42 @@ fn main() -> Result<()> {
             }
         }
     };
+    // Keep one unsequenced URL so changing its duration retires no segments.
+    // One nanosecond is the smallest positive Duration. Only the media window
+    // shrinks, leaving the normal request and worker startup budgets intact.
+    let expiry = root.join("expiry.m3u8");
+    let window = |duration: &str| {
+        fs::write(
+            &expiry,
+            format!("#EXTM3U\n#EXT-X-TARGETDURATION:{SECONDS}\n#EXTINF:{duration},\n0.ts\n"),
+        )
+    };
+    window(&SECONDS.to_string())?;
+    playlist()?;
+    staging.select(&second)?;
+    playlist()?;
+    assert_eq!(settled()?["liveUpdates"], 1);
+    window("0.000000001")?;
+    playlist()?;
+    let start = Instant::now();
+    loop {
+        let report = diagnostics()?;
+        if report["lookups"][0]["complete"] == false && report["playback"] == serde_json::json!([])
+        {
+            break;
+        }
+        ensure!(
+            start.elapsed() < SOCKET_TIMEOUT,
+            "Worker retained: {report}"
+        );
+    }
+    assert_eq!(catalog.lookups.load(Ordering::Relaxed), 1);
+    fs::remove_file(expiry)?;
+    staging.select(&first)?;
+
+    // Reopen the original playlist directly, without another Stremio lookup.
     let first_clip = read(&live.join(&playlist()?.segments.last().unwrap().name)?)?;
+    assert_eq!(catalog.lookups.load(Ordering::Relaxed), 2);
     assert_eq!(timing::first_video(&first_clip), Some(0));
     let mut pid = process::id();
     assert_eq!(status()?["enginePid"], pid);
@@ -278,7 +318,7 @@ fn main() -> Result<()> {
         assert_eq!(restored[field], old[field], "{field}");
     }
     assert_eq!(catalog.discoveries.load(Ordering::Relaxed), 1);
-    assert_eq!(catalog.lookups.load(Ordering::Relaxed), 1);
+    assert_eq!(catalog.lookups.load(Ordering::Relaxed), 2);
     server.shutdown();
     serving.join().unwrap()?;
     println!(

@@ -318,6 +318,34 @@ fn unavailable_feed_does_not_block_same_source_mirror_recovery() {
 }
 
 #[test]
+fn a_healthy_playlist_does_not_cancel_an_unresolved_media_failure() {
+    let (feeds, engine) = playing();
+    feeds.edge.store(102, Ordering::Relaxed);
+    feeds.backup.store(103, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let failed = page
+        .lines()
+        .rev()
+        .filter(|s| s.ends_with(".ts"))
+        .nth(1)
+        .unwrap();
+    engine.buffer.retain(&[]);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    assert!(engine.segment(failed).is_err());
+    // Both A/101 and the corresponding B/102 are down, but A's playlist works.
+    engine.playlist().unwrap();
+    assert_eq!(engine.status()["activeSource"], 1);
+    feeds.backup.store(104, Ordering::Relaxed);
+    let switched = engine.playlist().unwrap();
+    let first = switched.lines().find(|s| s.ends_with(".ts")).unwrap();
+    assert_eq!(engine.status()["activeSource"], 2);
+    assert_eq!(
+        engine.state.lock().unwrap().view.as_ref().unwrap().links[first],
+        "https://hs.embedse.com/b/103.ts"
+    );
+}
+
+#[test]
 fn successful_retries_cancel_only_the_recovered_failures() {
     let (feeds, engine) = playing();
     feeds.edge.store(102, Ordering::Relaxed);

@@ -181,7 +181,9 @@ impl Playback {
         }
     }
 
-    pub fn expire(&self) -> Option<Duration> {
+    // Report the owner together with its deadline so a concurrent handoff
+    // cannot pair one engine's expiry with a different engine's process.
+    pub fn expire(&self) -> (Option<Duration>, bool) {
         loop {
             let engine = self.engine();
             let next = match &*engine {
@@ -205,7 +207,7 @@ impl Playback {
                 // not reinstall a live session after this point.
                 current.progress.revision += 1;
             }
-            return next;
+            return (next, matches!(&*engine, Backend::Child(_)));
         }
     }
 

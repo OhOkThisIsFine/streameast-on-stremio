@@ -296,9 +296,9 @@ impl Channel {
         self.lookup.state.lock().unwrap().engine.clone()
     }
 
-    // Keep the saved Android URL but release its WebViews. A schedule refresh
-    // can also discard unplayed results. Expiry only applies to the player
-    // that reached its last media deadline, never a replacement lookup.
+    // Keep the saved URL but release its WebViews or migrated playback worker.
+    // Android can also discard unplayed results on a schedule refresh. Expiry
+    // applies only to the player that reached its last media deadline.
     fn release_idle(&mut self, id: &str, generation: u64, expired: Option<&Arc<Playback>>) {
         let mut state = self.lookup.state.lock().unwrap();
         if !state.complete || state.engine.as_ref().is_some_and(|e| e.active()) {
@@ -320,10 +320,11 @@ impl Channel {
         };
     }
 
-    fn reusable(self: &Arc<Self>, generation: u64, retry_empty: bool) -> bool {
+    fn reusable(self: &Arc<Self>, generation: u64, retry_empty: bool, lazy: bool) -> bool {
         let s = self.lookup.state.lock().unwrap();
         if s.pending.is_some() {
-            return self.generation == generation || Arc::strong_count(self) > 1;
+            // Reopening a desktop card starts discovery even after a worker expired.
+            return (lazy && self.generation == generation) || Arc::strong_count(self) > 1;
         }
         if !s.complete {
             return true;
@@ -562,8 +563,8 @@ impl App {
     }
 
     fn expire(&self, id: &str, engine: &Arc<Playback>) -> Option<Duration> {
-        let next = engine.expire();
-        if self.lazy_live_sources && next.is_none() {
+        let (next, migrated) = engine.expire();
+        if next.is_none() && (self.lazy_live_sources || migrated) {
             let mut catalog = self.catalog.lock().unwrap();
             let generation = catalog.generation;
             // A live HTTP request holds a channel reference until it finishes.
@@ -579,7 +580,7 @@ impl App {
         let mut catalog = self.catalog.lock().unwrap();
         let previous = catalog.channels.get(&id);
         if let Some(channel) = previous
-            && channel.reusable(catalog.generation, retry_empty)
+            && channel.reusable(catalog.generation, retry_empty, self.lazy_live_sources)
         {
             return Ok(channel.clone());
         }
@@ -766,7 +767,12 @@ impl App {
                 .with_header(header("Access-Control-Allow-Headers", "*")),
             _ => json(json!({"error":"Method not allowed"})).with_status_code(405),
         };
-        if path.starts_with("/live/") {
+        // A concurrent card or stream lookup can hold the last extra Channel
+        // reference when expiry runs. Retry after that reference is released.
+        if path.starts_with("/live/")
+            || ((self.lazy_live_sources || self.installed.is_some())
+                && (path.starts_with("/meta/tv/") || path.starts_with("/stream/tv/")))
+        {
             let _ = wake.try_send(());
         }
         response.add_header(header("Cache-Control", "no-store"));

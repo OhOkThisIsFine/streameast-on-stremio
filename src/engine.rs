@@ -348,6 +348,11 @@ impl State {
         self.failed_segments.clear();
     }
 
+    fn retain_failures(&mut self, keep: impl FnMut(&String) -> bool) {
+        self.failed_segments.retain(keep);
+        self.pending = !self.failed_segments.is_empty();
+    }
+
     fn prune(&mut self) {
         self.retired.retain(|name, (_, end)| {
             if Instant::now() < *end {
@@ -405,9 +410,7 @@ impl State {
         let follows = previous.is_some_and(|i| i + 1 == index);
         if !self.failed_segments.is_empty() {
             // A failure behind the cursor is stale regardless of which request finished first.
-            self.failed_segments
-                .retain(|name| segments[index + 1..].iter().any(|s| s.name == *name));
-            self.pending = !self.failed_segments.is_empty();
+            self.retain_failures(|name| segments[index + 1..].iter().any(|s| s.name == *name));
         }
         // Parallel GETs can cross a cut or encoder reset out of order. next_pts
         // belongs to the first unseen clip, not necessarily the one that arrived.
@@ -778,9 +781,9 @@ impl Engine {
     }
     pub fn playlist(self: &Arc<Self>) -> Result<String> {
         let _guard = self.reload.lock().unwrap();
-        let (current, pending, errors, old) = {
+        let (current, pending, old) = {
             let s = self.state.lock().unwrap();
-            (s.active, s.pending, s.counters.errors, s.view.clone())
+            (s.active, s.pending, s.view.clone())
         };
         let Some(i) = current else {
             return self.startup();
@@ -799,8 +802,15 @@ impl Engine {
                     .iter()
                     .find(|seg| s.failed_segments.contains(&seg.name))
             };
-            if let Some(seg) = failed {
-                self.mirror_clip(i, seg, interval(previous.window.target));
+            if let Some(seg) = failed
+                && self
+                    .mirror_clip(i, seg, interval(previous.window.target))
+                    .is_some()
+            {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .retain_failures(|name| name != &seg.name);
             }
         }
         self.probe(None);
@@ -937,10 +947,9 @@ impl Engine {
             }
         }
         let mut s = self.state.lock().unwrap();
-        // Only consume failures known before this reload started.
-        if s.counters.errors == errors {
-            s.clear_failures();
-        }
+        // Refreshing a playlist does not repair its media. Keep failed clips
+        // still advertised, including failures reported during this reload.
+        s.retain_failures(|name| next.links.contains_key(name));
         if let Some(item) = next.window.following(&s.last) {
             let plan = s.plan(item, &next.links[&item.name], next.window.target);
             self.buffer
