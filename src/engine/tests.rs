@@ -737,8 +737,7 @@ fn an_ended_reload_yields_only_to_an_advancing_playable_mirror() {
         let (feeds, engine) = playing_with_mirror();
         feeds.ended.store(true, Ordering::Relaxed);
         feeds.backup.store(edge, Ordering::Relaxed);
-        // The sliding mirror at 116 starts with an unavailable clip.
-        feeds.missing_clip.store(edge == 116, Ordering::Relaxed);
+        // The sliding mirror at 116 starts at 102, skipping the next clip.
         let page = engine.playlist().unwrap();
         assert_eq!(page.contains("#EXT-X-ENDLIST"), edge != 101);
         assert_eq!(
@@ -880,6 +879,32 @@ fn consecutive_switches_keep_all_advertised_fallbacks_until_expiry() {
     s.retired.get_mut(original).unwrap().1 = Instant::now();
     s.prune();
     assert!(!s.fallback_links.contains_key(original));
+}
+
+#[test]
+#[cfg(feature = "desktop")]
+fn segment_head_can_check_a_mirror_without_starting_a_switch() {
+    let (feeds, engine) = playing_with_mirror();
+    feeds.edge.store(102, Ordering::Relaxed);
+    feeds.backup.store(102, Ordering::Relaxed);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let next = page
+        .lines()
+        .rev()
+        .filter(|s| s.ends_with(".ts"))
+        .nth(1)
+        .unwrap();
+    let cursor = engine.state.lock().unwrap().cursor();
+    let head = engine.segment_head(next).unwrap();
+    {
+        let s = engine.state.lock().unwrap();
+        assert_eq!(s.cursor(), cursor);
+        assert!(!s.pending);
+        assert_eq!(s.peers[0].url, PRIMARY);
+        assert_eq!(s.peers[0].backups.len(), 1);
+    }
+    assert_eq!(head.len(), engine.segment(next).unwrap().len());
 }
 
 #[test]
@@ -1163,7 +1188,13 @@ fn mirror_recovery_preserves_published_links_and_skips_regressions() {
                 .unwrap()
                 .clone();
             let clip = engine
-                .recover_segment(0, &item, "https://hs.embedse.com/a/3.ts", SOCKET_TIMEOUT)
+                .recover_segment(
+                    0,
+                    &item,
+                    "https://hs.embedse.com/a/3.ts",
+                    SOCKET_TIMEOUT,
+                    true,
+                )
                 .unwrap();
             assert_eq!(clip.url, "https://hs.embedse.com/b/3.ts");
         }
@@ -1477,6 +1508,16 @@ fn check_continuation_after_end(feeds: &Feeds, e: &Arc<Engine>) {
 fn an_ended_feed_can_continue_on_an_exact_verified_successor() {
     let (feeds, e) = playing_with_verified_peer(101);
     check_continuation_after_end(&feeds, &e);
+}
+
+#[test]
+fn a_mirror_with_a_gap_cannot_displace_an_exact_continuation() {
+    let (feeds, engine) = playing_with_verified_peer(101);
+    let mirror = "https://hs.embedse.com/c/list.m3u8";
+    engine.state.lock().unwrap().peers[0].backups = broadcast(PRIMARY, &[mirror]).backups.into();
+    // This same-feed mirror starts at 102, but the verified peer still has 101.
+    feeds.backup.store(116, Ordering::Relaxed);
+    check_continuation_after_end(&feeds, &engine);
 }
 
 #[test]

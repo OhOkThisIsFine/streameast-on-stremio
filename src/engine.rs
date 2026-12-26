@@ -188,6 +188,7 @@ enum MirrorRequest<'a> {
     Playlist,
     Continuation(&'a View),
     Clip(&'a Segment),
+    Check(&'a Segment),
 }
 
 struct Plan {
@@ -801,10 +802,11 @@ impl Engine {
             let item = if let Some(end) = ending {
                 // The original can finish its own tail. Only the first clip
                 // beyond that tail needs to be playable on the mirror.
+                let next = end.edge().sequence?.checked_add(1)?;
                 view.window
                     .segments
                     .iter()
-                    .find(|clip| clip.sequence > end.edge().sequence)?
+                    .find(|clip| clip.sequence == Some(next))?
             } else if s.last.is_empty() {
                 view.start_segment()
             } else if let Some(last) = s.last_played(s.view.as_ref()?) {
@@ -834,8 +836,9 @@ impl Engine {
         request: MirrorRequest<'_>,
         validate: impl Fn(&View) -> Option<T>,
     ) -> Option<(View, T)> {
+        let check = matches!(request, MirrorRequest::Check(_));
         let missing = match request {
-            MirrorRequest::Clip(item) => Some(item),
+            MirrorRequest::Clip(item) | MirrorRequest::Check(item) => Some(item),
             _ => None,
         };
         // All callers hold reload. Try each mirror once. Keep live copies
@@ -861,9 +864,10 @@ impl Engine {
                 Some((url, loaded))
             });
             let mut s = self.state.lock().unwrap();
-            if resolved
-                .as_ref()
-                .is_none_or(|(_, loaded)| !loaded.view.window.live)
+            if !check
+                && resolved
+                    .as_ref()
+                    .is_none_or(|(_, loaded)| !loaded.view.window.live)
             {
                 s.peers[i].backups.retain(|b| b != &backup);
             }
@@ -875,7 +879,7 @@ impl Engine {
                     .raw
                     .as_ref()
                     .is_some_and(|old| loaded.view.edge().sequence < old.edge().sequence);
-            if behind {
+            if behind && !check {
                 s.counters.rollbacks += 1;
                 if missing.is_none() {
                     continue;
@@ -922,6 +926,9 @@ impl Engine {
             }
         }
         let (backup, url, loaded, splice, replacement, result, current) = selected?;
+        if check {
+            return Some((replacement, result));
+        }
         let mut s = self.state.lock().unwrap();
         let stale = obsolete(&s);
         if stale || (missing.is_some() && !current) {
@@ -989,7 +996,7 @@ impl Engine {
             };
             if let Some(seg) = failed
                 && self
-                    .mirror_clip(i, seg, interval(previous.window.target))
+                    .mirror_clip(i, seg, interval(previous.window.target), true)
                     .is_some()
             {
                 self.state
@@ -1125,7 +1132,7 @@ impl Engine {
             if !defer && let Ok(body) = self.handoff(i, &previous, "liveEdge") {
                 return Ok(body);
             }
-            if !defer && let Some((mirror, _)) = self.mirror_clip(i, &item, plan.timeout) {
+            if !defer && let Some((mirror, _)) = self.mirror_clip(i, &item, plan.timeout, true) {
                 if mirror.window.live && mirror.edge().sequence >= next.edge().sequence {
                     next.refresh_links(&mirror, &mut self.state.lock().unwrap().fallback_links);
                 }
@@ -1189,16 +1196,16 @@ impl Engine {
             (i, view.links[name].clone(), item, plan, edited)
         };
         let result = edited.map_or_else(|| plan.fetch(&self.buffer), Ok);
-        // A HEAD response needs the length but sends no footage.
-        if !deliver {
-            return result.map(|clip| clip.bytes);
-        }
         let clip = match result {
             Ok(clip) => clip,
             Err(err) => self
-                .recover_segment(i, &item, &original, plan.timeout)
+                .recover_segment(i, &item, &original, plan.timeout, deliver)
                 .ok_or(err)?,
         };
+        // A HEAD response needs the length but sends no footage.
+        if !deliver {
+            return Ok(clip.bytes);
+        }
         let mut s = self.state.lock().unwrap();
         if s.active != Some(i)
             || s.used.contains(name)
@@ -1264,6 +1271,7 @@ impl Engine {
         item: &Segment,
         original: &str,
         timeout: Duration,
+        deliver: bool,
     ) -> Option<Clip> {
         let name = item.name.as_str();
         {
@@ -1271,7 +1279,8 @@ impl Engine {
             if s.active != Some(i) {
                 return None;
             }
-            if s.peers.len() > 1
+            if deliver
+                && s.peers.len() > 1
                 && s.view.as_ref()?.window.live
                 && !s.last.is_empty()
                 && !s.passed(name)
@@ -1295,14 +1304,27 @@ impl Engine {
         {
             return Some(clip);
         }
-        if let Some((_, clip)) = self.mirror_clip(i, item, timeout) {
+        if let Some((_, clip)) = self.mirror_clip(i, item, timeout, deliver) {
             return Some(clip);
         }
-        self.state.lock().unwrap().segment_failed(i, name);
+        if deliver {
+            self.state.lock().unwrap().segment_failed(i, name);
+        }
         None
     }
-    fn mirror_clip(&self, i: usize, item: &Segment, timeout: Duration) -> Option<(View, Clip)> {
-        self.mirror(i, MirrorRequest::Clip(item), |view| {
+    fn mirror_clip(
+        &self,
+        i: usize,
+        item: &Segment,
+        timeout: Duration,
+        deliver: bool,
+    ) -> Option<(View, Clip)> {
+        let request = if deliver {
+            MirrorRequest::Clip(item)
+        } else {
+            MirrorRequest::Check(item)
+        };
+        self.mirror(i, request, |view| {
             self.buffer
                 .fetch(&view.links[&item.name], None, timeout)
                 .ok()
