@@ -18,7 +18,7 @@ The helper ranks feeds by playable buffer and response time. It checks the first
 
 An aligned backup can replace a stalled segment. A failed segment stops triggering a switch once the player receives it or advances past it. When returning to an earlier feed, the helper can use clips that were advertised but never delivered.
 
-If no alternate feed can take over, the helper can try another mirror of the same feed. It checks the next clip, or the first available one if the playlist has moved past the last clip played. A live mirror that falls behind can catch up on a later check.
+If the main addresses of the alternate feeds fail, the helper checks their mirrors before giving up on a switch. If no alternate feed can take over, the helper can try another mirror of the current feed. It checks the next clip, or the first available one if the playlist has moved past the last clip played. A live mirror that falls behind can catch up on a later check.
 
 When switching mirrors, the helper keeps the previous links for matching clips until those clips expire. It can return to a previous playlist for new footage if the mirror stalls or a clip fails. A finished recording or a mirror that has fallen behind can supply a matching clip while the player stays on the live feed.
 

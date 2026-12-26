@@ -360,6 +360,39 @@ fn live_edge_mirror_keeps_the_local_clock_after_an_emergency_switch() {
 }
 
 #[test]
+fn handoff_tries_a_standby_mirror_after_its_primary_fails() {
+    for standby in ["https://hs.embedse.com/offline/list.m3u8", SECONDARY] {
+        let (feeds, engine) = playing_with(&[PRIMARY, standby]);
+        let mirror = "https://hs.embedse.com/c/list.m3u8";
+        engine.state.lock().unwrap().peers[1].backups =
+            broadcast(standby, &[mirror]).backups.into();
+        feeds.backup.store(102, Ordering::Relaxed);
+        feeds.fail.store(true, Ordering::Relaxed);
+        feeds.missing_clip.store(true, Ordering::Relaxed);
+        late(&engine, 0.0);
+        let page = engine.playlist().unwrap();
+        let next = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+        let clip = engine.segment(next).unwrap();
+        assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+        let s = engine.state.lock().unwrap();
+        assert_eq!(s.active, Some(1));
+        assert_eq!(s.peers[1].url, mirror);
+        assert_eq!(s.peers[1].previous, [standby]);
+        assert!(s.peers[1].backups.is_empty());
+    }
+}
+
+#[test]
+fn a_real_ending_does_not_probe_unverified_standby_mirrors() {
+    let (feeds, engine) = playing_with(&[PRIMARY, "https://hs.embedse.com/offline/list.m3u8"]);
+    engine.state.lock().unwrap().peers[1].backups = broadcast(PRIMARY, &[SECONDARY]).backups.into();
+    feeds.backup.store(101, Ordering::Relaxed);
+    feeds.ended.store(true, Ordering::Relaxed);
+    assert!(engine.playlist().unwrap().contains("#EXT-X-ENDLIST"));
+    assert_eq!(feeds.backup_pages.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn unavailable_feed_does_not_block_same_source_mirror_recovery() {
     for live_edge in [false, true] {
         let (feeds, engine) = playing_with_mirror_and_peer(true);

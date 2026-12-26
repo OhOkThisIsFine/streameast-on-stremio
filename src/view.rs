@@ -22,6 +22,7 @@ pub(crate) struct View {
     pub window: Window,
     pub held_back: f64,
 }
+#[derive(Clone)]
 pub(crate) struct Loaded {
     pub view: View,
     pub bytes: u64,
