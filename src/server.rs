@@ -269,7 +269,9 @@ impl Channel {
         if !game.live {
             // A concurrent schedule update may have changed a deferred live
             // event to upcoming. Never wait on a lookup that has not started.
-            self.lookup.start(app, &mut state)?;
+            if !state.complete {
+                self.lookup.start(app, &mut state)?;
+            }
             state = self
                 .lookup
                 .changed
@@ -277,7 +279,7 @@ impl Channel {
                 .unwrap();
             anyhow::ensure!(!state.failed, "Source lookup failed");
         }
-        if state.complete && state.engine.is_none() {
+        if state.complete && state.engine.is_none() && state.pending.is_none() {
             return Ok(json!([]));
         }
         Ok(json!([{
@@ -350,6 +352,7 @@ impl Channel {
 impl Lookup {
     fn start(self: &Arc<Self>, app: &Arc<App>, s: &mut Discovery) -> Result<()> {
         if let Some(id) = s.pending.take() {
+            *s = Discovery::default();
             let work = self.clone();
             let app = app.clone();
             if let Err(error) = thread::Builder::new()
@@ -425,7 +428,12 @@ impl Lookup {
         let mut s = self.state.lock().unwrap();
         s.failed = result.is_err();
         let choices = result.unwrap_or_default();
-        if !choices.is_empty() && (s.engine.is_none() || !s.requested) {
+        if app.lazy_live_sources && !s.requested && !choices.is_empty() {
+            // An upcoming selection only needs proof of availability. Keep
+            // that result and the saved URL, and reopen readers on playback.
+            s.pending = Some(id.to_owned());
+            s.engine = None;
+        } else if !choices.is_empty() && (s.engine.is_none() || !s.requested) {
             // A player waiting before the first callback still needs an
             // engine if the provider only returns a final list.
             s.engine = Some(Playback::new(

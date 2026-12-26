@@ -343,6 +343,29 @@ fn browsing_with_lazy_live_sources_allocates_no_readers_and_keeps_playback() {
 }
 
 #[test]
+fn lazy_upcoming_checks_keep_the_url_without_holding_a_player() {
+    let fixture = Arc::new(Fixture::default());
+    let server = Server::with_source(0, fixture.clone(), fixture.clone())
+        .unwrap()
+        .with_lazy_live_sources();
+    let local = Local::serve(fixture, server);
+    let upcoming = "/stream/tv/streameast:mlb:game-2.json";
+    let response = local.json(upcoming);
+    assert_eq!(local.json(upcoming), response);
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
+    let path = response["streams"][0]["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(&local.base)
+        .unwrap();
+    // No catalog refresh. Playback must open a new player for the saved URL.
+    assert!(local.get(path).status().is_success());
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 2);
+    assert!(local.get(path).status().is_success());
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn lazy_catalog_refresh_releases_unplayed_sources_and_preserves_the_saved_url() {
     let fixture = Arc::new(Fixture::default());
     let server = Server::with_source(0, fixture.clone(), fixture.clone())
