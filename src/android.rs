@@ -170,6 +170,6 @@ pub fn run_player(library: &str, config: &Value, origin: &str) -> Result<Option<
         let reader = Session(env.new_global_ref(&result)?);
         let address = env.get_field(&result, "url", "Ljava/lang/String;")?.l()?;
         let address: String = env.get_string(&JString::from(address))?.into();
-        Ok(Some(PlaylistUrl { address, reader: Some(std::sync::Arc::new(reader)) }))
+        Ok(Some(PlaylistUrl { reader: Some(std::sync::Arc::new(reader)), ..address.into() }))
     })
 }

@@ -59,6 +59,11 @@ impl Peer {
         !self.backups.is_empty() || !self.previous.is_empty()
     }
 
+    #[cfg(feature = "desktop")]
+    fn knows(&self, url: &provider::PlaylistUrl) -> bool {
+        self.url == *url || self.previous.contains(url)
+    }
+
     fn switch_to(&mut self, url: provider::PlaylistUrl, loaded: Loaded) {
         // A failed playlist or clip can recover before the next request.
         let previous = std::mem::replace(&mut self.url, url);
@@ -615,13 +620,22 @@ impl Engine {
         let mut state = self.state.lock().unwrap();
         state.provisional = false;
         for source in choices {
-            if let Some(peer) = state
-                .peers
-                .iter_mut()
-                .find(|p| p.url == source.url || p.previous.contains(&source.url))
-            {
+            if let Some(peer) = state.peers.iter_mut().find(|p| {
+                p.knows(&source.url)
+                    || p.url
+                        .preview
+                        .as_deref()
+                        .is_some_and(|option| source.backups.contains(option))
+            }) {
+                // The fast preview already owns the local timeline. Preserve
+                // the preferred playlist as a resolved mirror of that feed.
+                if !peer.knows(&source.url) {
+                    peer.previous.push(source.url);
+                }
                 for backup in source.backups {
-                    if !peer.backups.contains(&backup) {
+                    if peer.url.preview.as_deref() != Some(&backup)
+                        && !peer.backups.contains(&backup)
+                    {
                         peer.backups.push_back(backup);
                     }
                 }
@@ -926,11 +940,17 @@ impl Engine {
             }
             let mut splice = s.splice.clone();
             drop(s);
+            let mut current = loaded.view.window.live && !behind;
             let replacement = if let Some(switch) = &mut splice {
-                let Ok(local) = switch
-                    .rewrite(&loaded.view.body)
-                    .and_then(|body| loaded.view.rewritten(body))
-                else {
+                let view = &loaded.view;
+                let body = match switch.rewrite(&view.body) {
+                    Err(_) if missing.is_some() => {
+                        current = false;
+                        switch.project(&view.body, &view.window)
+                    }
+                    result => result,
+                };
+                let Ok(local) = body.and_then(|body| view.rewritten(body)) else {
                     continue;
                 };
                 local
@@ -946,7 +966,6 @@ impl Engine {
             let Some(result) = validate(&replacement) else {
                 continue;
             };
-            let current = replacement.window.live && !behind;
             selected = Some((backup, url, loaded, splice, replacement, result, current));
             if current {
                 break;

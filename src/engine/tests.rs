@@ -68,7 +68,8 @@ impl Loader for Feeds {
                 (self.edge.load(Ordering::Relaxed), 17)
             } else {
                 self.backup_pages.fetch_add(1, Ordering::Relaxed);
-                (self.backup.load(Ordering::Relaxed), 15)
+                let edge = self.backup.load(Ordering::Relaxed);
+                (edge - u64::from(url.contains("/lag/")), 15)
             };
             let start = edge - count + 1;
             let mut body =
@@ -126,8 +127,8 @@ fn player_loader_follows_the_source_through_renditions_and_refreshes() {
     }
     let player = Arc::new(Player(Mutex::default()));
     let source = provider::PlaylistUrl {
-        address: PRIMARY.into(),
         reader: Some(player.clone()),
+        ..PRIMARY.into()
     };
     #[cfg(feature = "desktop")]
     assert_eq!(serde_json::to_value(&source).unwrap(), PRIMARY);
@@ -313,25 +314,49 @@ fn an_out_of_order_read_uses_the_current_clock_after_a_reset() {
 
 #[test]
 fn live_edge_mirror_keeps_the_local_clock_after_an_emergency_switch() {
-    let (feeds, engine) = playing();
-    engine.state.lock().unwrap().play_until = Some(Instant::now());
-    feeds.fail.store(true, Ordering::Relaxed);
-    feeds.backup.store(101, Ordering::Relaxed);
-    let page = engine.playlist().unwrap();
-    assert_eq!(engine.status()["emergencySwitches"], 1);
-    engine.segment(page.lines().last().unwrap()).unwrap();
-    let mirror = "https://hs.embedse.com/c/list.m3u8";
-    {
-        let mut state = engine.state.lock().unwrap();
-        state.peers[1].backups = broadcast(SECONDARY, &[mirror]).backups.into();
-        state.play_until = Some(Instant::now());
+    for trailing in [false, true] {
+        let (feeds, engine) = playing();
+        engine.state.lock().unwrap().play_until = Some(Instant::now());
+        feeds.fail.store(true, Ordering::Relaxed);
+        feeds.backup.store(101, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        assert_eq!(engine.status()["emergencySwitches"], 1);
+        engine.segment(page.lines().last().unwrap()).unwrap();
+        let mirror = if trailing {
+            "https://hs.embedse.com/lag/list.m3u8"
+        } else {
+            "https://hs.embedse.com/c/list.m3u8"
+        };
+        {
+            let mut state = engine.state.lock().unwrap();
+            state.peers[1].backups = broadcast(SECONDARY, &[mirror]).backups.into();
+            state.play_until = Some(Instant::now());
+        }
+        feeds.missing_clip.store(true, Ordering::Relaxed);
+        feeds
+            .backup
+            .store(if trailing { 103 } else { 102 }, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        let mut clips = page.lines().rev().filter(|l| l.ends_with(".ts"));
+        let last = clips.next().unwrap();
+        let next = if trailing {
+            clips.next().unwrap()
+        } else {
+            last
+        };
+        let data = engine.segment(next).unwrap();
+        assert_eq!(timing::first_video(&data), Some(102 * TICKS));
+        assert_eq!(
+            engine.state.lock().unwrap().peers[1].url,
+            if trailing { SECONDARY } else { mirror }
+        );
+        if trailing {
+            assert_eq!(
+                timing::first_video(&engine.segment(last).unwrap()),
+                Some(103 * TICKS)
+            );
+        }
     }
-    feeds.missing_clip.store(true, Ordering::Relaxed);
-    feeds.backup.store(102, Ordering::Relaxed);
-    let page = engine.playlist().unwrap();
-    assert_eq!(engine.state.lock().unwrap().peers[1].url, mirror);
-    let data = engine.segment(page.lines().last().unwrap()).unwrap();
-    assert_eq!(timing::first_video(&data), Some(102 * TICKS));
 }
 
 #[test]
@@ -1798,6 +1823,32 @@ fn regressions_stay_hidden_and_idle_data_expires() {
     e.expire();
     assert!(!e.active());
     assert!(e.expires_in().is_none());
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn fast_preview_inherits_the_remaining_mirrors_of_its_group() {
+    let (feeds, engine) = playing_with(&[PRIMARY]);
+    let preferred = broadcast(
+        "https://hs.embedse.com/offline/list.m3u8",
+        &[PRIMARY, SECONDARY],
+    );
+    engine.state.lock().unwrap().peers[0].url.preview =
+        Some(Arc::new(preferred.backups[0].clone()));
+    let resolved = preferred.url.clone();
+    engine.merge_sources(vec![preferred]);
+    {
+        let state = engine.state.lock().unwrap();
+        assert_eq!(state.peers[0].previous, [resolved]);
+        assert_eq!(state.peers[0].backups.len(), 1);
+    }
+    late(&engine, 0.0);
+    feeds.fail.store(true, Ordering::Relaxed);
+    feeds.backup.store(101, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let clip = engine.segment(page.lines().last().unwrap()).unwrap();
+    assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+    assert_eq!(engine.status()["sourceCount"], 1);
 }
 
 #[cfg(feature = "desktop")]

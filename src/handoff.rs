@@ -111,6 +111,22 @@ impl Switch {
             );
         }
 
+        ensure!(
+            shift < prior.len()
+                || window.segments[0].discontinuity >= prior.last().unwrap().discontinuity,
+            "Replacement discontinuity counter reset"
+        );
+        let out = self.project(body, &window)?;
+        self.latest = window;
+        Ok(out)
+    }
+
+    /// Apply the cut and local clock without accepting a playlist reload.
+    /// An isolated read still has to match the exact advertised segment.
+    pub(crate) fn project(&self, body: &str, window: &Window) -> Result<String> {
+        let base = window.segments[0]
+            .sequence
+            .context("Missing replacement sequence")?;
         let skip = usize::try_from(self.start.saturating_sub(base))?;
         let first = window
             .segments
@@ -130,10 +146,6 @@ impl Switch {
                 + self.discontinuity
                 + i128::from(!at_cut && !self.seamless),
         )?;
-        ensure!(
-            shift < prior.len() || first.discontinuity >= prior.last().unwrap().discontinuity,
-            "Replacement discontinuity counter reset"
-        );
 
         let lines: Vec<_> = body.lines().collect();
         let uris: Vec<_> = lines
@@ -207,7 +219,6 @@ impl Switch {
         if !window.live {
             writeln!(out, "#EXT-X-ENDLIST")?;
         }
-        self.latest = window;
         Ok(out)
     }
 }

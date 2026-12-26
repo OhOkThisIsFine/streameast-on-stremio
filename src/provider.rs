@@ -18,13 +18,17 @@ pub struct PlaylistUrl {
     pub(crate) address: String,
     #[cfg_attr(feature = "desktop", serde(skip))]
     pub(crate) reader: Option<Arc<dyn PlaylistReader>>,
+    // The early player may be a backup in the directory-ordered result.
+    #[cfg(feature = "desktop")]
+    #[serde(skip)]
+    pub(crate) preview: Option<Arc<Backup>>,
 }
 
 impl From<String> for PlaylistUrl {
     fn from(address: String) -> Self {
         Self {
             address,
-            reader: None,
+            ..Self::default()
         }
     }
 }
@@ -394,7 +398,10 @@ mod desktop {
                     announced.call_once(|| {
                         ready(Broadcast {
                             name: option.name.clone(),
-                            url: url.clone(),
+                            url: PlaylistUrl {
+                                preview: Some(Arc::new(option.clone())),
+                                ..url.clone()
+                            },
                             backups: Vec::new(),
                         })
                     });
@@ -559,6 +566,10 @@ mod desktop {
                                 .unwrap();
                             assert_eq!(early.name, "Primary");
                             assert_eq!(early.url, "fast");
+                            let option = early.url.preview.as_deref().unwrap();
+                            assert_eq!(option.origin, NEXT);
+                            assert_eq!(option.path, "/nba/final/1");
+                            assert_eq!(option.name, "Primary");
                             assert!(early.backups.is_empty());
                         }
                         Some((origin.into(), entry("1", "Primary")))
