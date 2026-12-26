@@ -52,8 +52,6 @@ public final class HelperService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (started) return START_NOT_STICKY;
-        started = true;
         PendingIntent open = PendingIntent.getActivity(this, 0,
             new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
         PendingIntent stop = PendingIntent.getService(this, 0,
@@ -63,6 +61,9 @@ public final class HelperService extends Service {
             .setContentText("Local Stremio helper is running").setContentIntent(open)
             .setOngoing(true).addAction(new Notification.Action.Builder(null, "Stop", stop).build())
             .build());
+        // A grant can arrive after Android discarded the first notification. Repost it once the user allows it.
+        if (started) return START_NOT_STICKY;
+        started = true;
         publish(State.STARTING);
         WORKER.execute(() -> {
             try {

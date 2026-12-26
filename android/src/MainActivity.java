@@ -11,6 +11,7 @@ import android.widget.*;
 
 public final class MainActivity extends Activity {
     private static final String URL = "http://127.0.0.1:7000/manifest.json";
+    private static final int REQUEST_NOTIFICATIONS = 0;
     private Button open, browse, toggle;
     private TextView status;
     private Intent helper;
@@ -61,8 +62,17 @@ public final class MainActivity extends Activity {
                     && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                     && !getPreferences(MODE_PRIVATE).getBoolean("askedNotifications", false)) {
                 getPreferences(MODE_PRIVATE).edit().putBoolean("askedNotifications", true).apply();
-                requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 0);
+                requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
             }
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_NOTIFICATIONS && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                && (HelperService.state == HelperService.State.STARTING || HelperService.state == HelperService.State.READY)) {
+            startHelper();
         }
     }
 
