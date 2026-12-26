@@ -1213,15 +1213,34 @@ fn playing_with_verified_peer(edge: u64) -> (Arc<Feeds>, Arc<Engine>) {
     (feeds, e)
 }
 
-#[test]
-fn an_ended_feed_can_continue_on_an_exact_verified_successor() {
-    let (feeds, e) = playing_with_verified_peer(101);
+fn check_continuation_after_end(feeds: &Feeds, e: &Arc<Engine>) {
     feeds.ended.store(true, Ordering::Relaxed);
     let page = e.playlist().unwrap();
     assert!(!page.contains("#EXT-X-ENDLIST"));
     assert_eq!(e.status()["seamlessSwitches"], 1);
     let clip = e.segment(page.lines().last().unwrap()).unwrap();
     assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+    assert!(!e.playlist().unwrap().contains("#EXT-X-ENDLIST"));
+}
+
+#[test]
+fn an_ended_feed_can_continue_on_an_exact_verified_successor() {
+    let (feeds, e) = playing_with_verified_peer(101);
+    check_continuation_after_end(&feeds, &e);
+}
+
+#[test]
+fn a_late_get_cannot_cancel_the_exact_successor_of_an_ended_feed() {
+    let (feeds, e) = playing_with_verified_peer(101);
+    let older = {
+        let s = e.state.lock().unwrap();
+        s.view.as_ref().unwrap().window.segments[0].name.clone()
+    };
+    let reader = e.clone();
+    *feeds.on_backup_clip.lock().unwrap() = Some(Box::new(move || {
+        reader.segment(&older).unwrap();
+    }));
+    check_continuation_after_end(&feeds, &e);
 }
 
 #[test]

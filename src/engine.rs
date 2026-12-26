@@ -216,6 +216,12 @@ fn delta(expected: i64, raw: i64) -> i64 {
 }
 
 impl State {
+    // Late reads add to the byte count without advancing playback. Only a
+    // source change or a new current segment invalidates a successor check.
+    fn cursor(&self) -> (u64, String) {
+        (self.generation, self.last.clone())
+    }
+
     fn window_duration(&self) -> Option<f64> {
         // At a cut we may expose only one shortened segment. The upstream
         // window is still the lifetime of the active playback session.
@@ -760,11 +766,11 @@ impl Engine {
         // later reload can retry a copy that hasn't caught up yet.
         let (backups, cursor) = {
             let s = self.state.lock().unwrap();
-            (s.peers[i].backups.clone(), s.last.clone())
+            (s.peers[i].backups.clone(), s.cursor())
         };
         let obsolete = |s: &State| match missing {
             Some(item) => s.passed(&item.name),
-            None => s.last != cursor,
+            None => s.cursor() != cursor,
         };
         let mut selected = None;
         for backup in backups {
@@ -921,10 +927,10 @@ impl Engine {
         };
         let mut next = match updated {
             Ok(view) if previous.window.live && !view.window.live => {
-                let delivered = self.state.lock().unwrap().counters.delivered;
+                let cursor = self.state.lock().unwrap().cursor();
                 if let Some(mirror) = self.mirror_playlist(i) {
                     mirror
-                } else if self.state.lock().unwrap().counters.delivered != delivered {
+                } else if self.state.lock().unwrap().cursor() != cursor {
                     // A GET moved the cursor during validation. Keep the player
                     // polling until we can check the new successor.
                     return Ok(previous.body);
@@ -1424,7 +1430,7 @@ impl Engine {
                 let Some(result) = ready.remove(&j) else {
                     continue;
                 };
-                let (fresh, proof, last, next_pts, shift, floor, revision) = {
+                let (fresh, proof, last, next_pts, shift, floor, cursor) = {
                     let mut s = self.state.lock().unwrap();
                     if let Some(result) = result {
                         let Ok(loaded) = result else {
@@ -1461,7 +1467,7 @@ impl Engine {
                         s.next_pts,
                         s.shift,
                         s.peers[j].departed,
-                        (s.generation, s.counters.delivered),
+                        s.cursor(),
                     )
                 };
                 let anchor = last.as_ref().unwrap_or_else(|| old.edge());
@@ -1549,10 +1555,8 @@ impl Engine {
                 let mut s = self.state.lock().unwrap();
                 // A segment could finish while we validated the replacement.
                 // Its successor and decoder timestamp must be planned again.
-                if revision != (s.generation, s.counters.delivered)
-                    || (cause == "segment" && !s.pending)
-                {
-                    return Ok(old.body.clone());
+                if cursor != s.cursor() || (cause == "segment" && !s.pending) {
+                    return Ok(s.view.as_ref().context("no published view")?.body.clone());
                 }
                 // A later cut can return to clips advertised but never delivered.
                 // Compare raw source sequences, even after a previous splice.
