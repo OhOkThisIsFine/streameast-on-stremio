@@ -493,6 +493,43 @@ fn frozen_playlist_uses_an_advancing_mirror_when_no_alternate_can_take_over() {
 }
 
 #[test]
+fn a_frozen_trimmed_cut_can_use_an_advancing_mirror() {
+    let (feeds, e) = playing_with(&[PRIMARY]);
+    {
+        let mut s = e.state.lock().unwrap();
+        let raw = s.peers[0].raw.as_ref().unwrap();
+        let mut switch =
+            Switch::new(Some(&raw.window), &raw.window, Some(raw.edge()), false).unwrap();
+        switch.trim_start(1.0).unwrap();
+        s.splice = Some(switch);
+        s.last.clear();
+        s.awaiting_cut = true;
+        s.peers[0].backups = broadcast(PRIMARY, &[SECONDARY]).backups.into();
+    }
+    let cut = e.playlist().unwrap();
+    let name = cut.lines().last().unwrap();
+    {
+        let mut s = e.state.lock().unwrap();
+        let url = s.view.as_ref().unwrap().links[name].clone();
+        s.edits.insert(
+            name.into(),
+            Clip {
+                url,
+                bytes: packet(100 * TICKS + timing::HZ).into(),
+                elapsed: 0.0,
+            },
+        );
+    }
+    e.segment(name).unwrap();
+    feeds.backup.store(101, Ordering::Relaxed);
+    late(&e, 0.0);
+    let page = e.playlist().unwrap();
+    assert_eq!(e.state.lock().unwrap().peers[0].url, SECONDARY);
+    assert_eq!(page.lines().find(|l| l.ends_with(".ts")), Some(name));
+    assert_ne!(page.lines().last(), Some(name));
+}
+
+#[test]
 fn a_mirror_with_missing_media_cannot_replace_the_working_playlist() {
     let loader = Arc::new(Mirrors {
         offline: false.into(),
@@ -557,8 +594,19 @@ fn mirror_recovery_preserves_published_links_and_skips_regressions() {
         // A second reader saw the original URL before the first reader took
         // the reload lock. It needs no additional entry in the backup queue.
         if !refresh {
+            let item = engine
+                .state
+                .lock()
+                .unwrap()
+                .view
+                .as_ref()
+                .unwrap()
+                .window
+                .get(names[2])
+                .unwrap()
+                .clone();
             let clip = engine
-                .recover_segment(0, names[2], "https://hs.embedse.com/a/3.ts", SOCKET_TIMEOUT)
+                .recover_segment(0, &item, "https://hs.embedse.com/a/3.ts", SOCKET_TIMEOUT)
                 .unwrap();
             assert_eq!(clip.url, "https://hs.embedse.com/b/3.ts");
         }
@@ -598,6 +646,22 @@ fn retry_unavailable_successor_while_buffered() {
     let next = e.segment(page.lines().last().unwrap()).unwrap();
     assert_eq!(timing::first_video(&next), Some(101 * TICKS));
     assert_eq!(e.status()["emergencySwitches"], 0);
+}
+
+#[test]
+fn failed_live_edge_preserves_the_unpublished_tail() {
+    let (feeds, e) = playing();
+    feeds.edge.store(102, Ordering::Relaxed);
+    feeds.backup.store(102, Ordering::Relaxed);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    late(&e, 0.0);
+    let page = e.playlist().unwrap();
+    let name = page.lines().find(|line| line.ends_with(".ts")).unwrap();
+    let state = e.state.lock().unwrap();
+    assert_eq!(
+        state.view.as_ref().unwrap().links[name],
+        "https://hs.embedse.com/b/101.ts"
+    );
 }
 
 #[test]

@@ -113,6 +113,18 @@ impl View {
         }
         self
     }
+    pub(crate) fn unseen_after(&self, name: &str) -> f64 {
+        self.held_back
+            + self
+                .window
+                .segments
+                .iter()
+                .rev()
+                .take_while(|s| s.name != name)
+                .map(|s| s.duration)
+                .sum::<f64>()
+    }
+
     pub(crate) fn refresh_links(&mut self, mirror: &View) {
         for item in &self.window.segments {
             if mirror.window.contains_segment(item) {

@@ -178,19 +178,45 @@ begin
   Result := not NeedsFile('releases\' + Key + '\streameast.exe', Key);
 end;
 
+// The launcher can outlive a manual switch between x64 and ARM64.
+// Read the selected worker's PE header, including for older installations.
+function SameArchitecture(Path: String): Boolean;
+var
+  Image: TFileStream;
+  Header: AnsiString;
+begin
+  Result := False;
+  Image := TFileStream.Create(Path, fmOpenRead or fmShareDenyNone);
+  try
+    // The DWORD at 0x3C points to the PE signature followed by the COFF Machine word.
+    SetLength(Header, 6);
+    Image.Position := $3C;
+    if Image.Read(Header, 4) <> 4 then Exit;
+    Image.Position := Ord(Header[1]) or (Ord(Header[2]) shl 8) or
+      (Ord(Header[3]) shl 16) or (Ord(Header[4]) shl 24);
+    Result := (Image.Read(Header, 6) = 6) and (Copy(Header, 1, 4) = 'PE'#0#0) and
+      ((Ord(Header[5]) or (Ord(Header[6]) shl 8)) = {#AppMachine});
+  finally
+    Image.Free;
+  end;
+end;
+
 // The user may have updated, opted out or uninstalled while setup downloaded.
 // Check under the setup mutex before extracting anything or changing shortcuts.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
+  ReleaseDir: String;
   Current, Version: AnsiString;
   Installed, Incoming: Int64;
 begin
   Result := '';
   if ExpectedWorker = '' then Exit;
+  ReleaseDir := ExpandConstant('{app}\releases\') + ExpectedWorker;
   if FileExists(ExpandConstant('{app}\manual-updates.txt')) or
      not LoadStringFromFile(ExpandConstant('{app}\current.txt'), Current) or
      (Lowercase(Trim(String(Current))) <> ExpectedWorker) or not InstalledWorker(ExpectedWorker) or
-     not LoadStringFromFile(ExpandConstant('{app}\releases\') + ExpectedWorker + '\version.txt', Version) or
+     not SameArchitecture(ReleaseDir + '\streameast.exe') or
+     not LoadStringFromFile(ReleaseDir + '\version.txt', Version) or
      not StrToVersion(Trim(String(Version)), Installed) or not StrToVersion('{#AppVersion}', Incoming) or
      (ComparePackedVersion(Incoming, Installed) <= 0) then
     Result := 'The installed version is no longer eligible for this update.';

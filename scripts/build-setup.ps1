@@ -63,7 +63,8 @@ if ($LASTEXITCODE) { throw 'Bundled Node runtime check failed' }
 $archive = Get-SetupArchive 'compiler.zip' `
     'https://api.nuget.org/v3-flatcontainer/tools.innosetup/6.7.3/tools.innosetup.6.7.3.nupkg' `
     'f780898e402ff80612cc8d9fcb8c6e02932bd1cb4c900ffdaa31f9341cfb49f4'
-$defines = @("/DAppVersion=$version", "/DAppArch=$arch", "/DWorkerHash=$worker", "/DLauncherHash=$launcher", "/DNodeHash=$nodeHash")
+$defines = @("/DAppVersion=$version", "/DAppArch=$arch", "/DAppMachine=$([int]$machine)",
+    "/DWorkerHash=$worker", "/DLauncherHash=$launcher", "/DNodeHash=$nodeHash")
 if ($arch -eq 'arm64') { $defines += '/DNativeArm64' }
 if ($Fixture) { $defines += '/DFixture' }
 if ($Fixture -or ($env:GITHUB_ACTIONS -eq 'true' -and $env:GITHUB_EVENT_NAME -eq 'push' -and

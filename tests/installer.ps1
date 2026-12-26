@@ -65,19 +65,34 @@ try {
         $originals[$place] = Get-FixtureHash $path
     }
 
-    foreach ($pass in 'Install', 'Update', 'Reinstall') {
-        if ($pass -eq 'Update') {
-            # Simulate a different, intact previous worker with a harmless trailer.
+    foreach ($pass in 'Install', 'Switch', 'Update', 'Reinstall') {
+        if ($pass -in 'Switch', 'Update') {
             $candidate = "$app/old.exe"
-            Copy-Item -LiteralPath "$release/streameast.exe" -Destination $candidate
-            [IO.File]::AppendAllText($candidate, 'old')
+            if ($pass -eq 'Switch') {
+                # Simulate the other Windows architecture without executing this fixture.
+                $image = [IO.File]::ReadAllBytes("$release/streameast.exe")
+                $offset = [BitConverter]::ToInt32($image, 0x3C) + 4
+                $other = if ([BitConverter]::ToUInt16($image, $offset) -eq 0x8664) { 0xAA64 } else { 0x8664 }
+                [BitConverter]::GetBytes([uint16]$other).CopyTo($image, $offset)
+                [IO.File]::WriteAllBytes($candidate, $image)
+            } else {
+                Copy-Item -LiteralPath "$release/streameast.exe" -Destination $candidate
+                [IO.File]::AppendAllText($candidate, 'old')
+            }
             $old = Get-FixtureHash $candidate
             $previous = [IO.Directory]::CreateDirectory("$app/releases/$old").FullName
             Move-Item -LiteralPath $candidate -Destination "$previous/streameast.exe"
             [IO.File]::WriteAllText("$app/current.txt", $old)
-            [IO.File]::WriteAllText("$app/manual-updates.txt", '')
-            Invoke-UpgradeFixture
-            Remove-Item -LiteralPath "$app/manual-updates.txt"
+            if ($pass -eq 'Switch') {
+                [IO.File]::WriteAllText("$previous/version.txt", '1.0.0')
+                Invoke-FixtureSetup $setup -ExpectedWorker $old -ExpectFailure
+                if ([IO.File]::ReadAllText("$app/current.txt") -cne $old) { throw 'Automatic setup switched architectures.' }
+                Invoke-FixtureSetup $setup
+            } else {
+                [IO.File]::WriteAllText("$app/manual-updates.txt", '')
+                Invoke-UpgradeFixture
+                Remove-Item -LiteralPath "$app/manual-updates.txt"
+            }
         } else {
             if ($pass -eq 'Reinstall') { New-Item -ItemType File -Path "$sandbox/decline.txt" | Out-Null }
             Invoke-FixtureSetup $setup

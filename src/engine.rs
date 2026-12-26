@@ -697,7 +697,7 @@ impl Engine {
     fn mirror<T>(
         &self,
         i: usize,
-        required: Option<&str>,
+        required: Option<&Segment>,
         validate: impl Fn(&View) -> Option<T>,
     ) -> Option<(View, T)> {
         // All callers hold reload. Keep the current option in the queue so
@@ -724,14 +724,6 @@ impl Engine {
             }
             if let Some(old) = &s.peers[i].raw {
                 loaded.view.stabilize(old);
-                if let Some(name) = required
-                    && !old
-                        .window
-                        .get(name)
-                        .is_some_and(|item| loaded.view.window.contains_segment(item))
-                {
-                    continue;
-                }
             }
             let mut splice = s.splice.clone();
             drop(s);
@@ -746,8 +738,12 @@ impl Engine {
             } else {
                 loaded.view.clone()
             };
-            // Playlist success alone cannot justify replacing a working media
-            // server. Finish the requested media read outside the state lock.
+            // Compare in the player's timeline. A trimmed cut has a local
+            // name and duration that never existed upstream.
+            if required.is_some_and(|item| !replacement.window.contains_segment(item)) {
+                continue;
+            }
+            // Finish the requested media read before changing the active peer.
             let Some(result) = validate(&replacement) else {
                 continue;
             };
@@ -770,7 +766,7 @@ impl Engine {
         let Some(i) = current else {
             return self.startup();
         };
-        let previous = old.context("no initial view")?;
+        let mut previous = old.context("no initial view")?;
         if pending {
             if let Ok(body) = self.handoff(i, &previous, "segment") {
                 return Ok(body);
@@ -785,7 +781,7 @@ impl Engine {
                     .find(|seg| s.failed_segments.contains(&seg.name))
             };
             if let Some(seg) = failed {
-                self.mirror_clip(i, &seg.name, interval(previous.window.target));
+                self.mirror_clip(i, seg, interval(previous.window.target));
             }
         }
         self.probe(None);
@@ -866,7 +862,7 @@ impl Engine {
             {
                 next.window.following(&s.last).map(|item| {
                     (
-                        item.name.clone(),
+                        item.clone(),
                         s.plan(item, &next.links[&item.name], next.window.target),
                     )
                 })
@@ -880,8 +876,8 @@ impl Engine {
                 return Ok(body);
             }
             let last = self.state.lock().unwrap().last.clone();
-            if !last.is_empty()
-                && let Some((mirror, _)) = self.mirror(i, Some(&last), |view| {
+            if let Some(item) = previous.window.get(&last)
+                && let Some((mirror, _)) = self.mirror(i, Some(item), |view| {
                     let successor = view.window.following(&last)?;
                     self.buffer
                         .fetch(
@@ -895,7 +891,7 @@ impl Engine {
                 next = mirror;
             }
         }
-        if let Some((name, plan)) = plan
+        if let Some((item, plan)) = plan
             && plan.fetch(&self.buffer).is_err()
         {
             // A segment can be advertised before its media is available. Recheck
@@ -905,10 +901,15 @@ impl Engine {
                 s.counters.errors += 1;
                 s.defer_error(i, next.window.target, plan.timeout)
             };
-            if !defer && let Ok(body) = self.handoff(i, &previous, "liveEdge") {
-                return Ok(body);
+            if !defer {
+                // Keep the published sequence, but measure distance to the
+                // current live edge, including all clips we couldn't publish.
+                previous.held_back = next.unseen_after(&previous.edge().name);
+                if let Ok(body) = self.handoff(i, &previous, "liveEdge") {
+                    return Ok(body);
+                }
             }
-            if !defer && let Some((mirror, _)) = self.mirror_clip(i, &name, plan.timeout) {
+            if !defer && let Some((mirror, _)) = self.mirror_clip(i, &item, plan.timeout) {
                 next.refresh_links(&mirror);
             } else {
                 // Keep the last good page when the successor isn't playable yet.
@@ -977,7 +978,7 @@ impl Engine {
         let clip = match result {
             Ok(clip) => clip,
             Err(err) => self
-                .recover_segment(i, name, &original, plan.timeout)
+                .recover_segment(i, &item, &original, plan.timeout)
                 .ok_or(err)?,
         };
         let mut s = self.state.lock().unwrap();
@@ -1037,10 +1038,11 @@ impl Engine {
     fn recover_segment(
         &self,
         i: usize,
-        name: &str,
+        item: &Segment,
         original: &str,
         timeout: Duration,
     ) -> Option<Clip> {
+        let name = item.name.as_str();
         {
             let mut s = self.state.lock().unwrap();
             if s.active != Some(i) {
@@ -1066,15 +1068,17 @@ impl Engine {
         {
             return Some(clip);
         }
-        if let Some((_, clip)) = self.mirror_clip(i, name, timeout) {
+        if let Some((_, clip)) = self.mirror_clip(i, item, timeout) {
             return Some(clip);
         }
         self.state.lock().unwrap().segment_failed(i, name);
         None
     }
-    fn mirror_clip(&self, i: usize, name: &str, timeout: Duration) -> Option<(View, Clip)> {
-        self.mirror(i, Some(name), |view| {
-            self.buffer.fetch(view.links.get(name)?, None, timeout).ok()
+    fn mirror_clip(&self, i: usize, item: &Segment, timeout: Duration) -> Option<(View, Clip)> {
+        self.mirror(i, Some(item), |view| {
+            self.buffer
+                .fetch(&view.links[&item.name], None, timeout)
+                .ok()
         })
     }
     fn probe(self: &Arc<Self>, reference: Option<ProbeReference>) {
@@ -1362,16 +1366,8 @@ impl Engine {
                     && let Some(last) = &last
                 {
                     // The next unseen action starts at the end of the last delivery.
-                    // Count the unpublished startup cushion as well as the visible tail.
-                    let unseen = old.held_back
-                        + old
-                            .window
-                            .segments
-                            .iter()
-                            .rev()
-                            .take_while(|s| s.name != last.name)
-                            .map(|s| s.duration)
-                            .sum::<f64>();
+                    // Count withheld clips as well as the visible tail.
+                    let unseen = old.unseen_after(&last.name);
                     start = cut_position(&after, proof.as_ref(), &fresh.window, unseen);
                     if start.is_none() {
                         // Passing None to Switch::new would start from an older

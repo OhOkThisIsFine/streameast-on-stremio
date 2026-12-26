@@ -226,6 +226,14 @@ fn play(port: u16) -> Result<()> {
         playback["liveEdgeErrors"].as_u64().unwrap_or_default() > 0,
         "missing induced outage"
     );
+    // A cut straight to the newest clip can pass the clock check by luck
+    // when the next playlist arrives just in time. The fixture has a backlog.
+    ensure!(
+        playback["lastHandoffTailSeconds"]
+            .as_f64()
+            .is_some_and(|s| s > 0.0),
+        "source change discarded the buffered tail"
+    );
     ensure!(
         playback["lastHandoffReason"] == "liveEdge"
             && playback["lastHandoffGapSeconds"].is_number()
