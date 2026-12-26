@@ -152,7 +152,7 @@ struct State {
     #[cfg_attr(feature = "desktop", serde(skip))]
     retired: HashMap<String, (String, Instant)>,
     #[cfg_attr(feature = "desktop", serde(default))]
-    original_links: HashMap<String, String>,
+    fallback_links: HashMap<String, String>,
     availability: HashMap<String, Duration>,
     shifts: HashMap<String, i64>,
     // An earlier GET may arrive after a cut, when its playlist is gone.
@@ -184,6 +184,12 @@ struct State {
     preferred: Option<usize>,
     generation: u64,
 }
+enum MirrorRequest<'a> {
+    Playlist,
+    Continuation(&'a View),
+    Clip(&'a Segment),
+}
+
 struct Plan {
     url: String,
     backup: Option<(String, Duration)>,
@@ -336,7 +342,7 @@ impl State {
         Plan {
             url: url.into(),
             backup: self
-                .original_links
+                .fallback_links
                 .get(&segment.name)
                 .map(|other| (other.clone(), interval(target / 2.0))),
             timeout: interval(budget),
@@ -383,7 +389,7 @@ impl State {
                 return true;
             }
             self.shifts.remove(name);
-            self.original_links.remove(name);
+            self.fallback_links.remove(name);
             self.pending_pts.remove(name);
             self.edits.remove(name);
             false
@@ -736,7 +742,7 @@ impl Engine {
         });
         self.state.lock().unwrap().counters.rejected += unranked as u64;
         let mirrored = |i| {
-            self.mirror(i, None, |view| {
+            self.mirror(i, MirrorRequest::Playlist, |view| {
                 if live_only && !view.window.live {
                     return None;
                 }
@@ -757,8 +763,8 @@ impl Engine {
     fn mirror_playlist(&self, i: usize, ending: Option<&View>) -> Option<View> {
         // A replacement for a failed, stalled or ended playlist must serve media
         // at the playback position before it can displace the original URL.
-        let mut keep_tail = false;
-        let replacement = self.mirror(i, None, |view| {
+        let request = ending.map_or(MirrorRequest::Playlist, MirrorRequest::Continuation);
+        let (view, _) = self.mirror(i, request, |view| {
             let s = self.state.lock().unwrap();
             let item = if let Some(end) = ending {
                 // The original can finish its own tail. Only the first clip
@@ -780,23 +786,12 @@ impl Engine {
             } else {
                 view.window.segments.first()?
             };
-            let unplayed = ending.is_some_and(|end| end.edge().name != s.last);
             drop(s);
-            let clip = self
-                .buffer
+            self.buffer
                 .fetch(&view.links[&item.name], None, interval(view.window.target))
-                .ok()?;
-            if unplayed {
-                keep_tail = true;
-                return None;
-            }
-            Some(clip)
-        });
-        if keep_tail {
-            ending?.without_end().ok()
-        } else {
-            replacement.map(|(view, _)| view)
-        }
+                .ok()
+        })?;
+        Some(view)
     }
 
     // A fresh mirror of the same feed may supply an existing URI only when
@@ -804,9 +799,13 @@ impl Engine {
     fn mirror<T>(
         &self,
         i: usize,
-        missing: Option<&Segment>,
-        mut validate: impl FnMut(&View) -> Option<T>,
+        request: MirrorRequest<'_>,
+        validate: impl Fn(&View) -> Option<T>,
     ) -> Option<(View, T)> {
+        let missing = match request {
+            MirrorRequest::Clip(item) => Some(item),
+            _ => None,
+        };
         // All callers hold reload. Try each mirror once. Keep live copies
         // queued until selected so discovery can deduplicate them and a
         // later reload can retry a copy that hasn't caught up yet.
@@ -884,13 +883,27 @@ impl Engine {
         }
         let (backup, url, loaded, splice, replacement, result) = selected?;
         let mut s = self.state.lock().unwrap();
-        if obsolete(&s) {
-            // A GET advanced playback during validation. Its old clip is
-            // safe to return, but a playlist now needs a different clip.
+        let stale = obsolete(&s);
+        if stale || (missing.is_some() && !replacement.window.live) {
+            // A late clip can still be served. A finished recording can
+            // rescue a clip too, but must never end the current live feed.
             if !s.peers[i].backups.contains(&backup) {
                 s.peers[i].backups.push_front(backup);
             }
-            return missing.map(|_| (replacement, result));
+            let item = missing?;
+            if !stale {
+                s.fallback_links
+                    .insert(item.name.clone(), replacement.links[&item.name].clone());
+            }
+            return Some((replacement, result));
+        }
+        if let MirrorRequest::Continuation(end) = request
+            && end.edge().name != s.last
+        {
+            // One proven continuation suffices. Finish the tail first and
+            // leave this mirror queued for the next reload.
+            drop(s);
+            return Some((end.without_end().ok()?, result));
         }
         s.peers[i].backups.retain(|b| b != &backup);
         // A mirror that rescued one clip may be missing its neighbor. Retain
@@ -898,10 +911,10 @@ impl Engine {
         if s.active == Some(i) {
             let State {
                 view,
-                original_links,
+                fallback_links,
                 ..
             } = &mut *s;
-            view.as_mut()?.refresh_links(&replacement, original_links);
+            view.as_mut()?.refresh_links(&replacement, fallback_links);
         }
         s.splice = splice;
         s.peers[i].commit(loaded);
@@ -1070,7 +1083,9 @@ impl Engine {
                 return Ok(body);
             }
             if !defer && let Some((mirror, _)) = self.mirror_clip(i, &item, plan.timeout) {
-                next.refresh_links(&mirror, &mut self.state.lock().unwrap().original_links);
+                if mirror.window.live {
+                    next.refresh_links(&mirror, &mut self.state.lock().unwrap().fallback_links);
+                }
             } else {
                 // Keep the last good page when the successor isn't playable yet.
                 self.buffer
@@ -1107,7 +1122,7 @@ impl Engine {
             let edited = s.edits.get(name).cloned();
             let Some(item) = view.window.get(name).cloned() else {
                 if let Some((url, _)) = s.retired.get(name).cloned() {
-                    let backup = s.original_links.get(name).cloned();
+                    let backup = s.fallback_links.get(name).cloned();
                     drop(s);
                     let clip = match edited {
                         Some(clip) => clip,
@@ -1244,7 +1259,7 @@ impl Engine {
         None
     }
     fn mirror_clip(&self, i: usize, item: &Segment, timeout: Duration) -> Option<(View, Clip)> {
-        self.mirror(i, Some(item), |view| {
+        self.mirror(i, MirrorRequest::Clip(item), |view| {
             self.buffer
                 .fetch(&view.links[&item.name], None, timeout)
                 .ok()

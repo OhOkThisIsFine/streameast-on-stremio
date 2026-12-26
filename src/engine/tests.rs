@@ -603,6 +603,36 @@ fn live_mirrors_take_priority_over_finished_playlists() {
 }
 
 #[test]
+fn a_finished_mirror_can_rescue_a_clip_without_ending_live_playback() {
+    let loader = Arc::new(Mirrors {
+        offline: false.into(),
+        wait_for_probe: None,
+    });
+    let ended = "https://hs.embedse.com/ended/list.m3u8";
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[ended])], loader.clone());
+    let page = engine.playlist().unwrap();
+    let clip = page
+        .lines()
+        .filter(|line| line.ends_with(".ts"))
+        .nth(1)
+        .unwrap();
+    loader.offline.store(true, Ordering::Relaxed);
+    engine.segment(clip).unwrap();
+    loader.offline.store(false, Ordering::Relaxed);
+    assert!(!engine.playlist().unwrap().contains("#EXT-X-ENDLIST"));
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, PRIMARY);
+    // A queued failure repaired on reload also needs the recovery URL
+    // for a later GET, even when the temporary media cache is gone.
+    let last = page.lines().last().unwrap();
+    engine.state.lock().unwrap().segment_failed(0, last);
+    assert!(!engine.playlist().unwrap().contains("#EXT-X-ENDLIST"));
+    engine.buffer.retain(&[]);
+    loader.offline.store(true, Ordering::Relaxed);
+    engine.segment(last).unwrap();
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, PRIMARY);
+}
+
+#[test]
 fn failed_validation_still_uses_a_late_playlist() {
     let (tx, rx) = mpsc::channel();
     let engine = Engine::new(
@@ -701,6 +731,20 @@ fn an_ended_reload_yields_only_to_an_advancing_playable_mirror() {
 }
 
 #[test]
+fn a_playable_continuation_stops_the_mirror_search() {
+    let (feeds, engine) = playing_with(&[PRIMARY]);
+    let spare = "https://hs.embedse.com/c/list.m3u8";
+    engine.state.lock().unwrap().peers[0].backups =
+        broadcast(PRIMARY, &[SECONDARY, spare]).backups.into();
+    feeds.edge.store(101, Ordering::Relaxed);
+    feeds.ended.store(true, Ordering::Relaxed);
+    feeds.backup.store(102, Ordering::Relaxed);
+    assert!(!engine.playlist().unwrap().contains("#EXT-X-ENDLIST"));
+    assert_eq!(feeds.backup_pages.load(Ordering::Relaxed), 1);
+    assert_eq!(engine.state.lock().unwrap().peers[0].backups.len(), 2);
+}
+
+#[test]
 fn a_sliding_mirror_does_not_skip_the_final_primary_clip() {
     let (feeds, engine) = playing_with_mirror();
     feeds.edge.store(101, Ordering::Relaxed);
@@ -790,7 +834,7 @@ fn a_live_mirror_switch_keeps_usable_original_clip_links() {
     let mut s = engine.state.lock().unwrap();
     s.retired.get_mut(newest).unwrap().1 = Instant::now();
     s.prune();
-    assert!(!s.original_links.contains_key(newest));
+    assert!(!s.fallback_links.contains_key(newest));
 }
 
 #[test]
