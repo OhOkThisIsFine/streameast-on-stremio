@@ -181,6 +181,42 @@ fn late_segment_cannot_rewind_or_interrupt_newer_playback() {
 }
 
 #[test]
+fn a_late_request_cannot_move_playback_to_a_mirror() {
+    for in_flight in [false, true] {
+        let (feeds, engine) = playing_with(&[PRIMARY]);
+        engine.state.lock().unwrap().peers[0].backups =
+            broadcast(PRIMARY, &[SECONDARY]).backups.into();
+        feeds.edge.store(102, Ordering::Relaxed);
+        feeds.backup.store(102, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+        let newest = names.next().unwrap().to_owned();
+        let older = names.next().unwrap();
+        engine.buffer.retain(&[]);
+        feeds.missing_clip.store(true, Ordering::Relaxed);
+        if in_flight {
+            let reader = engine.clone();
+            let latest = newest.clone();
+            *feeds.on_backup_clip.lock().unwrap() = Some(Box::new(move || {
+                reader.segment(&latest).unwrap();
+            }));
+        } else {
+            engine.segment(&newest).unwrap();
+        }
+        let _ = engine.segment(older);
+        let s = engine.state.lock().unwrap();
+        assert_eq!(s.last, newest);
+        assert_eq!(s.peers[0].url, PRIMARY);
+        assert_eq!(s.peers[0].backups.len(), 1);
+        drop(s);
+        assert_eq!(
+            timing::first_video(&engine.segment(&newest).unwrap()),
+            Some(102 * TICKS)
+        );
+    }
+}
+
+#[test]
 fn newer_delivery_supersedes_an_earlier_failure() {
     let (feeds, engine) = playing();
     feeds.edge.store(102, Ordering::Relaxed);
@@ -389,6 +425,32 @@ fn concurrent_segment_failure_survives_playlist_publication() {
     feeds.edge.store(103, Ordering::Relaxed);
     engine.playlist().unwrap();
     assert!(engine.state.lock().unwrap().pending);
+}
+
+#[test]
+fn retired_links_keep_the_channel_alive_after_the_playback_cursor_expires() {
+    let (feeds, engine) = playing_with(&[PRIMARY]);
+    let page = engine.playlist().unwrap();
+    let first = page.lines().find(|line| line.ends_with(".ts")).unwrap();
+    feeds.edge.store(101, Ordering::Relaxed);
+    engine.playlist().unwrap();
+    engine.state.lock().unwrap().last_access = Some(Instant::now() - interval(17.0 * DURATION));
+    engine.expire();
+    assert!(engine.state.lock().unwrap().last_access.is_none());
+    assert!(engine.expires_in().is_some());
+    assert!(engine.active());
+    assert!(!engine.segment(first).unwrap().is_empty());
+    engine
+        .state
+        .lock()
+        .unwrap()
+        .retired
+        .get_mut(first)
+        .unwrap()
+        .1 = Instant::now();
+    engine.expire();
+    assert!(!engine.active());
+    assert!(engine.segment(first).is_err());
 }
 
 #[test]

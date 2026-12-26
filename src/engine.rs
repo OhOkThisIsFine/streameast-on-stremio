@@ -328,9 +328,12 @@ impl State {
         (first < last).then(|| &segments[first..=last])
     }
 
+    fn passed(&self, name: &str) -> bool {
+        self.used.contains(name) || self.through_cursor(name).is_some()
+    }
+
     fn segment_failed(&mut self, i: usize, name: &str) {
-        if !self.used.contains(name)
-            && self.through_cursor(name).is_none()
+        if !self.passed(name)
             && self
                 .view
                 .as_ref()
@@ -539,7 +542,8 @@ impl Engine {
 
     pub fn active(&self) -> bool {
         let s = self.state.lock().unwrap();
-        s.last_access.is_some()
+        // A catalog refresh must not destroy URLs still owed to the player.
+        s.last_access.is_some() || !s.retired.is_empty()
     }
     pub fn expire(&self) {
         let mut s = self.state.lock().unwrap();
@@ -719,13 +723,20 @@ impl Engine {
     fn mirror<T>(
         &self,
         i: usize,
-        required: Option<&Segment>,
+        missing: Option<&Segment>,
         validate: impl Fn(&View) -> Option<T>,
     ) -> Option<(View, T)> {
         // All callers hold reload. Keep the current option in the queue so
         // discovery can deduplicate it while the network read is in flight.
+        let obsolete = |s: &State| missing.is_some_and(|item| s.passed(&item.name));
         loop {
-            let backup = self.state.lock().unwrap().peers[i].backups.front()?.clone();
+            let backup = {
+                let s = self.state.lock().unwrap();
+                if obsolete(&s) {
+                    return None;
+                }
+                s.peers[i].backups.front()?.clone()
+            };
             let resolved = self.buffer.loader.resolve(&backup).and_then(|url| {
                 let loaded = Loaded::load(self.buffer.loader.as_ref(), &url, i).ok()?;
                 Some((url, loaded))
@@ -762,7 +773,7 @@ impl Engine {
             };
             // Compare in the player's timeline. A trimmed cut has a local
             // name and duration that never existed upstream.
-            if required.is_some_and(|item| !replacement.window.contains_segment(item)) {
+            if missing.is_some_and(|item| !replacement.window.contains_segment(item)) {
                 continue;
             }
             // Finish the requested media read before changing the active peer.
@@ -770,7 +781,15 @@ impl Engine {
                 continue;
             };
             let mut s = self.state.lock().unwrap();
-            if required.is_some() {
+            if obsolete(&s) {
+                // A newer GET completed during validation. Serve this read
+                // without redirecting future requests or losing the mirror.
+                if !s.peers[i].backups.contains(&backup) {
+                    s.peers[i].backups.push_front(backup);
+                }
+                return Some((replacement, result));
+            }
+            if missing.is_some() {
                 s.view.as_mut()?.refresh_links(&replacement);
             }
             s.splice = splice;
@@ -906,7 +925,10 @@ impl Engine {
             }
             let last = self.state.lock().unwrap().last.clone();
             if let Some(item) = previous.window.get(&last)
-                && let Some((mirror, _)) = self.mirror(i, Some(item), |view| {
+                && let Some((mirror, _)) = self.mirror(i, None, |view| {
+                    if !view.window.contains_segment(item) {
+                        return None;
+                    }
                     let successor = view.window.following(&last)?;
                     self.buffer
                         .fetch(

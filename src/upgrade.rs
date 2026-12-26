@@ -177,8 +177,15 @@ impl Playback {
     pub fn active(&self) -> bool {
         match &*self.engine() {
             Backend::Local(e) => e.active(),
-            Backend::Child(e) => e.call(pipe::ACTIVE, &[]).is_ok_and(|v| v == b"1"),
+            // Older workers' ACTIVE reply ignores previously advertised clips.
+            // Their expiry deadline includes those clips as well as playback.
+            Backend::Child(e) => Self::remote_expiry(e).is_some(),
         }
+    }
+
+    fn remote_expiry(worker: &Remote) -> Option<Duration> {
+        let reply = worker.call(pipe::EXPIRE, &[]).ok()?;
+        serde_json::from_slice(&reply).ok()?
     }
 
     // Report the owner together with its deadline so a concurrent handoff
@@ -191,11 +198,7 @@ impl Playback {
                     e.expire();
                     e.expires_in()
                 }
-                Backend::Child(e) => e
-                    .call(pipe::EXPIRE, &[])
-                    .ok()
-                    .and_then(|reply| serde_json::from_slice(&reply).ok())
-                    .flatten(),
+                Backend::Child(e) => Self::remote_expiry(e),
             };
             let mut current = self.current.lock().unwrap();
             if !Arc::ptr_eq(&engine, &current.engine) {

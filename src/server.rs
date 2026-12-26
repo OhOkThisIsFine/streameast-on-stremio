@@ -296,9 +296,8 @@ impl Channel {
         self.lookup.state.lock().unwrap().engine.clone()
     }
 
-    // Keep the saved URL but release its WebViews or migrated playback worker.
-    // Android can also discard unplayed results on a schedule refresh. Expiry
-    // applies only to the player that reached its last media deadline.
+    // Keep the saved URL. A schedule refresh discards idle lookup results on
+    // every platform. Expiry applies only to the player past its last deadline.
     fn release_idle(&mut self, id: &str, generation: u64, expired: Option<&Arc<Playback>>) {
         let mut state = self.lookup.state.lock().unwrap();
         if !state.complete || state.engine.as_ref().is_some_and(|e| e.active()) {
@@ -538,9 +537,7 @@ impl App {
             if !ids.contains(id) {
                 return ch.in_use();
             }
-            if self.lazy_live_sources
-                && let Some(ch) = Arc::get_mut(ch)
-            {
+            if let Some(ch) = Arc::get_mut(ch) {
                 ch.release_idle(id, generation, None);
             }
             true

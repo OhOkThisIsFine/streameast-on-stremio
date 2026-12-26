@@ -149,13 +149,13 @@ impl Loader for Fixture {
             INDEX | "https://hs.embedse.com/backup.m3u8" => {
                 // One nanosecond is the smallest positive Duration. Keep the
                 // normal request budget while making the media window expire.
-                let duration = if self.instant_expiry.load(Ordering::Relaxed) {
-                    "0.000000001"
+                let (sequence, duration) = if self.instant_expiry.load(Ordering::Relaxed) {
+                    (43, "0.000000001")
                 } else {
-                    "6"
+                    (42, "6")
                 };
                 let mut playlist = format!(
-                    "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:{duration},\n{SEGMENT}\n"
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXTINF:{duration},\n{SEGMENT}\n"
                 );
                 if url == INDEX && self.ended.load(Ordering::Relaxed) {
                     playlist.push_str("#EXT-X-ENDLIST\n");
@@ -525,6 +525,25 @@ fn pending_playback_ends_cleanly_when_discovery_is_empty_or_fails() {
 }
 
 #[test]
+fn desktop_saved_url_retries_an_empty_lookup_after_catalog_refresh() {
+    let local = Local::start();
+    local.fixture.empty.store(true, Ordering::Relaxed);
+    let (seen, release) = local.hold_first_source();
+    let path = local.selection();
+    seen.recv_timeout(SOCKET_TIMEOUT).unwrap();
+    release.send(()).unwrap();
+    local.wait_for_lookup(|lookup| lookup["complete"] == true);
+    assert_eq!(local.get(&path).status(), 502);
+
+    local.fixture.empty.store(false, Ordering::Relaxed);
+    local.json("/catalog/tv/sports.json");
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
+    // A saved URL bypasses the metadata and stream routes.
+    assert!(local.get(&path).status().is_success());
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn schedule_refresh_rechecks_empty_and_unplayed_links() {
     let local = Local::start();
     local.fixture.empty.store(true, Ordering::Relaxed);
@@ -663,6 +682,35 @@ fn head_preflight_and_private_diagnostics() {
     assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(report["workerPort"], local.server.port());
     assert_eq!(report["playback"], serde_json::json!([]));
+}
+
+#[test]
+fn catalog_refresh_and_card_reopen_preserve_retired_segments() {
+    let local = Local::start();
+    let path = local.selection();
+    let page = local.get(&path).error_for_status().unwrap().text().unwrap();
+    let clip = path.replace("index.m3u8", page.lines().last().unwrap());
+    assert_eq!(local.get(&clip).bytes().unwrap(), segment());
+
+    // Slide to the shortest possible window. Expiry clears the delivery
+    // clock while the previous segment still has its original lifetime.
+    local.fixture.instant_expiry.store(true, Ordering::Relaxed);
+    let next = local.get(&path).error_for_status().unwrap().text().unwrap();
+    assert_ne!(page.lines().last(), next.lines().last());
+    let start = std::time::Instant::now();
+    loop {
+        let report = local.json("/diagnostics.json");
+        if report["playback"][0]["estimatedBufferSeconds"] == 0.0 {
+            break;
+        }
+        assert!(start.elapsed() < SOCKET_TIMEOUT, "{report}");
+    }
+
+    local.json("/catalog/tv/sports.json");
+    local.json(META);
+    assert_eq!(local.selection(), path);
+    assert_eq!(local.get(&clip).bytes().unwrap(), segment());
+    assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
 }
 
 #[test]

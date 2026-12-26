@@ -231,10 +231,11 @@ fn check(root: &Path, after: &mut Version) -> Result<bool> {
             .current_dir(root)
             .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"])
             .arg(format!("/EXPECTEDWORKER={worker}"))
-            .status();
+            .status()?;
+        // On failure the next check can reverify and reuse the cached installer.
+        ensure!(result.success(), "Automatic setup failed");
         drop(_guard);
         let _ = fs::remove_file(path);
-        ensure!(result?.success(), "Automatic setup failed");
         // The launcher lives until Stremio exits. Re-read the selected version next time.
         Ok(false)
     }

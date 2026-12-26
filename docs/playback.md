@@ -4,7 +4,9 @@
 
 The catalog combines games and sports from the [mirror directory](https://gostreameast.link/) and distinct HTTPS mirrors. It reads each shared sport page once with fallback, so it can miss a game listed only on another copy. Premium-only games and unsupported feeds are skipped.
 
-On desktop, opening a live card starts a background lookup. Each desktop player lookup uses the same time budget as the Android player. Android waits for the first live playlist request. It releases idle players when their media expires and clears unplayed results on a successful schedule refresh. Saved links for listed games use the latest mirrors when reopened. Active games and lookups in progress keep their players.
+On desktop, opening a live card starts a background lookup. Each desktop player lookup uses the same time budget as the Android player. Android waits for the first live playlist request and releases idle players when their media expires.
+
+On all devices, a successful schedule refresh clears idle lookup results. Reopening a saved link for a listed game then uses the latest mirrors. Active games, previously advertised segments that have yet to expire and lookups in progress keep their players.
 
 **Watch Live** points to the local helper. Playback waits for a playable feed. Later results become backups. If none work, reopen the game after the feed goes live.
 
