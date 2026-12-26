@@ -168,7 +168,20 @@ fn linux_prompt(path: &Path, version: &str, asset: &Asset) -> Result<()> {
     Ok(())
 }
 
-fn check(root: &Path) -> Result<bool> {
+// A deferred or cancelled install should not prompt again in this session.
+// Keep polling for newer releases until the installed executable changes.
+#[cfg(any(target_os = "linux", test))]
+fn linux_offer(
+    after: &mut Version,
+    version: &str,
+    prompt: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    prompt()?;
+    *after = Version::parse(version)?;
+    Ok(false)
+}
+
+fn check(root: &Path, after: &mut Version) -> Result<bool> {
     #[cfg(target_os = "linux")]
     if !still_installed()? {
         return Ok(true);
@@ -179,11 +192,11 @@ fn check(root: &Path) -> Result<bool> {
     #[cfg(windows)]
     let worker = streameast::upgrade::selection(root, "current.txt").context("Missing worker")?;
     #[cfg(windows)]
-    let installed = Version::parse(
-        fs::read_to_string(root.join("releases").join(&worker).join("version.txt"))?.trim(),
-    )?;
-    #[cfg(unix)]
-    let installed = Version::parse(env!("CARGO_PKG_VERSION"))?;
+    {
+        *after = Version::parse(
+            fs::read_to_string(root.join("releases").join(&worker).join("version.txt"))?.trim(),
+        )?;
+    }
 
     let client = Client::builder().https_only(true).timeout(None).build()?;
     let feed: Feed = serde_json::from_reader(
@@ -195,7 +208,7 @@ fn check(root: &Path) -> Result<bool> {
             .error_for_status()?,
     )?;
     let name = filename()?;
-    let Some(asset) = feed.newer(&installed, &name, PUBLIC_KEY)? else {
+    let Some(asset) = feed.newer(after, &name, PUBLIC_KEY)? else {
         return Ok(false);
     };
     #[cfg(unix)]
@@ -204,11 +217,11 @@ fn check(root: &Path) -> Result<bool> {
     let path = root.join("update.exe");
     #[cfg(unix)]
     let path = root.join(&name);
-    if verified(&path, asset).is_err() {
+    let _guard = verified(&path, asset).or_else(|_| {
         let url = format!("{RELEASES}/download/v{}/{name}", feed.version);
         download(&path, client.get(url).send()?.error_for_status()?, asset)?;
-    }
-    let _guard = verified(&path, asset)?;
+        verified(&path, asset)
+    })?;
     if root.join("manual-updates.txt").try_exists()? {
         return Ok(false);
     }
@@ -228,8 +241,9 @@ fn check(root: &Path) -> Result<bool> {
     }
     #[cfg(target_os = "linux")]
     {
-        linux_prompt(&path, &feed.version, asset)?;
-        Ok(true)
+        linux_offer(after, &feed.version, || {
+            linux_prompt(&path, &feed.version, asset)
+        })
     }
     #[cfg(target_os = "macos")]
     {
@@ -252,7 +266,8 @@ pub fn start(root: PathBuf) {
     let _ = thread::Builder::new()
         .name("updates".into())
         .spawn(move || {
-            while !matches!(check(&root), Ok(true)) {
+            let mut after = Version::parse(env!("CARGO_PKG_VERSION")).expect("valid Cargo version");
+            while !matches!(check(&root, &mut after), Ok(true)) {
                 thread::sleep(CHECK_INTERVAL);
             }
         });
@@ -261,6 +276,16 @@ pub fn start(root: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferring_a_linux_update_keeps_checking_for_later_releases() {
+        let mut after = Version::new(2, 5, 8);
+        assert!(!linux_offer(&mut after, "2.5.9", || Ok(())).unwrap());
+        assert_eq!(after, Version::new(2, 5, 9));
+        // If the prompt could not start, the next check may retry it.
+        assert!(linux_offer(&mut after, "2.5.10", || anyhow::bail!("no dialog")).is_err());
+        assert_eq!(after, Version::new(2, 5, 9));
+    }
 
     #[test]
     fn installer_must_match_the_exact_size_and_hash() {
@@ -302,6 +327,12 @@ mod tests {
             let file = feed.newer(&old, target, key).unwrap().unwrap();
             assert_eq!(file.sha256, format!("{:x}", Sha256::digest(b"fixture")));
         }
+        let linux = "StreamEast-Linux-x64.deb";
+        let mut after = Version::new(2, 5, 8);
+        assert!(!linux_offer(&mut after, "2.5.9", || Ok(())).unwrap());
+        assert!(feed.newer(&after, linux, key).unwrap().is_some());
+        assert!(!linux_offer(&mut after, &feed.version, || Ok(())).unwrap());
+        assert!(feed.newer(&after, linux, key).unwrap().is_none());
         assert!(feed.newer(&old, &name, PUBLIC_KEY).is_err());
         assert!(feed.newer(&old, "unknown", key).is_err());
         for current in [Version::new(2, 5, 10), Version::new(3, 0, 0)] {

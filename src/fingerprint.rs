@@ -1,6 +1,8 @@
 //! Optional local audio and motion comparisons for nonidentical media.
 //! The engine controls sampling. These functions never download media.
 
+use crate::media::valid_ts;
+
 const HZ: usize = 10;
 const SIDE: usize = 8;
 const PIXELS: usize = SIDE * SIDE;
@@ -313,12 +315,6 @@ pub(crate) fn boundary_overlap(outgoing: &[u8], incoming: &[u8]) -> Option<f64> 
         return None;
     }
     decoder::boundary(outgoing, incoming)
-}
-
-fn valid_ts(data: &[u8]) -> bool {
-    !data.is_empty()
-        && data.len().is_multiple_of(188)
-        && data.iter().step_by(188).all(|&b| b == 0x47)
 }
 
 pub fn inspect(data: &[u8]) -> Option<Sample> {

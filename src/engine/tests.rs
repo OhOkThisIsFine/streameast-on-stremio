@@ -196,6 +196,28 @@ fn an_out_of_order_read_uses_the_current_clock_after_a_reset() {
 }
 
 #[test]
+fn successful_retries_cancel_only_the_recovered_failures() {
+    let (feeds, engine) = playing();
+    feeds.edge.store(102, Ordering::Relaxed);
+    feeds.backup.store(102, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+    let second = names.next().unwrap();
+    let first = names.next().unwrap();
+    engine.buffer.retain(&[]);
+    feeds.fail.store(true, Ordering::Relaxed);
+    assert!(engine.segment(first).is_err());
+    assert!(engine.segment(second).is_err());
+    feeds.fail.store(false, Ordering::Relaxed);
+    engine.segment(first).unwrap();
+    assert!(engine.state.lock().unwrap().pending);
+    engine.segment(second).unwrap();
+    engine.playlist().unwrap();
+    assert_eq!(engine.status()["activeSource"], 1);
+    assert_eq!(engine.status()["emergencySwitches"], 0);
+}
+
+#[test]
 fn concurrent_segment_failure_survives_playlist_publication() {
     let (feeds, engine) = playing();
     feeds.edge.store(102, Ordering::Relaxed);
@@ -229,6 +251,21 @@ fn reopening_an_expired_url_restarts_the_delivery_clock() {
     engine.segment(held.lines().last().unwrap()).unwrap();
     engine.playlist().unwrap();
     assert_eq!(engine.status()["lastSequence"], 101);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn segment_head_after_expiry_does_not_retain_media_or_restart_playback() {
+    let (_, engine) = playing_with(&[PRIMARY]);
+    let page = engine.playlist().unwrap();
+    let name = page.lines().last().unwrap();
+    engine.state.lock().unwrap().last_access = Some(Instant::now() - interval(17.0 * DURATION));
+    engine.expire();
+    assert!(!engine.segment_head(name).unwrap().is_empty());
+    engine.expire();
+    assert!(!engine.active());
+    assert!(engine.expires_in().is_none());
+    assert!(engine.buffer.completed().is_empty());
 }
 
 #[cfg(feature = "desktop")]
@@ -287,7 +324,17 @@ impl Loader for Mirrors {
         }
         if url.ends_with(".m3u8") {
             let seq = if url.contains("/stale/") { 9 } else { 10 };
-            return Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXTINF:1,\n1.ts\n#EXTINF:1,\n2.ts\n#EXTINF:1,\n3.ts\n").into_bytes());
+            // Equivalent mirrors may anchor their program date on different clips.
+            let (first, second) = if url == SECONDARY {
+                ("", "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:02.006Z\n")
+            } else {
+                ("#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:01.006Z\n", "")
+            };
+            return Ok(format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{seq}\n\
+                {first}#EXTINF:1,\n1.ts\n{second}#EXTINF:1,\n2.ts\n#EXTINF:1,\n3.ts\n"
+            )
+            .into_bytes());
         }
         if url.contains("/broken/") {
             bail!("missing media")
@@ -349,10 +396,16 @@ fn mirror_recovery_preserves_published_links_and_skips_regressions() {
         );
         let page = engine.playlist().unwrap();
         loader.offline.store(true, Ordering::Relaxed);
-        if refresh {
-            assert_eq!(page, engine.playlist().unwrap());
-        }
         let names: Vec<_> = page.lines().filter(|line| line.ends_with(".ts")).collect();
+        if refresh {
+            let updated = engine.playlist().unwrap();
+            assert!(
+                updated
+                    .lines()
+                    .filter(|line| line.ends_with(".ts"))
+                    .eq(names.iter().copied())
+            );
+        }
         for index in [1, 1, 2] {
             assert_eq!(
                 timing::first_video(&engine.segment(names[index]).unwrap()),
@@ -616,7 +669,7 @@ fn recent_verified_successor_can_rescue_a_failed_playlist_without_another_lookup
         let other = s.peers[1].raw.as_ref().unwrap().edge().clone();
         let p = packet(100 * TICKS);
         s.peers[1].evidence = Some(alignment::identify(&item, &p, &other, &p));
-        s.peers[1].update(fresh, Instant::now());
+        s.peers[1].update(fresh, None);
     }
     let reads = feeds.backup_pages.load(Ordering::Relaxed);
     feeds.fail.store(true, Ordering::Relaxed);

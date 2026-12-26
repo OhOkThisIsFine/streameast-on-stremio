@@ -252,7 +252,7 @@ struct Lookup {
 
 #[derive(Default)]
 struct Discovery {
-    pending: Option<(Vec<String>, Event)>,
+    pending: Option<String>,
     engine: Option<Arc<Playback>>,
     requested: bool,
     complete: bool,
@@ -318,12 +318,12 @@ impl Channel {
 
 impl Lookup {
     fn start(self: &Arc<Self>, app: &Arc<App>, s: &mut Discovery) -> Result<()> {
-        if let Some((mirrors, game)) = s.pending.take() {
+        if let Some(id) = s.pending.take() {
             let work = self.clone();
             let app = app.clone();
             if let Err(error) = thread::Builder::new()
                 .name("game-discovery".into())
-                .spawn(move || work.discover(&app, &mirrors, &game))
+                .spawn(move || work.discover(&app, &id))
             {
                 s.failed = true;
                 s.complete = true;
@@ -364,7 +364,16 @@ impl Lookup {
         result
     }
 
-    fn discover(&self, app: &App, mirrors: &[String], game: &Event) {
+    fn discover(&self, app: &App, id: &str) {
+        // A saved playlist URL can outlive the schedule that advertised it.
+        // Snapshot the event and mirrors together, then release the lock before I/O.
+        let source = {
+            let catalog = app.catalog.lock().unwrap();
+            catalog
+                .event(id)
+                .filter(|game| !game.premium)
+                .map(|game| (catalog.mirrors.clone(), game.clone()))
+        };
         let began = Instant::now();
         let first = |source: Broadcast| {
             let mut s = self.state.lock().unwrap();
@@ -377,10 +386,10 @@ impl Lookup {
                 self.changed.notify_all();
             }
         };
-        let result = if game.live {
-            app.source.progressive(mirrors, game, &first)
-        } else {
-            app.source.broadcasts(mirrors, game)
+        let result = match source {
+            Some((mirrors, game)) if game.live => app.source.progressive(&mirrors, &game, &first),
+            Some((mirrors, game)) => app.source.broadcasts(&mirrors, &game),
+            None => Ok(Vec::new()),
         };
         let mut s = self.state.lock().unwrap();
         s.failed = result.is_err();
@@ -409,6 +418,12 @@ struct Catalog {
     mirrors: Vec<String>,
     games: Vec<Event>,
     channels: HashMap<String, Arc<Channel>>,
+}
+
+impl Catalog {
+    fn event(&self, id: &str) -> Option<&Event> {
+        self.games.iter().find(|g| event_id(g) == id)
+    }
 }
 
 struct App {
@@ -520,7 +535,7 @@ impl App {
         let lookup = Arc::new(Lookup::default());
         {
             let mut s = lookup.state.lock().unwrap();
-            s.pending = Some((catalog.mirrors.clone(), game.clone()));
+            s.pending = Some(id.clone());
             if !self.lazy_live_sources || !game.live {
                 lookup.start(self, &mut s)?;
             }
@@ -642,14 +657,7 @@ impl App {
             return Ok(None);
         };
         self.refresh(false)?;
-        let event = self
-            .catalog
-            .lock()
-            .unwrap()
-            .games
-            .iter()
-            .find(|g| event_id(g) == id)
-            .cloned();
+        let event = self.catalog.lock().unwrap().event(&id).cloned();
         match kind {
             "poster" => {
                 Ok(event.map(|game| body("image/svg+xml", poster(&game, Utc::now().timestamp()))))

@@ -61,15 +61,28 @@ impl Peer {
         }
     }
 
-    fn update(&mut self, mut loaded: Loaded, now: Instant) {
+    fn update(&mut self, mut loaded: Loaded, required: Option<&str>) -> bool {
         if let Some(old) = &self.raw {
             loaded.view.stabilize(old);
+            // A mirror may place its program date on another segment. Compare
+            // the stabilized names before committing any change to this peer.
+            if let Some(name) = required
+                && !old
+                    .window
+                    .get(name)
+                    .is_some_and(|item| loaded.view.window.contains_segment(item))
+            {
+                return false;
+            }
             if loaded.view.window.get(&old.edge().name).is_none()
                 || old.edge().discontinuity != loaded.view.edge().discontinuity
             {
                 self.evidence = None;
             }
+        } else if required.is_some() {
+            return false;
         }
+        let now = Instant::now();
         if self
             .raw
             .as_ref()
@@ -81,6 +94,7 @@ impl Peer {
         self.checked = Some(now);
         self.latency = loaded.elapsed;
         self.raw = Some(loaded.view);
+        true
     }
     fn age(&self) -> f64 {
         self.advanced.map_or(0.0, |t| t.elapsed().as_secs_f64())
@@ -163,7 +177,10 @@ struct State {
     next_pts: Option<i64>,
     shift: i64,
     awaiting_cut: bool,
+    // Older worker checkpoints only carry the pending flag.
     pending: bool,
+    #[cfg_attr(feature = "desktop", serde(default))]
+    failed_segments: HashSet<String>,
     probing: bool,
     sample_reserved: u64,
     preferred: Option<usize>,
@@ -328,9 +345,15 @@ impl State {
                 .is_some_and(|view| view.links.contains_key(name))
         {
             self.pending = true;
+            self.failed_segments.insert(name.into());
             self.counters.errors += 1;
             self.peers[i].failures += 1;
         }
+    }
+
+    fn clear_failures(&mut self) {
+        self.pending = false;
+        self.failed_segments.clear();
     }
 
     fn prune(&mut self) {
@@ -505,7 +528,7 @@ impl Engine {
             s.last_media = None;
             s.last_access = None;
             s.used.clear();
-            s.pending = false;
+            s.clear_failures();
             s.shift = 0;
             s.awaiting_cut = false;
             s.next_pts = None;
@@ -515,6 +538,10 @@ impl Engine {
             for p in &mut s.peers {
                 p.evidence = None;
             }
+        }
+        // A HEAD request can refill the cache after expiry without starting
+        // playback. Leave the first segment alone during initial startup.
+        if s.last_access.is_none() && s.view.is_some() {
             self.buffer.retain(&[]);
         }
     }
@@ -609,7 +636,7 @@ impl Engine {
             }
             let mut s = self.state.lock().unwrap();
             s.counters.startup += loaded.bytes;
-            s.peers[i].update(loaded, Instant::now());
+            s.peers[i].update(loaded, None);
             Some(i)
         };
         let mut ready = Vec::new();
@@ -686,21 +713,17 @@ impl Engine {
                 continue;
             }
             let peer = &mut s.peers[i];
-            if let Some(name) = required {
-                let before = peer.raw.as_ref()?.window.get(name)?;
-                if loaded.view.window.get(name) != Some(before) {
-                    continue;
-                }
+            if !peer.update(loaded, required) {
+                continue;
             }
             peer.url = url;
-            peer.update(loaded, Instant::now());
             let replacement = peer.raw.clone()?;
             if required.is_some()
                 && let Some(view) = &mut s.view
             {
                 // Existing local URLs must keep working before the next reload.
                 for item in &view.window.segments {
-                    if replacement.window.get(&item.name) == Some(item) {
+                    if replacement.window.contains_segment(item) {
                         view.links
                             .insert(item.name.clone(), replacement.links[&item.name].clone());
                     }
@@ -733,7 +756,7 @@ impl Engine {
                 if regressed {
                     s.counters.rollbacks += 1;
                 } else {
-                    s.peers[i].update(loaded, Instant::now());
+                    s.peers[i].update(loaded, None);
                 }
                 let raw = s.peers[i].raw.clone().unwrap();
                 let same = raw.edge().name == previous.edge().name;
@@ -835,7 +858,7 @@ impl Engine {
         let mut s = self.state.lock().unwrap();
         // Only consume failures known before this reload started.
         if s.counters.errors == errors {
-            s.pending = false;
+            s.clear_failures();
         }
         if let Some(item) = next.window.following(&s.last) {
             let plan = s.plan(item, &next.links[&item.name], next.window.target);
@@ -868,7 +891,11 @@ impl Engine {
                         Some(clip) => clip,
                         None => self.buffer.fetch(&url, None, SOCKET_TIMEOUT)?,
                     };
-                    return Ok(shifted(&clip.bytes, shift).0);
+                    return Ok(if deliver {
+                        shifted(&clip.bytes, shift).0
+                    } else {
+                        clip.bytes
+                    });
                 }
                 s.counters.missed += 1;
                 bail!("unknown segment")
@@ -897,6 +924,9 @@ impl Engine {
             || !s.view.as_ref().is_some_and(|v| v.links.contains_key(name))
         {
             return Ok(shifted(&clip.bytes, *s.shifts.get(name).unwrap_or(&0)).0);
+        }
+        if s.failed_segments.remove(name) {
+            s.pending = !s.failed_segments.is_empty();
         }
         let view = s.view.clone().unwrap();
         if s.behind_cursor(name) {
@@ -1023,7 +1053,7 @@ impl Engine {
                 return;
             };
             s.counters.standby += loaded.bytes;
-            s.peers[i].update(loaded, Instant::now());
+            s.peers[i].update(loaded, None);
             s.probing = false;
             let Some((main, item, Some(data))) = reference else {
                 return;
@@ -1217,7 +1247,7 @@ impl Engine {
                             continue;
                         };
                         s.counters.standby += loaded.bytes;
-                        s.peers[j].update(loaded, Instant::now());
+                        s.peers[j].update(loaded, None);
                     }
                     let last = old.window.get(&s.last).cloned();
                     let p = &s.peers[j];
@@ -1336,7 +1366,9 @@ impl Engine {
                 let mut s = self.state.lock().unwrap();
                 // A segment could finish while we validated the replacement.
                 // Its successor and decoder timestamp must be planned again.
-                if revision != (s.generation, s.counters.delivered) {
+                if revision != (s.generation, s.counters.delivered)
+                    || (cause == "segment" && !s.pending)
+                {
                     return Ok(old.body.clone());
                 }
                 s.peers[from].departed = s.peers[from].raw.as_ref().and_then(|v| v.edge().sequence);
@@ -1367,7 +1399,7 @@ impl Engine {
                 s.last.clear();
                 s.last_media = None;
                 s.last_access = Some(Instant::now());
-                s.pending = false;
+                s.clear_failures();
                 s.preferred = None;
                 s.generation += 1;
                 for peer in &mut s.peers {
@@ -1438,10 +1470,7 @@ fn cut_position<'a>(
         {
             // Keep a segment that spans the boundary, or the first available
             // one after a gap. If the whole window is old, skip this feed.
-            return window.segments.iter().find(|s| {
-                s.clock
-                    .is_some_and(|start| ((start + s.duration - when) * 1000.0).round() > 0.0)
-            });
+            return window.segments.iter().find(|s| s.ends_after(when));
         }
         if let Some(item) = window.at(when) {
             return Some(item);

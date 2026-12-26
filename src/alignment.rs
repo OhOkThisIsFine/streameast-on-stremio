@@ -299,6 +299,34 @@ mod tests {
     }
 
     #[test]
+    fn emergency_cut_does_not_replay_a_rounded_segment_boundary() {
+        let duration = 3.992;
+        let anchor = Segment {
+            duration,
+            ..clip(23, Some(100.001))
+        };
+        let proof = identify(&anchor, b"same", &anchor, b"same");
+        // The primary restates its program date. The backup adds durations.
+        let after = Segment {
+            duration,
+            ..clip(25, Some(103.993 + duration))
+        };
+        let previous = 100.001 + duration;
+        let other = window(vec![
+            Segment {
+                duration,
+                ..clip(24, Some(previous))
+            },
+            Segment {
+                duration: 2.0,
+                ..clip(25, Some(previous + duration))
+            },
+        ]);
+        assert!(proof.locate(&after, &other, false).is_none());
+        assert_eq!(proof.locate(&after, &other, true), Some(&other.segments[1]));
+    }
+
+    #[test]
     fn anchors_reject_drift_missing_dates_and_discontinuities() {
         let (a, b) = (clip(23, Some(100.0)), clip(90, Some(200.0)));
         let proof = identify(&a, &[71; 188], &b, &[71; 188]);

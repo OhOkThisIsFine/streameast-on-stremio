@@ -106,7 +106,7 @@ mod desktop {
 
     #[cfg(not(target_os = "android"))]
     fn run_player(library: &str, config: &Value, origin: &str) -> Result<Option<PlaylistUrl>> {
-        use crate::catalog::AGENT;
+        use crate::catalog::{AGENT, SOCKET_TIMEOUT};
         use serde_json::json;
         use std::io::Write;
         use std::process::{Command, Stdio};
@@ -132,8 +132,10 @@ mod desktop {
             use std::os::windows::process::CommandExt;
             command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         }
-        let message =
-            json!({"library":library, "config":config, "origin":origin, "userAgent":AGENT});
+        let message = json!({
+            "library": library, "config": config, "origin": origin,
+            "userAgent": AGENT, "timeoutMs": SOCKET_TIMEOUT.as_millis(),
+        });
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

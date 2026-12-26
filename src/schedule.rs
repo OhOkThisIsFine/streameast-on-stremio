@@ -65,10 +65,13 @@ fn event(card: ElementRef<'_>, heading: &str, link_class: &str) -> Option<Event>
         match element.value().name() {
             "a" if class(element, link_class) => {
                 href = element.attr("href");
-                name = match element.attr("aria-label").filter(|s| !s.trim().is_empty()) {
+                let link_name = match element.attr("aria-label").filter(|s| !s.trim().is_empty()) {
                     Some(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
                     None => label(element),
                 };
+                if !link_name.is_empty() {
+                    name = link_name;
+                }
             }
             "span" => {
                 if name.is_empty() && class(element, "m-card__title") {
@@ -238,6 +241,26 @@ mod tests {
         assert_eq!(games[1].name, "Two teams");
         assert_eq!(games[1].start, None);
         assert!(games[1].premium);
+    }
+
+    #[test]
+    fn mirror_uses_the_title_only_when_the_link_has_no_label() {
+        let title = "<span class='m-card__title'>Final</span>";
+        for (attrs, text, expected) in [
+            ("", "", "Final"),
+            ("aria-label='  '", " ", "Final"),
+            ("aria-label='  '", "Game", "Game"),
+            ("aria-label='Live game'", "Game", "Live game"),
+        ] {
+            let link = format!("<a class='m-card__link' href='/nba/final/' {attrs}>{text}</a>");
+            for body in [format!("{title}{link}"), format!("{link}{title}")] {
+                let html = format!("<div class='m-card'>{body}</div>");
+                assert_eq!(
+                    parse_mirror(&html).1,
+                    [Event::new("/nba/final/", expected, "NBA", false)]
+                );
+            }
+        }
     }
 
     #[test]

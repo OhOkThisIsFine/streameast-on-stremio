@@ -200,18 +200,19 @@ fn png_payload(data: &[u8], budget: usize) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
+pub(crate) fn valid_ts(data: &[u8]) -> bool {
+    !data.is_empty()
+        && data.len().is_multiple_of(PACKET)
+        && data.iter().step_by(PACKET).all(|&b| b == 0x47)
+}
+
 pub fn transport_stream(data: Vec<u8>) -> Result<Vec<u8>> {
     let stream = if data.starts_with(PNG_SIGNATURE) {
         png_payload(&data, MAX_PIXELS)?
     } else {
         data
     };
-    ensure!(
-        !stream.is_empty()
-            && stream.len().is_multiple_of(PACKET)
-            && stream.iter().step_by(PACKET).all(|&b| b == 0x47),
-        "Invalid MPEG transport stream"
-    );
+    ensure!(valid_ts(&stream), "Invalid MPEG transport stream");
     Ok(stream)
 }
 

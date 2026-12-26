@@ -103,9 +103,14 @@ enum MacHelperTests {
         let hash = SHA256.hash(data: try Data(contentsOf: image, options: .mappedIfSafe))
         let digest = hash.map { String(format: "%02x", $0) }.joined()
         let update = MacUpdate("UPDATE \(version) \(digest) \(image.path)")!
+        precondition(update.isNewer(than: app))
         try update.install(over: app)
         let installed = try MacUpdate.version(of: app)
         precondition(installed == version)
+        // An equal or older offer must not trigger a manual replacement either.
+        precondition(!update.isNewer(than: app))
+        let older = MacUpdate("UPDATE 0.0.0 \(digest) \(image.path)")!
+        precondition(!older.isNewer(than: app))
         precondition(files.isExecutableFile(atPath: contents.appendingPathComponent("MacOS/streameast").path))
         print("Verified macOS update announcements, digest rejection and app replacement")
     }

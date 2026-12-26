@@ -90,8 +90,8 @@ To start **StreamEast** automatically, add it to **Login Items**.
 | Device | What happens when a new version is published |
 | --- | --- |
 | Windows | Start Stremio with a StreamEast shortcut. The helper downloads and installs verified updates in the background. A game can keep running. The launcher itself changes the next time you fully quit and reopen Stremio. |
-| Android, Android TV and Fire TV | Open **StreamEast** between games. Select **Update** when it appears, allow installation if asked, and reopen StreamEast afterwards. Installing stops playback. |
-| Linux | The helper downloads the update and asks before installing it. Approve the system prompt. The new helper starts at your next desktop login. |
+| Android, Android TV and Fire TV | Open **StreamEast** between games and select **Update**. If Android asks for permission, return to StreamEast after granting it and select **Update** again. See [older Fire TV settings](docs/android.md#updates). Installing stops playback. Reopen StreamEast afterwards. |
+| Linux | Choose **Install** and approve the system prompt. The new helper starts at your next desktop login. **Later** skips this version until you restart the helper. You’ll still see newer releases. |
 | macOS | When **StreamEast ↑** appears in the menu bar, choose **Install and Quit** between games. Reopen StreamEast after it finishes. |
 
 Desktop helpers check GitHub at startup and about once an hour while waiting for a new release. You can still [install manually](#download). See [update settings](docs/development.md#automatic-updates) to turn off desktop checks.

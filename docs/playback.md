@@ -4,7 +4,7 @@
 
 The catalog combines games and sports from the [mirror directory](https://gostreameast.link/) and distinct HTTPS mirrors. It reads each shared sport page once with fallback, so it can miss a game listed only on another copy. Premium-only games and unsupported feeds are skipped.
 
-On desktop, opening a live card starts a background lookup. Android waits for the first playlist request so browsing live games does not keep unused WebViews open. **Watch Live** points to the local helper. Playback waits for a playable feed. Later results become backups. If none work, reopen the game after the feed goes live.
+On desktop, opening a live card starts a background lookup. Each desktop player lookup uses the same time budget as the Android player. Android waits for the first playlist request so browsing live games does not keep unused WebViews open. If the schedule changes before playback starts, the saved link uses the latest mirrors. **Watch Live** points to the local helper. Playback waits for a playable feed. Later results become backups. If none work, reopen the game after the feed goes live.
 
 The helper groups matching paths, numbers and labels, removes duplicate playlists and tries other mirrors for the same server. It uses the first rendition of a master playlist. After a [Windows build](development.md#windows-build), run `target\windows-payload\streameast.exe` with Node.js 26 on PATH. Use `--mirror URL` to prefer a listed mirror or `--port PORT` to change the local port. Install the address it prints.
 
@@ -12,7 +12,7 @@ The helper groups matching paths, numbers and labels, removes duplicate playlist
 
 The helper ranks feeds by playable buffer and response time. It checks the first segment, fetches one segment ahead and monitors backup playlists. Optional comparison downloads cost up to four bytes per 188 unique MPEG-TS bytes served. Playlist checks, retries, recovery and unused prefetches add traffic.
 
-An aligned backup can replace a stalled segment. Switching playlists without a cut requires matching content, the expected next segment and a continuous transport clock. Otherwise the helper can retry the current feed while the buffer lasts, or switch broadcasts and adjust MPEG-TS timestamps. Camera angles or commentary can change. Different broadcast delays can still skip or repeat footage.
+An aligned backup can replace a stalled segment. If a player retries a failed segment successfully, the helper cancels the switch for that failure. Switching playlists without a cut requires matching content, the expected next segment and a continuous transport clock. Otherwise the helper can retry the current feed while the buffer lasts, or switch broadcasts and adjust MPEG-TS timestamps. Camera angles or commentary can change. Different broadcast delays can still skip or repeat footage.
 
 On desktop, FFmpeg and FFprobe can compare motion and sound. For a confirmed partial H.264/AAC overlap, libx264 re-encodes the first replacement segment and the helper retains the matching AAC packet range. If tools, time or a reliable match are missing, playback uses an ordinary cut.
 

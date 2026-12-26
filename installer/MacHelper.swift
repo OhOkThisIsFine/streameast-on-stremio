@@ -55,6 +55,11 @@ struct MacUpdate: Sendable {
         return version
     }
 
+    func isNewer(than app: URL) -> Bool {
+        guard let installed = try? Self.version(of: app) else { return false }
+        return installed.compare(version, options: .numeric) == .orderedAscending
+    }
+
     func install(over app: URL) throws {
         guard verified else { throw CocoaError(.fileReadCorruptFile) }
         let files = FileManager.default
@@ -70,8 +75,7 @@ struct MacUpdate: Sendable {
         let next = stage.appendingPathComponent("StreamEast.app")
         try files.copyItem(at: mount.appendingPathComponent("StreamEast.app"), to: next)
         try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", next.path])
-        guard try Self.version(of: next) == version,
-              try Self.version(of: app).compare(version, options: .numeric) == .orderedAscending
+        guard try Self.version(of: next) == version, isNewer(than: app)
         else { throw CocoaError(.fileReadCorruptFile) }
         _ = try files.replaceItemAt(app, withItemAt: next)
     }

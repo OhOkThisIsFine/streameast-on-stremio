@@ -3,14 +3,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-case "$(uname -sm)" in
-  'Linux x86_64') platform=linux; arch=x64; debarch=amd64
+# Keep the package and Cargo output on the same native target even when
+# Cargo configuration redirects the default target or build directory.
+host=$(rustc -vV | sed -n 's/^host: //p')
+case "$(uname -sm) $host" in
+  'Linux x86_64 x86_64-unknown-linux-'*) platform=linux; arch=x64; debarch=amd64
     digest=a531f5c08156828506cb0db029ef0ed4c4411482a2961763bcb1408ff2dbc0c0 ;;
-  'Linux aarch64') platform=linux; arch=arm64; debarch=arm64
+  'Linux aarch64 aarch64-unknown-linux-'*) platform=linux; arch=arm64; debarch=arm64
     digest=7fee839b2ac4e5f1ed4cf56c2e484b317e9ca8e06b7829fa10ba465a98251e67 ;;
-  'Darwin x86_64') platform=darwin; arch=x64
+  'Darwin x86_64 x86_64-apple-darwin') platform=darwin; arch=x64
     digest=4cb7bb2d4757f21159359588d340a77df31c6055af4948e0891de910474f7f06 ;;
-  'Darwin arm64') platform=darwin; arch=arm64
+  'Darwin arm64 aarch64-apple-darwin') platform=darwin; arch=arm64
     digest=6de622de10ad1bd66a25d6d5d9cef09aafc9b9985a79e83dfa0d52f0c93be406 ;;
   *) echo 'Unsupported host' >&2; exit 1 ;;
 esac
@@ -19,6 +22,9 @@ if [[ -n "${1:-}" && "$1" != "$platform-$arch" ]]; then
   exit 1
 fi
 if [[ $platform == darwin ]]; then export MACOSX_DEPLOYMENT_TARGET=13.5; fi
+target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+native=(--locked --release --target "$host" --target-dir "$target_dir")
+worker="$target_dir/$host/release/streameast"
 # CI reports compilation and package verification separately. Local builds do both.
 case "${2:-all}" in
   all|compile)
@@ -26,13 +32,21 @@ case "${2:-all}" in
     if [[ -n "${CARGO_HOME:-}" ]]; then
       CARGO_ENCODED_RUSTFLAGS+=$'\037'"--remap-path-prefix=$CARGO_HOME=/cargo"
     fi
-    cargo build --locked --release --bin streameast
-    cargo test --locked --release --lib --bin streameast --test server
+    cargo build "${native[@]}" --bin streameast
+    cargo test "${native[@]}" --lib --bin streameast --test server
     if [[ ${2:-all} == compile ]]; then exit 0; fi ;;
   package) ;;
   *) echo 'Expected compile or package' >&2; exit 1 ;;
 esac
 
+version=$("$worker" --version)
+version=${version#streameast }
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+package_id=$(cargo pkgid --locked)
+if [[ "$version" != "${package_id##*[@#]}" ]]; then
+  echo "Worker version $version does not match $package_id" >&2
+  exit 1
+fi
 out="$PWD/target/installer"
 mkdir -p "$out"
 stage=$(mktemp -d)
@@ -44,11 +58,6 @@ tar -xzf "$stage/node.tar.gz" -C "$stage" "$runtime/bin/node" "$runtime/LICENSE"
 node="$stage/$runtime/bin/node"
 "$node" --permission --allow-net --disallow-code-generation-from-strings --eval 'void 0'
 "$node" --check src/native.cjs
-
-worker="${CARGO_TARGET_DIR:-target}/release/streameast"
-version=$("$worker" --version)
-version=${version#streameast }
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 
 install_payload() {
   mkdir -p "$1" "$2"

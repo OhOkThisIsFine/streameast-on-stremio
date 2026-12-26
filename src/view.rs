@@ -115,7 +115,6 @@ impl View {
     }
     pub fn stabilize(&mut self, prev: &View) {
         // Signed URLs and the position of program-date tags can both change on a slide.
-        // Match on sequence, duration, continuity and clock, with observed 1ms rounding.
         for s in &mut self.window.segments {
             let Some(old) = prev
                 .window
@@ -125,24 +124,20 @@ impl View {
             else {
                 continue;
             };
-            if old.name == s.name
-                || old.duration != s.duration
-                || old.discontinuity != s.discontinuity
+            if old.name == s.name || !s.same_timing(old) {
+                continue;
+            }
+            // Older checkpoints hashed the original EXTINF spelling. Without
+            // a date, require the same media path even if its signature rotated.
+            if s.clock.is_none()
+                && self.links[&s.name].split('?').next() != prev.links[&old.name].split('?').next()
             {
                 continue;
             }
-            let same_time = match (s.clock, old.clock) {
-                (Some(a), Some(b)) => ((a * 1000.0).round() - (b * 1000.0).round()).abs() <= 1.0,
-                // An older checkpoint may hash the original EXTINF spelling.
-                (None, None) => self.links[&s.name] == prev.links[&old.name],
-                _ => false,
-            };
-            if same_time {
-                self.body = self.body.replace(&s.name, &old.name);
-                let url = self.links.remove(&s.name).unwrap();
-                s.name = old.name.clone();
-                self.links.insert(s.name.clone(), url);
-            }
+            self.body = self.body.replace(&s.name, &old.name);
+            let url = self.links.remove(&s.name).unwrap();
+            s.name = old.name.clone();
+            self.links.insert(s.name.clone(), url);
         }
     }
     pub fn rewritten(&self, body: String) -> Result<Self> {
@@ -204,7 +199,7 @@ mod tests {
 
     #[test]
     fn clockless_refresh_preserves_a_pre_normalization_checkpoint() {
-        let raw = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:4.000,\na.ts\n";
+        let raw = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:4.000,\na.ts?sig=old\n";
         let mut old = view(raw);
         let name = old.edge().name.clone();
         let legacy = format!("{:x}.ts", Sha256::digest(b"0:42::#EXTINF:4.000,"));
@@ -214,9 +209,13 @@ mod tests {
         let url = old.links.remove(&name).unwrap();
         old.links.insert(legacy, url);
         let mut switch = Switch::new(None, &old.window, Some(old.edge()), true).unwrap();
-        let mut next = view(raw);
+        let mut changed = view(&raw.replace("a.ts", "other.ts"));
+        changed.stabilize(&old);
+        assert!(switch.rewrite(&changed.body).is_err());
+        let mut next = view(&raw.replace("sig=old", "sig=new"));
         next.stabilize(&old);
         assert_eq!(next.window, old.window);
+        assert!(next.links[&old.edge().name].ends_with("a.ts?sig=new"));
         assert!(switch.rewrite(&next.body).is_ok());
     }
 

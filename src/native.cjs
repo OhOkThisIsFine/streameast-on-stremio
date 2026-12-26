@@ -2,7 +2,7 @@
 const { readFileSync } = require("node:fs");
 const { runInNewContext } = require("node:vm");
 
-const { library, config, origin, userAgent } = JSON.parse(readFileSync(0, "utf8"));
+const { library, config, origin, userAgent, timeoutMs } = JSON.parse(readFileSync(0, "utf8"));
 
 const web = {
   crypto, TextEncoder, TextDecoder, URL, atob, btoa, performance, setTimeout,
@@ -17,7 +17,10 @@ const web = {
   },
 };
 web.window = web;
-runInNewContext(library, web);
-web.seEsMain(config, (url, loader, error) => {
+web.playerConfig = config;
+web.playerResult = (url, loader, error) => {
   process.stdout.write(JSON.stringify({ url, error }), () => process.exit());
-});
+};
+// Bound both synchronous player execution and the wait for its asynchronous callback.
+setTimeout(() => process.exit(1), timeoutMs);
+runInNewContext(`${library}\n;window.seEsMain(window.playerConfig, window.playerResult);`, web, { timeout: timeoutMs });

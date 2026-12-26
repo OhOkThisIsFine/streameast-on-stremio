@@ -38,6 +38,7 @@ type Gate = (mpsc::Sender<()>, mpsc::Receiver<()>);
 #[derive(Default)]
 struct Fixture {
     hidden: AtomicBool,
+    stale_mirror: AtomicBool,
     offline: AtomicBool,
     schedule: Mutex<Option<Gate>>,
     empty: AtomicBool,
@@ -76,11 +77,16 @@ impl Source for Fixture {
                 true,
             ));
         }
-        Ok((vec![ORIGIN.to_owned()], games))
+        let mirror = if self.stale_mirror.load(Ordering::Relaxed) {
+            "https://expired.invalid"
+        } else {
+            ORIGIN
+        };
+        Ok((vec![mirror.to_owned()], games))
     }
 
     fn broadcasts(&self, mirrors: &[String], game: &Event) -> Result<Vec<Broadcast>> {
-        assert_eq!(mirrors, [ORIGIN]);
+        anyhow::ensure!(mirrors == [ORIGIN], "Obsolete mirror");
         assert!(matches!(
             game.path.as_str(),
             "/nba/finals-1/" | "/nba/game-2/" | "/ufc/main/" | "/mlb/game-2/"
@@ -305,6 +311,7 @@ fn catalog_search_escaped_poster_and_one_live_choice() {
 #[test]
 fn browsing_with_lazy_live_sources_allocates_no_readers_and_keeps_playback() {
     let fixture = Arc::new(Fixture::default());
+    fixture.stale_mirror.store(true, Ordering::Relaxed);
     let server = Server::with_source(0, fixture.clone(), fixture.clone())
         .unwrap()
         .with_lazy_live_sources();
@@ -313,6 +320,9 @@ fn browsing_with_lazy_live_sources_allocates_no_readers_and_keeps_playback() {
     let path = local.selection();
     local.json("/meta/tv/streameast:ufc:main.json");
     local.json("/stream/tv/streameast:ufc:main.json");
+    // The player can reuse the original URL after a catalog refresh, without reopening the card.
+    local.fixture.stale_mirror.store(false, Ordering::Relaxed);
+    local.json("/catalog/tv/sports.json");
     assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 0);
     let page = local.get(&path).error_for_status().unwrap().text().unwrap();
     let clip = path.replace("index.m3u8", page.lines().last().unwrap());

@@ -1,5 +1,6 @@
-// Run the Android adapter offline with the same callbacks as the WebView.
+// Run both player adapters offline.
 const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
 const { readFileSync } = require("node:fs");
 const { runInNewContext } = require("node:vm");
 const { test } = require("node:test");
@@ -7,6 +8,34 @@ const { test } = require("node:test");
 const origin = "https://hs.embedse.com";
 const master = origin + "/master.m3u8";
 const level = origin + "/level.m3u8";
+
+function desktop(library, stalled = false) {
+  const timeoutMs = 10_000; // Advance the catalog socket budget without real I/O or waiting.
+  const script = `
+    const { mock } = require("node:test");
+    mock.timers.enable({ apis: ["setTimeout"] });
+    globalThis.fetch = () => new Promise(() => {});
+    ${readFileSync("src/native.cjs", "utf8")}
+    if (${stalled}) mock.timers.tick(${timeoutMs});
+  `;
+  return spawnSync(process.execPath, [
+    "--permission", "--allow-net", "--disallow-code-generation-from-strings",
+    "--input-type=commonjs", "--eval", script,
+  ], { input: JSON.stringify({ library, config: { master }, timeoutMs }), encoding: "utf8" });
+}
+
+test("the desktop player returns a successful callback immediately", () => {
+  const child = desktop("window.seEsMain = (config, done) => done(config.master, null, null);");
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { url: master, error: null });
+});
+
+test("a stalled desktop player exits when its lookup budget expires", () => {
+  const child = desktop(`window.seEsMain = () => window.fetch("${origin}/v/hs", { method: "POST" });`, true);
+  assert.equal(child.stderr, "");
+  assert.equal(child.status, 1);
+  assert.equal(child.stdout, "");
+});
 
 function player(Loader, fetch) {
   const window = { fetch, seEsMain: (_, callback) => callback(master, Loader, null) };

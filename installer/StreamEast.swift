@@ -59,8 +59,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         status.menu = menu
     }
 
+    private func currentOffer(_ package: MacUpdate) -> Bool {
+        guard package.isNewer(than: Bundle.main.bundleURL) else {
+            update = nil
+            updateMenu()
+            let alert = NSAlert()
+            alert.messageText = "StreamEast couldn’t confirm this update is newer"
+            alert.informativeText = "Reopen StreamEast to check for updates again."
+            alert.runModal()
+            return false
+        }
+        return true
+    }
+
     @objc private func installUpdate() {
-        guard let update, !installing else { return }
+        guard let update, !installing, currentOffer(update) else { return }
         let alert = NSAlert()
         alert.messageText = "Install StreamEast \(update.version) and quit?"
         alert.informativeText = "This will stop playback. Wait until your game ends, then install and reopen StreamEast."
@@ -82,6 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let verified = update.verified
                 DispatchQueue.main.async {
                     self.installing = false
+                    guard self.currentOffer(update) else { return }
                     self.updateMenu()
                     let alert = NSAlert()
                     alert.messageText = "StreamEast couldn’t install the update"
@@ -89,7 +103,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         alert.informativeText = "You can open the disk image and drag StreamEast to Applications after quitting."
                         alert.addButton(withTitle: "Open Disk Image")
                         alert.addButton(withTitle: "Later")
-                        if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(update.image) }
+                        if alert.runModal() == .alertFirstButtonReturn, self.currentOffer(update) {
+                            NSWorkspace.shared.open(update.image)
+                        }
                     } else {
                         alert.informativeText = "The download couldn’t be verified. Reopen StreamEast to retry."
                         alert.runModal()

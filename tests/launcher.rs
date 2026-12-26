@@ -2,78 +2,25 @@
 //! No request here selects an event or asks for a live catalog.
 #![cfg(feature = "desktop")]
 
+#[path = "support/staging.rs"]
+mod staging;
 #[path = "../src/supervisor.rs"]
 mod supervisor;
 use reqwest::{Method, blocking::Client};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::{self, Write},
-    net::TcpStream,
-    path::PathBuf,
-};
+use staging::Staging;
+use std::{fs, io, net::TcpStream};
 use supervisor::Supervisor;
 
-struct Staging(PathBuf);
-
-impl Staging {
-    fn new() -> Self {
-        let root =
-            std::env::temp_dir().join(format!("streameast-launcher-{:x}", rand::random::<u128>()));
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(root.join("releases")).unwrap();
-        Self(root)
-    }
-
-    fn stage(&self, marker: &[u8]) -> String {
-        // A harmless trailer on the second test copy gives the same worker
-        // behavior with a distinct digest. Never modify the Cargo executable.
-        let tmp = self.0.join("candidate.exe");
-        fs::copy(env!("CARGO_BIN_EXE_streameast"), &tmp).unwrap();
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&tmp)
-            .unwrap()
-            .write_all(marker)
-            .unwrap();
-        let mut digest = Sha256::new();
-        io::copy(&mut fs::File::open(&tmp).unwrap(), &mut digest).unwrap();
-        let key = format!("{:x}", digest.finalize());
-        let dir = self.0.join("releases").join(&key);
-        fs::create_dir(&dir).unwrap();
-        fs::rename(tmp, dir.join("streameast.exe")).unwrap();
-        key
-    }
-
-    fn select(&self, release: &str) {
-        fs::write(self.0.join("current.txt"), release).unwrap();
-    }
-}
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        if self.0.parent() == Some(std::env::temp_dir().as_path())
-            && self
-                .0
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("streameast-launcher-")
-        {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-}
-
 #[test]
-fn staged_update_preserves_older_ports_rejects_bad_builds_and_rolls_back() {
-    let site = Staging::new();
-    let first = site.stage(b"");
-    let second = site.stage(b"release-2");
-    fs::write(site.0.join("previous.txt"), &first).unwrap();
-    site.select("../not-a-release");
-    let server = Supervisor::bind(site.0.clone(), 0).unwrap();
+fn staged_update_preserves_older_ports_rejects_bad_builds_and_rolls_back() -> io::Result<()> {
+    let site = Staging::new()?;
+    let exe = env!("CARGO_BIN_EXE_streameast");
+    let first = site.stage(exe, "")?;
+    let second = site.stage(exe, "release-2")?;
+    fs::write(site.root.join("previous.txt"), &first)?;
+    site.select("../not-a-release")?;
+    let server = Supervisor::bind(site.root.clone(), 0).unwrap();
     let base = format!("http://127.0.0.1:{}", server.port());
     let client = Client::builder().no_proxy().build().unwrap();
     let diagnostics = || {
@@ -116,21 +63,25 @@ fn staged_update_preserves_older_ports_rejects_bad_builds_and_rolls_back() {
 
     // Digest mismatch: an otherwise valid worker in the wrong release folder.
     let wrong = "0".repeat(64);
-    let bad = site.0.join("releases").join(&wrong);
-    fs::create_dir(&bad).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_streameast"), bad.join("streameast.exe")).unwrap();
-    site.select(&wrong);
+    let bad = site.root.join("releases").join(&wrong);
+    fs::create_dir(&bad)?;
+    fs::copy(exe, bad.join("streameast.exe"))?;
+    site.select(&wrong)?;
     lookup();
     assert_eq!(diagnostics()["workerPorts"], json!([old]));
 
     // An incomplete install can be repaired without changing current.txt.
-    let worker = site.0.join("releases").join(&second).join("streameast.exe");
+    let worker = site
+        .root
+        .join("releases")
+        .join(&second)
+        .join("streameast.exe");
     let staged = worker.with_extension("tmp");
-    fs::rename(&worker, &staged).unwrap();
-    site.select(&second);
+    fs::rename(&worker, &staged)?;
+    site.select(&second)?;
     lookup();
     assert_eq!(diagnostics()["workerPorts"], json!([old]));
-    fs::rename(staged, worker).unwrap();
+    fs::rename(staged, worker)?;
     assert_eq!(diagnostics()["workerPorts"], json!([old]));
     lookup();
     let updated = diagnostics();
@@ -145,11 +96,12 @@ fn staged_update_preserves_older_ports_rejects_bad_builds_and_rolls_back() {
             .status()
             .is_success()
     );
-    site.select(&first);
+    site.select(&first)?;
     lookup();
     assert_eq!(diagnostics()["workerPorts"], json!([old, new]));
     drop(server);
     for port in [old, new] {
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
     }
+    Ok(())
 }

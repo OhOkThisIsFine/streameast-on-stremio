@@ -1,12 +1,14 @@
 //! A player makes one stream lookup. Every later request uses its original URL.
 //! Both sides run this binary with synthetic media, even after a real process swap.
+#[path = "support/staging.rs"]
+mod staging;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Url, blocking::Client};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use staging::Staging;
 use std::{
     env, fs,
-    io::{self, Write},
+    io::Write,
     path::PathBuf,
     process,
     sync::{
@@ -24,53 +26,6 @@ use streameast::{
     server::{Server, Source},
     timeline, timing, upgrade,
 };
-
-struct Staging(PathBuf);
-
-impl Staging {
-    fn new() -> Result<Self> {
-        let root = env::temp_dir().join(format!("streameast-upgrade-{:x}", rand::random::<u128>()));
-        fs::create_dir(&root)?;
-        fs::create_dir(root.join("releases"))?;
-        Ok(Self(root))
-    }
-
-    fn stage(&self, marker: &str) -> Result<String> {
-        // Vary only an inert trailer, as in the launcher integration test.
-        let tmp = self.0.join("candidate.exe");
-        fs::copy(env::current_exe()?, &tmp)?;
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&tmp)?
-            .write_all(marker.as_bytes())?;
-        self.publish(tmp)
-    }
-
-    fn publish(&self, tmp: PathBuf) -> Result<String> {
-        let mut hash = Sha256::new();
-        io::copy(&mut fs::File::open(&tmp)?, &mut hash)?;
-        let key = format!("{:x}", hash.finalize());
-        let dir = self.0.join("releases").join(&key);
-        fs::create_dir(&dir)?;
-        fs::rename(tmp, dir.join("streameast.exe"))?;
-        Ok(key)
-    }
-}
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        if self.0.parent() == Some(env::temp_dir().as_path())
-            && self
-                .0
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("streameast-upgrade-")
-        {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-}
 
 const INDEX: &str = "https://hs.embedse.com/game.m3u8";
 const SECONDS: u64 = SOCKET_TIMEOUT.as_secs();
@@ -154,12 +109,13 @@ fn main() -> Result<()> {
     }
 
     let staging = Staging::new()?;
-    let root = &staging.0;
-    let first = staging.stage("first")?;
-    let second = staging.stage("second")?;
-    let third = staging.stage("third")?;
-    let corrupt = staging.stage("wrong digest")?;
-    let unsupported = staging.stage("unsupported protocol")?;
+    let root = &staging.root;
+    let fixture = env::current_exe()?;
+    let first = staging.stage(&fixture, "first")?;
+    let second = staging.stage(&fixture, "second")?;
+    let third = staging.stage(&fixture, "third")?;
+    let corrupt = staging.stage(&fixture, "wrong digest")?;
+    let unsupported = staging.stage(&fixture, "unsupported protocol")?;
     fs::OpenOptions::new()
         .append(true)
         .open(root.join("releases").join(&corrupt).join("streameast.exe"))?
@@ -168,7 +124,7 @@ fn main() -> Result<()> {
         root.join("releases").join(&unsupported).join("unsupported"),
         b"",
     )?;
-    fs::write(root.join("current.txt"), &first)?;
+    staging.select(&first)?;
     fs::write(root.join("edge"), "0")?;
 
     let catalog = Arc::new(Catalog::default());
@@ -228,7 +184,7 @@ fn main() -> Result<()> {
         gate.server_addr().to_ip().unwrap().port().to_string(),
     )?;
     fs::write(root.join("edge"), "1")?;
-    fs::write(root.join("current.txt"), &second)?;
+    staging.select(&second)?;
     let mut last = live.join(&playlist()?.segments.last().unwrap().name)?;
     let waiting = gate
         .recv_timeout(SOCKET_TIMEOUT)?
@@ -258,7 +214,7 @@ fn main() -> Result<()> {
     .into_iter()
     .enumerate()
     {
-        fs::write(root.join("current.txt"), key)?;
+        staging.select(key)?;
         let before = playlist()?;
         assert_eq!(live.join(&before.segments.last().unwrap().name)?, last);
         let state = settled()?;
@@ -298,17 +254,15 @@ fn main() -> Result<()> {
     // Finish by loading the actual desktop executable via its production
     // entry point. Only request diagnostics after it takes over, so the real
     // HTTP loader can never contact a broadcast during this test.
-    let tmp = root.join("desktop.exe");
-    fs::copy(env!("CARGO_BIN_EXE_streameast"), &tmp)?;
-    let desktop = staging.publish(tmp)?;
+    let desktop = staging.stage(env!("CARGO_BIN_EXE_streameast"), "")?;
     let exe = root.join("releases").join(&desktop).join("streameast.exe");
     assert_eq!(
         upgrade::installed_release(&exe),
         Some((root.clone(), desktop.clone()))
     );
-    assert!(upgrade::installed_release(&env::current_exe()?).is_none());
+    assert!(upgrade::installed_release(&fixture).is_none());
     let old = status()?;
-    fs::write(root.join("current.txt"), &desktop)?;
+    staging.select(&desktop)?;
     assert_eq!(read(&last)?, clip);
     let restored = settled()?;
     assert_ne!(restored["enginePid"], pid);

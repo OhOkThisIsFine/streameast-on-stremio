@@ -13,6 +13,27 @@ pub struct Segment {
     pub discontinuity: u64,
 }
 
+impl Segment {
+    pub(crate) fn same_timing(&self, other: &Self) -> bool {
+        self.sequence == other.sequence
+            && self.duration == other.duration
+            && self.discontinuity == other.discontinuity
+            && match (self.clock, other.clock) {
+                // The position of date tags can change with observed 1ms rounding.
+                (Some(a), Some(b)) => ((a * 1000.0).round() - (b * 1000.0).round()).abs() <= 1.0,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    // Explicit program dates and clocks calculated by adding segment
+    // durations can differ below the playlist's millisecond precision.
+    pub(crate) fn ends_after(&self, clock: f64) -> bool {
+        self.clock
+            .is_some_and(|start| ((start + self.duration - clock) * 1000.0).round() > 0.0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 pub struct Window {
@@ -30,6 +51,10 @@ impl Window {
         self.segments.iter().find(|s| s.name == name)
     }
 
+    pub(crate) fn contains_segment(&self, item: &Segment) -> bool {
+        self.get(&item.name).is_some_and(|s| s.same_timing(item))
+    }
+
     pub fn following(&self, name: &str) -> Option<&Segment> {
         let mut segments = self.segments.iter();
         segments.find(|s| s.name == name)?;
@@ -40,7 +65,8 @@ impl Window {
     pub fn at(&self, clock: f64) -> Option<&Segment> {
         let mut matches = self.segments.iter().filter(|s| {
             s.clock
-                .is_some_and(|start| start <= clock && clock < start + s.duration)
+                .is_some_and(|start| ((start - clock) * 1000.0).round() <= 0.0)
+                && s.ends_after(clock)
         });
         let candidate = matches.next()?;
         matches.next().is_none().then_some(candidate)
