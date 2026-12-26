@@ -38,6 +38,8 @@ struct Peer {
     // Kept in a separate array in the 2.1.0 checkpoint format.
     #[cfg_attr(feature = "desktop", serde(skip))]
     backups: VecDeque<provider::Backup>,
+    #[cfg_attr(feature = "desktop", serde(default))]
+    previous: Vec<provider::PlaylistUrl>,
     raw: Option<View>,
     evidence: Option<Evidence>,
     #[cfg_attr(feature = "desktop", serde(with = "checkpoint::clock"))]
@@ -53,6 +55,20 @@ struct Peer {
     departed: Option<u64>,
 }
 impl Peer {
+    fn has_mirrors(&self) -> bool {
+        !self.backups.is_empty() || !self.previous.is_empty()
+    }
+
+    fn switch_to(&mut self, url: provider::PlaylistUrl, loaded: Loaded) {
+        // A playlist that lacked one clip can still supply later footage.
+        let previous = std::mem::replace(&mut self.url, url);
+        if self.raw.is_some() && previous != self.url {
+            self.previous.retain(|old| old != &self.url);
+            self.previous.push(previous);
+        }
+        self.commit(loaded);
+    }
+
     fn new(source: Broadcast) -> Self {
         Self {
             url: source.url,
@@ -599,7 +615,11 @@ impl Engine {
         let mut state = self.state.lock().unwrap();
         state.provisional = false;
         for source in choices {
-            if let Some(peer) = state.peers.iter_mut().find(|p| p.url == source.url) {
+            if let Some(peer) = state
+                .peers
+                .iter_mut()
+                .find(|p| p.url == source.url || p.previous.contains(&source.url))
+            {
                 for backup in source.backups {
                     if !peer.backups.contains(&backup) {
                         peer.backups.push_back(backup);
@@ -765,7 +785,7 @@ impl Engine {
         let playable = ranked.chain(late).find_map(|i| {
             let s = self.state.lock().unwrap();
             let view = s.peers[i].raw.clone().unwrap();
-            if !view.window.live && !s.peers[i].backups.is_empty() {
+            if !view.window.live && s.peers[i].has_mirrors() {
                 // One broadcast can have both ended and still-live mirrors.
                 finished = Some((i, view));
                 return None;
@@ -844,32 +864,49 @@ impl Engine {
         // All callers hold reload. Try each mirror once. Keep live copies
         // queued until selected so discovery can deduplicate them and a
         // later reload can retry a copy that hasn't caught up yet.
-        let (backups, cursor) = {
+        enum Mirror {
+            New(provider::Backup),
+            Known(provider::PlaylistUrl),
+        }
+        let (backups, previous, cursor) = {
             let s = self.state.lock().unwrap();
-            (s.peers[i].backups.clone(), s.cursor())
+            let peer = &s.peers[i];
+            (peer.backups.clone(), peer.previous.clone(), s.cursor())
         };
         let obsolete = |s: &State| match missing {
             Some(item) => s.passed(&item.name),
             None => s.cursor() != cursor,
         };
         let mut selected = None;
-        for backup in backups {
+        for mirror in backups
+            .into_iter()
+            .map(Mirror::New)
+            .chain(previous.into_iter().rev().map(Mirror::Known))
+        {
             // A late media request still needs its exact clip. The final
             // cursor check prevents it from redirecting future playback.
             if missing.is_none() && obsolete(&self.state.lock().unwrap()) {
                 return None;
             }
-            let resolved = self.buffer.loader.resolve(&backup).and_then(|url| {
+            let (backup, address) = match mirror {
+                Mirror::New(b) => {
+                    let url = self.buffer.loader.resolve(&b);
+                    (Some(b), url)
+                }
+                Mirror::Known(url) => (None, Some(url)),
+            };
+            let resolved = address.and_then(|url| {
                 let loaded = Loaded::load(self.buffer.loader.as_ref(), &url, i).ok()?;
                 Some((url, loaded))
             });
             let mut s = self.state.lock().unwrap();
-            if !check
+            if let Some(backup) = &backup
+                && !check
                 && resolved
                     .as_ref()
                     .is_none_or(|(_, loaded)| !loaded.view.window.live)
             {
-                s.peers[i].backups.retain(|b| b != &backup);
+                s.peers[i].backups.retain(|b| b != backup);
             }
             let Some((url, mut loaded)) = resolved else {
                 continue;
@@ -934,7 +971,9 @@ impl Engine {
         if stale || (missing.is_some() && !current) {
             // A finished or trailing copy can serve an exact match without
             // ending or rolling back the current live feed.
-            if !s.peers[i].backups.contains(&backup) {
+            if let Some(backup) = backup
+                && !s.peers[i].backups.contains(&backup)
+            {
                 s.peers[i].backups.push_front(backup);
             }
             let item = missing?;
@@ -955,7 +994,9 @@ impl Engine {
             drop(s);
             return Some((end.without_end().ok()?, result));
         }
-        s.peers[i].backups.retain(|b| b != &backup);
+        if let Some(backup) = backup {
+            s.peers[i].backups.retain(|b| b != &backup);
+        }
         // A mirror that rescued one clip may be missing its neighbor. Retain
         // the original URLs for matching clips until their normal expiry.
         if s.active == Some(i) {
@@ -967,8 +1008,7 @@ impl Engine {
             view.as_mut()?.refresh_links(&replacement, fallback_links);
         }
         s.splice = splice;
-        s.peers[i].commit(loaded);
-        s.peers[i].url = url;
+        s.peers[i].switch_to(url, loaded);
         Some((replacement, result))
     }
     pub fn playlist(self: &Arc<Self>) -> Result<String> {
@@ -1077,7 +1117,7 @@ impl Engine {
         };
         let (stalled, plan) = {
             let mut s = self.state.lock().unwrap();
-            let warning = (s.peers.len() > 1 || !s.peers[i].backups.is_empty())
+            let warning = (s.peers.len() > 1 || s.peers[i].has_mirrors())
                 && next.window.live
                 && s.peers[i].age() >= 1.5 * next.window.target;
             let mut cut = warning;

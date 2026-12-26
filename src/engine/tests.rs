@@ -140,8 +140,8 @@ fn player_loader_follows_the_source_through_renditions_and_refreshes() {
     assert_eq!(*player.0.lock().unwrap(), [true, false, true, false]);
 }
 
-fn playing_with(urls: &[&str]) -> (Arc<Feeds>, Arc<Engine>) {
-    let feeds = Arc::new(Feeds {
+fn test_feeds() -> Arc<Feeds> {
+    Arc::new(Feeds {
         edge: 100.into(),
         backup: 100.into(),
         reset_at: 0.into(),
@@ -153,7 +153,11 @@ fn playing_with(urls: &[&str]) -> (Arc<Feeds>, Arc<Engine>) {
         backup_pages: 0.into(),
         on_primary_playlist: Mutex::default(),
         on_backup_clip: Mutex::default(),
-    });
+    })
+}
+
+fn playing_with(urls: &[&str]) -> (Arc<Feeds>, Arc<Engine>) {
+    let feeds = test_feeds();
     let sources = urls.iter().map(|&url| Broadcast {
         name: url.into(),
         url: url.into(),
@@ -905,6 +909,49 @@ fn segment_head_can_check_a_mirror_without_starting_a_switch() {
         assert_eq!(s.peers[0].backups.len(), 1);
     }
     assert_eq!(head.len(), engine.segment(next).unwrap().len());
+}
+
+#[test]
+fn a_mirror_selected_at_startup_can_still_use_the_original_playlist() {
+    let feeds = test_feeds();
+    // The first visible playback position is 101, unavailable on A. B lacks 102.
+    feeds.edge.store(104, Ordering::Relaxed);
+    feeds.backup.store(104, Ordering::Relaxed);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[SECONDARY])], feeds);
+    let page = engine.playlist().unwrap();
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
+    let clips: Vec<_> = page.lines().filter(|l| l.ends_with(".ts")).collect();
+    for (name, seq) in clips[clips.len() - 3..].iter().zip([101, 102, 103]) {
+        let data = engine.segment(name).unwrap();
+        assert_eq!(timing::first_video(&data), Some(seq * TICKS));
+    }
+}
+
+#[test]
+fn a_mirror_can_return_to_the_original_playlist_for_future_clips() {
+    for stalled in [false, true] {
+        let (feeds, engine) = playing_with_mirror();
+        feeds.edge.store(101, Ordering::Relaxed);
+        feeds.backup.store(101, Ordering::Relaxed);
+        feeds.missing_clip.store(true, Ordering::Relaxed);
+        let play_edge = |engine: &Arc<Engine>| {
+            let page = engine.playlist().unwrap();
+            timing::first_video(&engine.segment(page.lines().last().unwrap()).unwrap())
+        };
+        assert_eq!(play_edge(&engine), Some(101 * TICKS));
+        assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), feeds.clone()).unwrap();
+        feeds.edge.store(102, Ordering::Relaxed);
+        if stalled {
+            late(&engine, 0.0);
+        } else {
+            feeds.backup.store(102, Ordering::Relaxed);
+        }
+        assert_eq!(play_edge(&engine), Some(102 * TICKS));
+        assert_eq!(engine.state.lock().unwrap().peers[0].url, PRIMARY);
+    }
 }
 
 #[test]

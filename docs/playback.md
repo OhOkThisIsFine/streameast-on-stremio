@@ -20,7 +20,7 @@ An aligned backup can replace a stalled segment. A failed segment stops triggeri
 
 If no alternate feed can take over, the helper can try another mirror of the same feed. It checks the next clip, or the first available one if the playlist has moved past the last clip played. A live mirror that falls behind can catch up on a later check.
 
-When switching mirrors, the helper keeps the previous links for matching clips as fallbacks until those clips expire. A finished recording or a mirror that has fallen behind can supply a matching clip while the player stays on the live feed.
+When switching mirrors, the helper keeps the previous links for matching clips until those clips expire. It can return to a previous playlist for new footage if the mirror stalls or a clip fails. A finished recording or a mirror that has fallen behind can supply a matching clip while the player stays on the live feed.
 
 When the current playlist ends, playback can continue on a live mirror that has newer footage and can serve the next clip. If a matching feed extends beyond the final clips, the helper lets the player finish those clips before switching. The next clip on a different feed must continue the playback clock.
 
