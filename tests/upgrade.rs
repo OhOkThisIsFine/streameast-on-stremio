@@ -35,10 +35,6 @@ struct Feed(PathBuf);
 impl Loader for Feed {
     fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
         if url == INDEX {
-            let expiry = self.0.join("expiry.m3u8");
-            if expiry.try_exists()? {
-                return Ok(fs::read(expiry)?);
-            }
             let edge: u64 = fs::read_to_string(self.0.join("edge"))?.parse()?;
             let mut playlist =
                 format!("#EXTM3U\n#EXT-X-TARGETDURATION:{SECONDS}\n#EXT-X-MEDIA-SEQUENCE:0\n");
@@ -174,23 +170,13 @@ fn main() -> Result<()> {
             }
         }
     };
-    // Keep one unsequenced URL so changing its duration retires no segments.
-    // One nanosecond is the smallest positive Duration. Only the media window
-    // shrinks, leaving the normal request and worker startup budgets intact.
-    let expiry = root.join("expiry.m3u8");
-    let window = |duration: &str| {
-        fs::write(
-            &expiry,
-            format!("#EXTM3U\n#EXT-X-TARGETDURATION:{SECONDS}\n#EXTINF:{duration},\n0.ts\n"),
-        )
-    };
-    window(&SECONDS.to_string())?;
     playlist()?;
     staging.select(&second)?;
-    playlist()?;
+    let window = playlist()?;
     assert_eq!(settled()?["liveUpdates"], 1);
-    window("0.000000001")?;
-    playlist()?;
+    // Leave the real window idle. Changing a clip's duration would retire
+    // its URL and keep the worker alive for outstanding requests.
+    thread::sleep(std::time::Duration::from_secs_f64(window.duration()));
     let start = Instant::now();
     loop {
         let report = diagnostics()?;
@@ -204,7 +190,6 @@ fn main() -> Result<()> {
         );
     }
     assert_eq!(catalog.lookups.load(Ordering::Relaxed), 1);
-    fs::remove_file(expiry)?;
     staging.select(&first)?;
 
     // Reopen the original playlist directly, without another Stremio lookup.

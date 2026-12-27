@@ -1929,6 +1929,8 @@ struct Sliding {
     numbered_primary: bool,
     numbered_backup: bool,
     clockless: bool,
+    expand: bool,
+    rotate: bool,
     reset: bool,
     ended: AtomicBool,
     fail: AtomicBool,
@@ -1964,8 +1966,14 @@ impl Loader for Sliding {
                 start * 4
             );
         }
-        for n in start..start + 3 {
-            page += &format!("#EXTINF:4,\nhttps://hs.embedse.com/shared/{n}.ts\n");
+        let count = if self.expand && start == 0 { 5 } else { 3 };
+        for n in start..start + count {
+            let host = if self.rotate && start == 2 && n == 2 {
+                "cdn"
+            } else {
+                "hs"
+            };
+            page += &format!("#EXTINF:4,\nhttps://{host}.embedse.com/shared/{n}.ts\n");
         }
         if main && self.ended.load(Ordering::Relaxed) {
             page += "#EXT-X-ENDLIST\n";
@@ -1991,6 +1999,32 @@ impl Sliding {
             .peers
             .push(Peer::new(broadcast(SECONDARY, &[])));
         e
+    }
+}
+
+#[test]
+fn dated_slides_keep_positions_when_hosts_change_or_history_grows() {
+    for (start, base) in [(2, 1), (0, 0)] {
+        let feeds = Arc::new(Sliding {
+            rotate: true,
+            expand: true,
+            ..Sliding::default()
+        });
+        feeds.a.store(1, Ordering::Relaxed);
+        let e = feeds.playing();
+        let old = e.state.lock().unwrap().view.clone().unwrap();
+        feeds.a.store(start, Ordering::Relaxed);
+        let page = e.playlist().unwrap();
+        let window = crate::timeline::parse(&page).unwrap().unwrap();
+        assert_eq!(window.segments[0].sequence, Some(base));
+        assert_eq!(window.segments[2 - base as usize].name, old.edge().name);
+        let edge = window.segments.last().unwrap();
+        assert_eq!(edge.sequence, Some(3));
+        assert_eq!(
+            timing::first_video(&e.segment(&edge.name).unwrap()),
+            Some(16 * timing::HZ)
+        );
+        assert_eq!(e.playlist().unwrap(), page);
     }
 }
 

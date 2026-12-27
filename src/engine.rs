@@ -89,18 +89,20 @@ impl Peer {
             if let (Some(a), Some(b)) = (old.edge().sequence, next.edge().sequence) {
                 return b < a || (reopening && a == b);
             }
-            let Some((_, overlap)) = next.placement_after(old) else {
+            let Some(placement) = next.placement_after(old) else {
                 return true;
             };
+            let overlap = placement.overlap;
+            let incoming = &next.window.segments[placement.skip..];
             let mixed = old.edge().sequence.is_some() != next.edge().sequence.is_some();
             if let Some((before, now)) = old.edge().clock.zip(next.edge().clock)
                 && old.edge().discontinuity == next.edge().discontinuity
             {
-                if mixed && overlap == 0 && !adjacent(old.edge(), &next.window.segments[0]) {
+                if mixed && overlap == 0 && !adjacent(old.edge(), &incoming[0]) {
                     return true;
                 }
                 return if Segment::same_clock(before, now) {
-                    reopening || overlap < next.window.segments.len()
+                    reopening || overlap < incoming.len()
                 } else {
                     now < before
                 };
@@ -111,9 +113,9 @@ impl Peer {
                 return true;
             }
             if reopening {
-                return !(1..next.window.segments.len()).contains(&overlap);
+                return !(1..incoming.len()).contains(&overlap);
             }
-            overlap == 0 && old.overlap(next) > 0
+            overlap == 0 && old.overlap(next, 0) > 0
         })
     }
 

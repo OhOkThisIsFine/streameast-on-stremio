@@ -6,7 +6,7 @@ The catalog combines games and sports from the [mirror directory](https://gostre
 
 On desktop, opening a live card starts a background lookup. Each desktop player lookup uses the same time budget as the Android player. Android waits for the first live playlist request and releases idle players when their media expires. For upcoming games, Android checks availability before offering the stream, releases the players and opens them again when playback starts.
 
-If the directory and home pages list no games and every sport page fails, the helper keeps the last successful schedule. A valid empty schedule can still clear the list.
+If the directory and home pages list no games and every sport page fails, the helper keeps the last successful schedule. Android can still show that schedule during a background refresh. On desktop the failed browse request returns an error, but saved links can still use the cached games. A valid empty schedule can clear the list.
 
 On all devices, a successful schedule refresh clears idle lookup results. Reopening a saved link for a listed game then uses the latest mirrors. Active games, previously advertised segments that have yet to expire and lookups in progress keep their players.
 
@@ -28,7 +28,7 @@ When switching mirrors, the helper keeps the previous links for matching clips u
 
 When a playlist omits sequence numbers, repeated uses of the same video URL get separate playback times. The helper matches the overlapping clips in order and advances the player's sequence as earlier clips leave the playlist. An overlap that only runs backwards signals an older playlist. If the playlist repeats exactly and provides no dates, the helper cannot tell a new loop from a stalled feed.
 
-Matching program dates and paths can identify the same clips after their signed links change. When one mirror supplies sequence numbers and another omits them, the helper needs program dates to establish continuity. It preserves the player's numbering across the switch.
+Matching program dates and paths can identify the same clips after their signed links or video hosts change. If a dated playlist adds older history, the helper leaves that history out of the player's next playlist. When one mirror supplies sequence numbers and another omits them, the helper needs program dates to establish continuity. It preserves the player's numbering across the switch.
 
 When the current playlist ends, playback can continue on a live mirror that has newer footage and can serve the next clip. If both playlists provide program dates on the same timeline, the next clip's start must match the previous clip's end. This match lets the helper keep the playback clock through an encoder reset even if the clips have no sequence numbers or overlap. If a matching feed extends beyond the final clips, the helper lets the player finish those clips before switching. The next clip on a different feed must continue the playback clock.
 
