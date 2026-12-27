@@ -4218,6 +4218,20 @@ fn skipping_a_short_clip_does_not_hide_its_reset() {
 }
 
 #[test]
+fn a_short_clip_cannot_start_after_its_measured_successor() {
+    // A 0.4 s discrepancy fits the preceding 4 s segment's rounding,
+    // but allowing it would put the short clip beyond its successor.
+    for middle in [44, 42] {
+        let raw = [0, middle, 42].map(|t| t * timing::HZ / 10);
+        check_spacing(raw, "0.2", |order| {
+            let first = order.into_iter().find(|&i| i != 0).unwrap();
+            let start = if first == 1 { middle } else { 40 };
+            [0, start, start + 2].map(|t| t * timing::HZ / 10)
+        });
+    }
+}
+
+#[test]
 fn a_retired_startup_anchor_leaves_room_for_the_next_clock() {
     let raw = [0, 4, 40].map(|t| t * timing::HZ / 10);
     check_spacing(raw, "4", |order| {

@@ -1274,6 +1274,13 @@ impl State {
         match (expected.zip(pts), estimate) {
             (Some((expected, raw)), estimate) => estimate
                 .and_then(|e| e.span.matching_shift(expected, raw, e.shift?, e.original))
+                .filter(|&shift| {
+                    // A rounded duration on one side must not move a short
+                    // clip onto or past a measured neighbour on the other.
+                    let offset = delta(raw + shift, expected);
+                    let (lower, upper) = self.measured_neighbors(expected);
+                    lower < offset && offset < upper
+                })
                 .unwrap_or_else(|| delta(expected, raw)),
             (None, Some(e)) => e.shift.unwrap_or_default(),
             (None, None) => self.shifts.get(name).copied().unwrap_or_default(),
