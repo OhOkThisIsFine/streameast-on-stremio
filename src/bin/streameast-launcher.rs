@@ -119,6 +119,46 @@ fn launch_gate(root: &Path) -> std::io::Result<File> {
 }
 
 #[cfg(windows)]
+fn owns_listener(port: u16) -> std::io::Result<bool> {
+    use std::mem::{offset_of, size_of};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR},
+        NetworkManagement::IpHelper::{
+            GetTcpTable2, MIB_TCP_STATE_LISTEN, MIB_TCPROW2, MIB_TCPTABLE2,
+        },
+    };
+
+    let mut bytes = size_of::<MIB_TCPTABLE2>() as u32;
+    loop {
+        let mut buffer =
+            vec![MIB_TCPTABLE2::default(); (bytes as usize).div_ceil(size_of::<MIB_TCPTABLE2>())];
+        let table = buffer.as_mut_ptr();
+        // SAFETY: the aligned allocation spans at least the requested byte count.
+        match unsafe { GetTcpTable2(table, &mut bytes, 0) } {
+            ERROR_INSUFFICIENT_BUFFER => continue,
+            NO_ERROR => {}
+            code => return Err(std::io::Error::from_raw_os_error(code as i32)),
+        }
+        let count = buffer[0].dwNumEntries as usize;
+        let capacity = (size_of_val(buffer.as_slice()) - offset_of!(MIB_TCPTABLE2, table))
+            / size_of::<MIB_TCPROW2>();
+        if count > capacity {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: on success the flexible table holds count initialized rows,
+        // bounded by the allocation above and read only while it lives.
+        let rows = unsafe {
+            std::slice::from_raw_parts((&raw const (*table).table).cast::<MIB_TCPROW2>(), count)
+        };
+        return Ok(rows.iter().any(|row| {
+            row.dwState == MIB_TCP_STATE_LISTEN as u32
+                && row.dwOwningPid == std::process::id()
+                && u16::from_be(row.dwLocalPort as u16) == port
+        }));
+    }
+}
+
+#[cfg(windows)]
 fn wait_for_tray_instance(
     root: &Path,
     owner: supervisor::Supervisor,
@@ -132,10 +172,20 @@ fn wait_for_tray_instance(
         // after shutdown. Never hold the gate while waiting for the player.
         let gate = launch_gate(root)?;
         let Some(process) = snapshot() else {
+            let port = owner.port();
             drop(owner);
-            // tiny_http wakes a detached accept thread on drop. Keep the gate
-            // until Windows closes all launcher handles at process exit.
-            std::mem::forget(gate);
+            // tiny_http wakes its detached accept thread on drop. Windows can
+            // close a leaked file lock before that thread's socket at exit.
+            // Probe under the gate, but never wait on another application's port.
+            while let Err(err) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                if err.kind() != std::io::ErrorKind::AddrInUse {
+                    return Err(err.into());
+                }
+                if !owns_listener(port)? {
+                    break;
+                }
+                std::thread::yield_now();
+            }
             return Ok(());
         };
         drop(gate);
@@ -271,12 +321,14 @@ fn shortcut_reopen_cannot_race_the_final_tray_snapshot() {
         let root = env::current_dir().unwrap();
         let owner = supervisor::Supervisor::bind(root.clone(), 0).unwrap();
         let port = owner.port();
+        assert!(owns_listener(port).unwrap());
         wait_for_tray_instance(&root, owner, || {
             println!("PORT {port}");
             std::io::stdin().read_exact(&mut [0]).unwrap();
             None
         })
         .unwrap();
+        assert!(!owns_listener(port).unwrap());
         return;
     }
     let root = env::temp_dir().join(format!("launcher-reopen-{:x}", rand::random::<u128>()));
@@ -303,6 +355,7 @@ fn shortcut_reopen_cannot_race_the_final_tray_snapshot() {
     drop(next);
     child.stdin.take().unwrap().write_all(&[1]).unwrap();
     let gate = launch_gate(&root).unwrap();
+    // Rebind before waiting for child exit, just as a concurrent shortcut does.
     let next = supervisor::Supervisor::bind(root.clone(), port).unwrap();
     assert!(child.wait().unwrap().success());
     drop(gate);

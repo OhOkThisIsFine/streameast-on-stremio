@@ -248,7 +248,7 @@ impl Supervisor {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     pub fn port(&self) -> u16 {
         self.server.server_addr().to_ip().unwrap().port()
     }

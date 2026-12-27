@@ -140,9 +140,8 @@ impl Remote {
                     id == 0 && result == OK && !version.is_empty(),
                     "Restore failed"
                 );
-                // Older workers can restore this snapshot but cannot answer
-                // HEAD without crediting playback. Keep this session here if
-                // the replacement does not support non-delivering reads.
+                // Check HEAD separately. Restoring a snapshot alone doesn't
+                // prove the new worker can answer without crediting playback.
                 send(&mut input, 0, SEGMENT_HEAD, &[])?;
                 let (id, result, _) = receive(&mut output)?;
                 ensure!(id == 0 && result == OK, "Missing segment HEAD support");

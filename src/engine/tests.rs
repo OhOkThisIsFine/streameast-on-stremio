@@ -3781,6 +3781,8 @@ fn checkpoint_before_playlist_retries_keeps_the_live_position() {
     let snapshot = engine.checkpoint().unwrap();
     let line = snapshot.iter().position(|b| *b == b'\n').unwrap();
     let mut header: Value = serde_json::from_slice(&snapshot[..line]).unwrap();
+    assert_eq!(header["schema"], 2);
+    header["schema"] = json!(1);
     // A 2.1.0 worker has no refresh diagnostics.
     let counters = header["state"]["counters"].as_object_mut().unwrap();
     assert!(counters.remove("refresh").is_some());
@@ -3790,6 +3792,34 @@ fn checkpoint_before_playlist_retries_keeps_the_live_position() {
     assert_eq!(restored.status()["playlistRetries"], 0);
     assert_eq!(restored.status()["lastSequence"], 100);
     assert_eq!(restored.status()["activeSource"], 1);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn checkpoint_rejects_repeated_legacy_clip_names() {
+    for raw in [false, true] {
+        let feeds = Arc::new(Sliding::default());
+        let engine = feeds.playing();
+        {
+            let mut s = engine.state.lock().unwrap();
+            let view = if raw {
+                s.peers[0].raw.as_mut()
+            } else {
+                s.view.as_mut()
+            }
+            .unwrap();
+            // Older workers used the URL alone to name unnumbered media.
+            let first = view.window.segments[0].name.clone();
+            let last = view.window.segments.last_mut().unwrap();
+            view.links.remove(&last.name);
+            view.body = view.body.replace(&last.name, &first);
+            last.name = first;
+        }
+        assert!(
+            Engine::restore(&engine.checkpoint().unwrap(), feeds).is_err(),
+            "raw={raw}"
+        );
+    }
 }
 
 #[cfg(feature = "desktop")]

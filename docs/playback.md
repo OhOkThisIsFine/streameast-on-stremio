@@ -58,7 +58,7 @@ The Windows installer stages a separate worker and private Node runtime for each
 
 Windows setup keeps older launchers until uninstall because copied or pinned shortcuts can still point to them. It cleans up unused worker directories separately.
 
-Since 2.1.0, the worker keeps the same local playback URL and transfers the feed, playlist, clocks and cached segments to a compatible replacement through private process pipes. If playback advances during transfer, it retries with fresh state. The current stream stays with its worker if the transfer fails or a rollback target cannot handle HTTP HEAD requests without advancing playback. The launcher itself updates on the next desktop start.
+Since 2.1.0, the worker keeps the same local playback URL and transfers the feed, playlist, clocks and cached segments to a compatible replacement through private process pipes. If playback advances during transfer, it retries with fresh state. The current stream stays with its worker if the transfer fails, an older playlist uses one local link for several playback positions, or a rollback target cannot preserve the playback state or handle HTTP HEAD requests without advancing playback. The launcher itself updates on the next desktop start.
 
 The helper waits for active playlist and media reads to finish before expiring playback. Each successful playlist response keeps the session available for another playlist window, even if the stream has stalled. If the player and the source have different windows, the longer one sets the session lifetime. A clip that expires during a download keeps its timestamp correction for that request. New requests for the expired clip fail.
 

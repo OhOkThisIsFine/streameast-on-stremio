@@ -395,19 +395,18 @@ impl View {
                 current = false;
                 continue;
             }
-            let same = old.name == s.name
+            // A date inferred from a nearby tag is absent from the local
+            // name. If it disappears, check the path before reusing that name.
+            let same = (old.name == s.name && old.clock.is_some() == s.clock.is_some())
                 || same_reload_clip(s, &self.links[&s.name], old, &prev.links[&old.name]);
+            if !same && (old.name == s.name || prev.upstream_base.is_some()) {
+                current = false;
+                continue;
+            }
             // The sequence retains its observed time even if a changed
             // media path prevents reuse of the player's existing link.
             s.clock = s.clock.or(old.clock);
-            if !same {
-                // A rebased overlap needs proven identity before reusing all its names.
-                if prev.upstream_base.is_some() {
-                    return false;
-                }
-                continue;
-            }
-            if old.name == s.name || prev.upstream_base.is_some() {
+            if !same || old.name == s.name || prev.upstream_base.is_some() {
                 continue;
             }
             self.body = self.body.replace(&s.name, &old.name);
@@ -576,10 +575,6 @@ impl View {
 
     fn stabilize_unnumbered(&mut self, prev: &View, placement: Placement) {
         let old = &prev.window.segments;
-        // Older checkpoints can have one local name for multiple positions.
-        if prev.links.len() != old.len() {
-            return;
-        }
         let count = placement.overlap;
         let overlap = &old[old.len() - count..];
         self.previous_dates.clear();
@@ -1157,6 +1152,26 @@ mod tests {
                 .rewritten(trimmed.rewrite(&next.body).unwrap())
                 .unwrap();
             assert_eq!(local.window.segments[0].clock, Some(5.0));
+        }
+    }
+
+    #[test]
+    fn an_inferred_date_change_cannot_alias_a_different_media_path() {
+        let old = view(
+            "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:100\n\
+            #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n#EXTINF:4,\n100.ts\n#EXTINF:4,\n101.ts\n",
+        );
+        for path in ["101.ts?new", "other.ts", "https://cdn.embedse.com/101.ts"] {
+            let mut next = view(&format!(
+                "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:101\n#EXTINF:4,\n{path}\n"
+            ));
+            assert_eq!(old.edge().name, next.edge().name);
+            let accepted = path == "101.ts?new";
+            assert_eq!(next.reload(&old), accepted);
+            assert_eq!(
+                next.contains_segment(old.edge(), Some(&old.links[&old.edge().name])),
+                accepted
+            );
         }
     }
 

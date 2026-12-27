@@ -5,7 +5,9 @@ use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use std::time::SystemTime;
 
-const SCHEMA: u32 = 1;
+// Older workers cannot preserve local numbering and the delivery clock
+// on rollback. Keep new sessions on their current worker in that case.
+const SCHEMA: u32 = 2;
 
 // Instant has no portable process representation. Wall time is only used in
 // transit so time spent copying the checkpoint still consumes playback runway.
@@ -162,7 +164,7 @@ impl Engine {
             .context("missing checkpoint header")?;
         let snapshot: Snapshot<State> = serde_json::from_slice(&data[..line])?;
         ensure!(
-            snapshot.schema == SCHEMA,
+            matches!(snapshot.schema, 1 | SCHEMA),
             "incompatible playback checkpoint"
         );
         let mut state = snapshot.state;
@@ -181,13 +183,16 @@ impl Engine {
             .iter()
             .chain(state.peers.iter().filter_map(|p| p.raw.as_ref()))
         {
+            // Older unnumbered playlists could share one link across
+            // multiple positions. The original worker can still serve them.
+            let mut names = HashSet::new();
             ensure!(
                 !view.window.segments.is_empty()
                     && view
                         .window
                         .segments
                         .iter()
-                        .all(|s| view.links.contains_key(&s.name)),
+                        .all(|s| names.insert(&s.name) && view.links.contains_key(&s.name)),
                 "invalid saved playlist"
             );
         }
