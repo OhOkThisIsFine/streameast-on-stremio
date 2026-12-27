@@ -594,13 +594,17 @@ impl State {
         self.view = Some(view);
         body
     }
-    fn replay_offset(&self, name: &str, data: &[u8]) -> i64 {
-        if let Some(&expected) = self.pending_pts.get(name)
-            && let Some(raw) = timing::first_video(data)
-        {
-            return delta(expected, raw);
+    // Capture the clock with the URL. The entry may expire while the
+    // accepted request is downloading, before the raw PTS is available.
+    fn replay(&self, name: &str) -> impl FnOnce(&Bytes) -> Bytes + use<> {
+        let expected = self.pending_pts.get(name).copied();
+        let shift = self.shifts.get(name).copied().unwrap_or_default();
+        move |bytes| {
+            let offset = expected
+                .and_then(|pts| timing::first_video(bytes).map(|raw| delta(pts, raw)))
+                .unwrap_or(shift);
+            shifted(bytes, offset).0
         }
-        self.shifts.get(name).copied().unwrap_or_default()
     }
 
     fn deliver(&mut self, item: &Segment, view: &View, clip: &Clip) -> Bytes {
@@ -820,8 +824,7 @@ impl Engine {
             .chain(release)
             .min()
     }
-    fn race(&self, indices: &[usize]) -> mpsc::Receiver<(usize, Result<Loaded>)> {
-        let (tx, rx) = mpsc::channel();
+    fn race(&self, indices: &[usize], tx: mpsc::Sender<(usize, Result<Loaded>)>) {
         let s = self.state.lock().unwrap();
         for &i in indices {
             let url = s.peers[i].url.clone();
@@ -831,7 +834,6 @@ impl Engine {
                 let _ = tx.send((i, Loaded::load(loader.as_ref(), &url, i)));
             });
         }
-        rx
     }
 
     fn try_start(&self, index: usize, view: View) -> Option<(usize, View, Clip)> {
@@ -858,7 +860,8 @@ impl Engine {
                 s.provisional || s.peers.len() > 1,
             )
         };
-        let probes = self.race(&indices);
+        let (tx, probes) = mpsc::channel();
+        self.race(&indices, tx);
         let record = |(i, result): (usize, Result<Loaded>)| {
             let loaded = result.ok()?;
             if live_only && !loaded.view.window.live {
@@ -1310,14 +1313,14 @@ impl Engine {
             let Some(item) = view.window.get(name).cloned() else {
                 if let Some((url, _)) = s.retired.get(name) {
                     let plan = s.link_plan(name, url, None, SOCKET_TIMEOUT / 2, SOCKET_TIMEOUT);
+                    let replay = s.replay(name);
                     drop(s);
                     let clip = match edited {
                         Some(clip) => clip,
                         None => plan.fetch(&self.buffer)?,
                     };
                     return Ok(if deliver {
-                        let shift = self.state.lock().unwrap().replay_offset(name, &clip.bytes);
-                        shifted(&clip.bytes, shift).0
+                        replay(&clip.bytes)
                     } else {
                         clip.bytes
                     });
@@ -1348,9 +1351,9 @@ impl Engine {
             || s.used.contains(name)
             || !s.view.as_ref().is_some_and(|v| v.links.contains_key(name))
         {
-            let offset = s.replay_offset(name, &clip.bytes);
+            let replay = s.replay(name);
             drop(s);
-            return Ok(shifted(&clip.bytes, offset).0);
+            return Ok(replay(&clip.bytes));
         }
         if let Some(span) = s.through_cursor(name) {
             // A reset can fall between two parallel requests. Check the later
@@ -1704,9 +1707,11 @@ impl Engine {
                 }
             }
         }
-        let (mut cached, probe): (Vec<_>, Vec<_>) =
+        let (cached, probe): (Vec<_>, Vec<_>) =
             order.iter().copied().partition(|i| ready.contains_key(i));
-        let mut rx = self.race(&probe);
+        let (tx, rx) = mpsc::channel();
+        self.race(&probe, tx.clone());
+        let mut refresh = (!cached.is_empty()).then_some(tx);
         // Only resolve standby mirrors once the ordinary candidates have
         // failed. They must pass the same cut and media checks as a primary.
         let mut mirrors = order.iter().flat_map(|&i| {
@@ -1716,14 +1721,13 @@ impl Engine {
         loop {
             let mut mirror = None;
             if ready.is_empty() {
+                // An expired cached URL needs a playlist refresh. Race it
+                // against probes already in flight instead of waiting on them.
+                if let Some(tx) = refresh.take() {
+                    self.race(&cached, tx);
+                }
                 if let Ok((i, result)) = rx.recv() {
                     ready.insert(i, Some(result));
-                } else if !cached.is_empty() {
-                    // A cached successor can have an expired media URL. Give
-                    // each skipped playlist its normal lookup before mirrors.
-                    rx = self.race(&cached);
-                    cached.clear();
-                    continue;
                 } else {
                     let Some((i, option)) = mirrors.next() else {
                         break;

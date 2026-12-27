@@ -449,8 +449,7 @@ impl Lookup {
         self.changed.notify_all();
         // A preview can expire before the last mirror finishes, after the
         // expiry thread has already gone back to sleep.
-        if app.lazy_live_sources
-            && s.requested
+        if s.requested
             && let Some(engine) = s.engine.clone()
         {
             drop(s);
@@ -576,8 +575,8 @@ impl App {
     }
 
     fn expire(&self, id: &str, engine: &Arc<Playback>) -> Option<Duration> {
-        let (next, migrated) = engine.expire();
-        if next.is_none() && (self.lazy_live_sources || migrated) {
+        let next = engine.expire();
+        if next.is_none() {
             let mut catalog = self.catalog.lock().unwrap();
             let generation = catalog.generation;
             // A live HTTP request holds a channel reference until it finishes.
@@ -784,8 +783,8 @@ impl App {
         // A concurrent card or stream lookup can hold the last extra Channel
         // reference when expiry runs. Retry after that reference is released.
         if path.starts_with("/live/")
-            || ((self.lazy_live_sources || self.installed.is_some())
-                && (path.starts_with("/meta/tv/") || path.starts_with("/stream/tv/")))
+            || path.starts_with("/meta/tv/")
+            || path.starts_with("/stream/tv/")
         {
             let _ = wake.try_send(());
         }

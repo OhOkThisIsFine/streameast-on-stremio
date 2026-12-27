@@ -393,20 +393,21 @@ fn lazy_catalog_refresh_releases_unplayed_sources_and_preserves_the_saved_url() 
 }
 
 #[test]
-fn lazy_expiry_releases_players_without_refresh_and_reopens_the_saved_url() {
-    for preview in [false, true] {
+fn expiry_releases_players_without_refresh_and_reopens_the_saved_url() {
+    for (lazy, preview) in [(false, false), (false, true), (true, false), (true, true)] {
         let fixture = Arc::new(Fixture::default());
         fixture.instant_expiry.store(true, Ordering::Relaxed);
-        let server = Server::with_source(0, fixture.clone(), fixture.clone())
-            .unwrap()
-            .with_lazy_live_sources();
-        let local = Local::serve(fixture, server);
-        let path = local.selection();
+        let mut server = Server::with_source(0, fixture.clone(), fixture.clone()).unwrap();
+        if lazy {
+            server = server.with_lazy_live_sources();
+        }
         let (started, seen) = mpsc::channel();
         let (finish, wait) = mpsc::channel();
         if preview {
-            *local.fixture.gate.lock().unwrap() = Some((started, wait));
+            *fixture.gate.lock().unwrap() = Some((started, wait));
         }
+        let local = Local::serve(fixture, server);
+        let path = local.selection();
         assert!(local.get(&path).status().is_success());
         if preview {
             seen.recv_timeout(SOCKET_TIMEOUT).unwrap();

@@ -194,12 +194,11 @@ impl Playback {
 
     // Keep the idle check and expiry atomic with request registration and
     // handoff. EXPIRE only prunes local state and returns the next deadline.
-    pub fn expire(&self) -> (Option<Duration>, bool) {
+    pub fn expire(&self) -> Option<Duration> {
         let mut current = self.current.lock().unwrap();
-        let migrated = matches!(&*current.engine, Backend::Child(_));
         if current.progress.requests != 0 {
             // The server wakes expiry again after each media request.
-            return (None, migrated);
+            return None;
         }
         let next = match &*current.engine {
             Backend::Local(e) => {
@@ -212,7 +211,7 @@ impl Playback {
             // An older snapshot must not reinstall a live session after expiry.
             current.progress.revision += 1;
         }
-        (next, migrated)
+        next
     }
 
     pub fn status(&self) -> Value {

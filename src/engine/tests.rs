@@ -29,6 +29,7 @@ struct Feeds {
     backup_clips: AtomicU64,
     backup_pages: AtomicU64,
     on_primary_playlist: Mutex<Option<PlaylistHook>>,
+    on_other_playlist: Mutex<Option<PlaylistHook>>,
     on_backup_clip: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl Loader for Feeds {
@@ -46,6 +47,10 @@ impl Loader for Feeds {
             if let Some(hook) = next {
                 hook()?;
             }
+        } else if url.ends_with("/c/list.m3u8")
+            && let Some(hook) = self.on_other_playlist.lock().unwrap().take()
+        {
+            hook()?;
         }
         if self.split_clips.load(Ordering::Relaxed)
             && url.ends_with(".ts")
@@ -153,6 +158,7 @@ fn test_feeds() -> Arc<Feeds> {
         backup_clips: 0.into(),
         backup_pages: 0.into(),
         on_primary_playlist: Mutex::default(),
+        on_other_playlist: Mutex::default(),
         on_backup_clip: Mutex::default(),
     })
 }
@@ -1352,6 +1358,33 @@ fn an_unplayed_successor_keeps_its_clock_when_retired() {
 }
 
 #[test]
+fn a_retired_read_keeps_its_clock_through_concurrent_pruning() {
+    for delivered in [false, true] {
+        let (feeds, e) = playing_with_verified_peer(101);
+        feeds.reset_at.store(101, Ordering::Relaxed);
+        feeds.fail.store(true, Ordering::Relaxed);
+        let page = e.playlist().unwrap();
+        let name = page.lines().last().unwrap();
+        if delivered {
+            e.segment(name).unwrap();
+        }
+        feeds.backup.store(116, Ordering::Relaxed);
+        e.playlist().unwrap();
+        e.buffer.retain(&[]);
+        let engine = e.clone();
+        let retired = name.to_owned();
+        *feeds.on_backup_clip.lock().unwrap() = Some(Box::new(move || {
+            let mut s = engine.state.lock().unwrap();
+            s.retired.get_mut(&retired).unwrap().1 = Instant::now();
+            s.prune();
+        }));
+        let bytes = e.segment(name).unwrap();
+        assert_eq!(timing::first_video(&bytes), Some(101 * TICKS));
+        assert!(e.segment(name).is_err());
+    }
+}
+
+#[test]
 fn a_slide_before_delivery_keeps_distinct_timestamps_across_the_boundary() {
     for (cut, edge) in [(true, 101), (true, 102), (false, 101), (false, 102)] {
         let (feeds, engine) = if cut {
@@ -2026,8 +2059,7 @@ fn a_real_end_is_preserved_when_an_exact_successor_is_unavailable() {
     }
 }
 
-#[test]
-fn a_cached_successor_with_an_expired_url_can_be_refreshed() {
+fn expired_successor() -> (Arc<Feeds>, Arc<Engine>) {
     let (feeds, e) = playing_with_verified_peer(101);
     {
         let mut s = e.state.lock().unwrap();
@@ -2037,11 +2069,37 @@ fn a_cached_successor_with_an_expired_url_can_be_refreshed() {
             "https://hs.embedse.com/offline/101.ts".into(),
         );
     }
+    (feeds, e)
+}
+
+#[test]
+fn a_cached_successor_with_an_expired_url_can_be_refreshed() {
+    let (feeds, e) = expired_successor();
     let reads = feeds.backup_pages.load(Ordering::Relaxed);
     feeds.ended.store(true, Ordering::Relaxed);
     let page = e.playlist().unwrap();
     assert!(!page.contains("#EXT-X-ENDLIST"));
     assert_eq!(feeds.backup_pages.load(Ordering::Relaxed), reads + 1);
+    assert_eq!(e.status()["seamlessSwitches"], 1);
+}
+
+#[test]
+fn refreshing_an_expired_successor_does_not_wait_for_an_unrelated_probe() {
+    let (feeds, e) = expired_successor();
+    let (release, waiting) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    *feeds.on_other_playlist.lock().unwrap() = Some(Box::new(move || {
+        done.send(waiting.recv_timeout(SOCKET_TIMEOUT))?;
+        bail!("unavailable")
+    }));
+    e.state.lock().unwrap().peers.push(Peer::new(broadcast(
+        "https://hs.embedse.com/c/list.m3u8",
+        &[],
+    )));
+    feeds.fail.store(true, Ordering::Relaxed);
+    e.playlist().unwrap();
+    let _ = release.send(());
+    assert!(result.recv_timeout(SOCKET_TIMEOUT).unwrap().is_ok());
     assert_eq!(e.status()["seamlessSwitches"], 1);
 }
 
