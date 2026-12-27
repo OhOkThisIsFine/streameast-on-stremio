@@ -3889,6 +3889,37 @@ fn a_pending_clip_can_use_the_next_correction_even_after_a_slide() {
 }
 
 #[test]
+fn a_measured_successor_settles_the_replacement_clock() {
+    let source = Arc::new(Relinked(
+        Mutex::new(
+            "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
+             #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:12Z\n#EXTINF:4,\n101.ts\n"
+                .into(),
+        ),
+        vec![
+            ("cdn.embedse.com/101.ts", 36 * timing::HZ / 10),
+            ("102.ts", 76 * timing::HZ / 10),
+            ("103.ts", 12 * timing::HZ),
+        ],
+    ));
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+    let first = engine.playlist().unwrap();
+    let mut original = first.lines().filter(|s| s.ends_with(".ts"));
+    engine.segment(original.next().unwrap()).unwrap();
+    let page = source.replace_middle(&engine, 100, 103, "");
+    let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+    assert_ne!(original.next().unwrap(), names[1]);
+    for (i, ticks) in [(1, 40), (2, 80), (3, 124)] {
+        let clip = engine.segment(names[i]).unwrap();
+        assert_eq!(
+            timing::first_video(&clip),
+            Some(ticks * timing::HZ / 10),
+            "{i}"
+        );
+    }
+}
+
+#[test]
 fn a_discontinuity_ends_the_previous_replacement_clock() {
     let (source, engine, page) = numbered_playlist(4 * timing::HZ);
     let first = page.lines().filter(|s| s.ends_with(".ts")).nth(1).unwrap();
@@ -4152,23 +4183,38 @@ fn a_new_link_for_the_last_sequence_preserves_the_decoder_clock() {
 
 #[test]
 fn a_discontinuity_survives_multiple_slides_before_the_next_read() {
+    // The second period's raw clock overlaps the first by three seconds.
     for cut in [1, 2] {
-        for order in THREE_GET_ORDERS {
-            for first in 0..=order.len() {
-                for second in first..=order.len() {
-                    check_discontinuity(cut, order, [first, second]);
-                }
+        check_discontinuity(
+            cut,
+            [0, if cut == 1 { 1 } else { 4 }, 5].map(|t| t * timing::HZ),
+            &THREE_GET_ORDERS,
+        );
+    }
+}
+
+#[test]
+fn a_new_period_keeps_measured_spacing_across_a_slide() {
+    let rounded = 44 * timing::HZ / 10;
+    check_discontinuity(1, [0, 0, rounded], &THREE_GET_ORDERS);
+    // Both pre-cut clips are still pending when the new period arrives.
+    check_discontinuity(2, [0, rounded, timing::HZ], &[[2, 0, 1], [2, 1, 0]]);
+}
+
+fn check_discontinuity(cut: usize, raw: [i64; 3], orders: &[[usize; 3]]) {
+    for &order in orders {
+        for first in 0..=order.len() {
+            for second in first..=order.len() {
+                check_cut(cut, raw, order, [first, second]);
             }
         }
     }
 }
 
-fn check_discontinuity(cut: usize, order: [usize; 3], slides: [usize; 2]) {
-    // The second period's raw clock overlaps the first by three seconds.
-    let raw = |i| (4 * i as i64 - if i >= cut { 3 } else { 0 }) * timing::HZ;
+fn check_cut(cut: usize, raw: [i64; 3], order: [usize; 3], slides: [usize; 2]) {
     let source = Arc::new(Relinked(
         Mutex::new(String::new()),
-        vec![("101.ts", raw(1)), ("102.ts", raw(2))],
+        vec![("101.ts", raw[1]), ("102.ts", raw[2])],
     ));
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
     #[cfg(feature = "desktop")]
@@ -4190,7 +4236,9 @@ fn check_discontinuity(cut: usize, order: [usize; 3], slides: [usize; 2]) {
     };
     let page = playlist(&engine, 0);
     let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
-    let origin = raw(order[0]) - order[0] as i64 * 4 * timing::HZ;
+    // The first response in each period establishes that encoder's shift.
+    let origin = raw[order[0]] - order[0] as i64 * 4 * timing::HZ;
+    let mut shifts = [None; 2];
     for (read, &i) in order.iter().chain(&order).enumerate() {
         for (slide, after) in slides.into_iter().enumerate() {
             if read == after {
@@ -4203,9 +4251,11 @@ fn check_discontinuity(cut: usize, order: [usize; 3], slides: [usize; 2]) {
             }
         }
         let clip = engine.segment(names[i]).unwrap();
+        let shift = *shifts[usize::from(i >= cut)]
+            .get_or_insert(origin + i as i64 * 4 * timing::HZ - raw[i]);
         assert_eq!(
             timing::first_video(&clip),
-            Some((origin + i as i64 * 4 * timing::HZ) & timing::MASK),
+            Some((raw[i] + shift) & timing::MASK),
             "cut={cut} {order:?} slides={slides:?} i={i} read={read}"
         );
     }
