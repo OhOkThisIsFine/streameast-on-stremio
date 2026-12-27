@@ -864,8 +864,12 @@ impl State {
             return;
         }
         let Some((time, shift)) = clock else {
-            for e in self.estimates.values_mut().filter(|e| e.period == period) {
-                e.waiting = false;
+            // A GET crossing a replacement settles its pending successors,
+            // not the earlier clips. Those can still measure each other.
+            for e in self.estimates.values_mut() {
+                if e.period == period && e.pending_replacement.is_some() {
+                    e.waiting = false;
+                }
             }
             return;
         };

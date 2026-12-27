@@ -3860,20 +3860,28 @@ fn check_startup(order: [usize; 3], slide: usize, first: u64) {
 }
 
 #[test]
-fn earlier_clips_keep_their_spacing_when_a_replacement_plays_first() {
+fn earlier_clips_keep_their_spacing_when_a_replacement_or_its_successor_plays_first() {
     for spacing in [44, 36] {
-        for order in [[2, 0, 1], [2, 1, 0]] {
-            for start in 100..=102 {
-                for slide in 0..=order.len() {
-                    check_startup_predecessors(spacing, order, start, slide);
+        for order in [[2, 0, 1], [2, 1, 0], [3, 0, 1], [3, 1, 0]] {
+            for first in 99..=101 {
+                for start in first + 1..=103 {
+                    for slide in 0..=order.len() {
+                        check_startup_predecessors(spacing, order, first, start, slide);
+                    }
                 }
             }
         }
     }
 }
 
-fn check_startup_predecessors(spacing: i64, order: [usize; 3], start: u64, slide: usize) {
-    let raw = [100, 100 + spacing, 280].map(|t| t * timing::HZ / 10);
+fn check_startup_predecessors(
+    spacing: i64,
+    order: [usize; 3],
+    first: u64,
+    start: u64,
+    slide: usize,
+) {
+    let raw = [100, 100 + spacing, 280, 320].map(|t| t * timing::HZ / 10);
     let source = Arc::new(Relinked(
         Mutex::new(
             "#EXT-X-MEDIA-SEQUENCE:99\n#EXTINF:4,\n99.ts\n#EXTINF:4,\n100.ts\n\
@@ -3884,24 +3892,34 @@ fn check_startup_predecessors(spacing: i64, order: [usize; 3], start: u64, slide
             ("99.ts", raw[0]),
             ("100.ts", raw[1]),
             ("cdn.embedse.com/101.ts", raw[2]),
+            ("102.ts", raw[3]),
         ],
     ));
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
     let original = engine.playlist().unwrap();
-    let page = source.replace_middle(&engine, 99, 102, "");
-    let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+    let page = source.replace_middle(&engine, first, 103, "");
+    let mut names: Vec<_> = original
+        .lines()
+        .filter(|s| s.ends_with(".ts"))
+        .take(2)
+        .collect();
+    names.extend(
+        page.lines()
+            .filter(|s| s.ends_with(".ts"))
+            .skip((101 - first) as usize),
+    );
     assert_ne!(original.lines().last().unwrap(), names[2]);
-    // The replacement anchors the window. The first response from the
-    // original encoder then measures the shift for both earlier clips.
-    let first = order[1];
-    let shift = raw[2] - (2 - first) as i64 * 4 * timing::HZ - raw[first];
-    let expected = [raw[0] + shift, raw[1] + shift, raw[2]];
+    // The replacement or its successor anchors the window. The first
+    // original response measures the shift for both earlier clips.
+    let [anchor, earlier, _] = order;
+    let shift = raw[anchor] - (anchor - earlier) as i64 * 4 * timing::HZ - raw[earlier];
+    let expected = [raw[0] + shift, raw[1] + shift, raw[2], raw[3]];
     let check = |engine: &Arc<Engine>, i: usize| {
         let clip = engine.segment(names[i]).unwrap();
         assert_eq!(
             timing::first_video(&clip),
             Some(expected[i]),
-            "{order:?} spacing={spacing} slide={slide} start={start} i={i}"
+            "{order:?} spacing={spacing} first={first} slide={slide} start={start} i={i}"
         );
     };
     source.check_across_slide(engine, order, slide, check, |source, engine| {
