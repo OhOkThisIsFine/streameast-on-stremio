@@ -243,6 +243,10 @@ struct State {
     // A GET can acquire new timing while the download is in flight.
     #[cfg_attr(feature = "desktop", serde(skip))]
     readers: HashMap<String, usize>,
+    // GET and HEAD retries share the lifetime of their advertised clip, not
+    // the lifetime of unrelated downloads. A restored worker has no readers.
+    #[cfg_attr(feature = "desktop", serde(skip))]
+    expiry: HashMap<String, Arc<AtomicBool>>,
     #[cfg_attr(feature = "desktop", serde(default))]
     fallback_links: HashMap<String, Vec<String>>,
     // Cache ownership only. Unlike mirrors, another feed must still match
@@ -313,8 +317,8 @@ struct Estimate {
 }
 
 impl Estimate {
-    // A replacement can be a single clip or the start of a new encoder run.
-    // Check both measured clocks before correcting the transport timestamps.
+    // A reset may be on either side of a delayed clip. Prefer the measured
+    // clock that best fits the expected position before adjusting timestamps.
     fn matching_shift(self, expected: i64, raw: i64) -> Option<i64> {
         let error = |shift| delta(expected, raw + shift).abs();
         let shift = self
@@ -346,10 +350,10 @@ struct Plan {
     timeout: Duration,
 }
 impl Plan {
-    fn fetch(&self, buffer: &Buffer, epoch: u64) -> Result<Clip> {
+    fn fetch(&self, buffer: &Buffer, expired: Option<&AtomicBool>) -> Result<Clip> {
         let started = Instant::now();
-        let mut result = buffer.fetch_at(
-            epoch,
+        let mut result = buffer.fetch_for(
+            expired,
             &self.url,
             self.backup.as_ref().map(|(url, t)| (url.as_str(), *t)),
             self.timeout,
@@ -361,7 +365,7 @@ impl Plan {
             if result.is_ok() || left.is_zero() {
                 break;
             }
-            result = buffer.fetch_at(epoch, other, None, left);
+            result = buffer.fetch_for(expired, other, None, left);
         }
         result
     }
@@ -628,6 +632,9 @@ impl State {
             }
             // Playlist polls can outlive a media URL's availability. A later
             // broadcast at this URL needs a fresh job. Readers keep their Arc.
+            if let Some(expired) = self.expiry.remove(name) {
+                expired.store(true, Ordering::Relaxed);
+            }
             buffer.evict(url);
             if !self.readers.contains_key(name) {
                 self.shifts.remove(name);
@@ -692,14 +699,20 @@ impl State {
         self.relinked.clear();
     }
 
-    fn estimate(&mut self, item: &Segment, shift: i64, unmeasured_relink: bool) {
+    fn estimate(
+        &mut self,
+        item: &Segment,
+        shift: i64,
+        original: Option<i64>,
+        unmeasured_relink: bool,
+    ) {
         if !self.relinked.contains(&item.name) && !self.shifts.contains_key(&item.name) {
             self.estimates.insert(
                 item.name.clone(),
                 Estimate {
                     period: item.discontinuity,
                     shift,
-                    original: self.before_relink,
+                    original,
                     unmeasured_relink,
                     duration: duration_ticks(item),
                 },
@@ -717,11 +730,17 @@ impl State {
     ) {
         for item in clips.take_while(|item| item.discontinuity == period) {
             unmeasured |= self.relinked.contains(&item.name);
-            self.estimate(item, self.shift, unmeasured);
+            self.estimate(item, self.shift, self.before_relink, unmeasured);
         }
     }
 
-    fn estimate_earlier(&mut self, clips: &[Segment], next: &Segment, mut shift: i64) {
+    fn estimate_earlier(
+        &mut self,
+        clips: &[Segment],
+        next: &Segment,
+        mut shift: i64,
+        prior: Option<i64>,
+    ) {
         // Walk backwards on the measured clock, returning to the original
         // encoder only on the far side of the replacement, not before it.
         let mut following = next;
@@ -734,7 +753,9 @@ impl State {
                 shift = self.before_relink.unwrap_or(shift);
                 unmeasured = true;
             }
-            self.estimate(earlier, shift, unmeasured);
+            // A reset with no discontinuity tag could be on either side
+            // of the skipped clip. Keep both measured clocks until its GET.
+            self.estimate(earlier, shift, self.before_relink.or(prior), unmeasured);
             following = earlier;
         }
     }
@@ -744,17 +765,18 @@ impl State {
         for offset in self.startup_offsets.values_mut() {
             *offset = (*offset - elapsed) & timing::MASK;
         }
-        // Until the first video arrives, either side of a slide can set
-        // the clock. Durations on a continuous feed are estimates only.
         let first = &view.window.segments[0];
-        if end > 0 && clips[end - 1].discontinuity == first.discontinuity {
+        // A slide can retire a whole period before any response arrives.
+        // Give each period its own candidates; resolve_startup keeps only
+        // the one containing the first measured timestamp.
+        for group in clips[..end].chunk_by(|a, b| a.discontinuity == b.discontinuity) {
             // Either side of a replacement may supply the first timestamp,
             // even after both links have left the window.
-            let unmeasured = self.unmeasured_relink(&clips[0], None)
-                || clips[..end].iter().any(|c| self.relinked.contains(&c.name));
+            let unmeasured = self.unmeasured_relink(&group[0], None)
+                || group.iter().any(|c| self.relinked.contains(&c.name));
             self.estimate_period(
-                std::iter::once(first).chain(clips[..end].iter().rev()),
-                first.discontinuity,
+                group.iter().chain(std::iter::once(first)),
+                group[0].discontinuity,
                 unmeasured,
             );
         }
@@ -896,6 +918,13 @@ impl State {
         body
     }
 
+    fn begin_read(&mut self, name: &str, deliver: bool) -> Arc<AtomicBool> {
+        if deliver {
+            *self.readers.entry(name.to_owned()).or_default() += 1;
+        }
+        self.expiry.entry(name.into()).or_default().clone()
+    }
+
     // A slide can assign the clock after a GET starts. Release it only after
     // the last reader has captured it, even when a download fails.
     fn finish_read(
@@ -1010,6 +1039,9 @@ impl State {
         {
             self.estimate_period(skipped.iter(), anchor.discontinuity, unmeasured);
         }
+        let earlier_shift = reference
+            .filter(|p| !self.awaiting_cut && p.discontinuity == item.discontinuity)
+            .map(|_| self.shift);
         if crosses_relink || exact.is_some() {
             self.before_relink.get_or_insert(self.shift);
         }
@@ -1058,7 +1090,7 @@ impl State {
         }
         // Capture the following clock while the skipped clips are still in
         // the playlist. Never borrow a correction across a cut or a new link.
-        self.estimate_earlier(skipped, item, shift);
+        self.estimate_earlier(skipped, item, shift, earlier_shift);
         self.next_pts = pts.map(|t| advance(t + shift, item));
         self.record_timing(&item.name, pts, shift);
         if let Some(last) = self.last_delivery
@@ -1704,7 +1736,7 @@ impl Engine {
             }
         }
         if let Some((item, plan)) = plan
-            && plan.fetch(&self.buffer, self.buffer.epoch()).is_err()
+            && plan.fetch(&self.buffer, None).is_err()
         {
             // A segment can be advertised before its media is available. Recheck
             // the remaining buffer after the failed read, including a retry budget.
@@ -1758,20 +1790,18 @@ impl Engine {
     }
 
     fn read_segment(self: &Arc<Self>, name: &str, deliver: bool) -> Result<Bytes> {
-        let (i, original, item, plan, edited, epoch) = {
+        let (i, original, item, plan, edited, expired) = {
             let mut s = self.state.lock().unwrap();
             s.prune(&self.buffer);
-            let epoch = self.buffer.epoch();
             let view = s.view.as_ref().context("no playlist")?;
             let edited = s.edits.get(name).cloned();
             let Some(item) = view.window.get(name).cloned() else {
                 if let Some((url, _)) = s.retired.get(name) {
                     let plan = s.link_plan(name, url, None, SOCKET_TIMEOUT / 2, SOCKET_TIMEOUT);
-                    if deliver {
-                        *s.readers.entry(name.to_owned()).or_default() += 1;
-                    }
+                    let expired = s.begin_read(name, deliver);
                     drop(s);
-                    let result = edited.map_or_else(|| plan.fetch(&self.buffer, epoch), Ok);
+                    let result =
+                        edited.map_or_else(|| plan.fetch(&self.buffer, Some(&expired)), Ok);
                     if !deliver {
                         return Ok(result?.bytes);
                     }
@@ -1794,13 +1824,11 @@ impl Engine {
             if s.peers.len() == 1 || s.peers[i].ended() || !live || s.last.is_empty() {
                 plan.timeout = SOCKET_TIMEOUT;
             }
-            if deliver {
-                *s.readers.entry(name.to_owned()).or_default() += 1;
-            }
-            (i, original, item, plan, edited, epoch)
+            let expired = s.begin_read(name, deliver);
+            (i, original, item, plan, edited, expired)
         };
         let result = edited
-            .map_or_else(|| plan.fetch(&self.buffer, epoch), Ok)
+            .map_or_else(|| plan.fetch(&self.buffer, Some(&expired)), Ok)
             .or_else(|err| {
                 self.recover_segment(i, &item, &original, plan.timeout, deliver)
                     .ok_or(err)

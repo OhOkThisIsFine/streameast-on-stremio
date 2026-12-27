@@ -150,7 +150,6 @@ impl Job {
 pub struct Buffer {
     pub loader: Arc<dyn Loader>,
     cache: Mutex<HashMap<String, Arc<Job>>>,
-    epoch: AtomicU64,
     pub transferred: Arc<AtomicU64>,
 }
 impl Buffer {
@@ -158,7 +157,6 @@ impl Buffer {
         Self {
             loader,
             cache: Mutex::default(),
-            epoch: AtomicU64::default(),
             transferred: Arc::default(),
         }
     }
@@ -169,12 +167,7 @@ impl Buffer {
             .retain(|url, _| keep.contains(&url.as_str()));
     }
     pub(crate) fn evict(&self, url: &str) {
-        let mut cache = self.cache.lock().unwrap();
-        self.epoch.fetch_add(1, Ordering::Relaxed);
-        cache.remove(url);
-    }
-    pub(crate) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Relaxed)
+        self.cache.lock().unwrap().remove(url);
     }
     #[cfg(feature = "desktop")]
     pub(crate) fn completed(&self) -> HashMap<String, Clip> {
@@ -201,11 +194,11 @@ impl Buffer {
         };
         self.cache.get_mut().unwrap().insert(url, Arc::new(job));
     }
-    fn get(&self, url: &str, epoch: u64) -> Arc<Job> {
+    fn get(&self, url: &str, expired: Option<&AtomicBool>) -> Arc<Job> {
         let mut jobs = self.cache.lock().unwrap();
         // A delayed retry may start after a URL expired. Finish the old
         // request privately without reading or repopulating the new cache.
-        let shared = epoch == self.epoch();
+        let shared = !expired.is_some_and(|e| e.load(Ordering::Relaxed));
         if shared
             && let Some(job) = jobs.get(url)
             && !matches!(job.slot.lock().unwrap().result, Some(None))
@@ -250,7 +243,7 @@ impl Buffer {
         job
     }
     pub fn prefetch(&self, url: &str) {
-        self.get(url, self.epoch());
+        self.get(url, None);
     }
     pub fn fetch(
         &self,
@@ -258,11 +251,11 @@ impl Buffer {
         backup: Option<(&str, Duration)>,
         timeout: Duration,
     ) -> Result<Clip> {
-        self.fetch_at(self.epoch(), url, backup, timeout)
+        self.fetch_for(None, url, backup, timeout)
     }
-    pub(crate) fn fetch_at(
+    pub(crate) fn fetch_for(
         &self,
-        epoch: u64,
+        expired: Option<&AtomicBool>,
         url: &str,
         backup: Option<(&str, Duration)>,
         timeout: Duration,
@@ -270,7 +263,7 @@ impl Buffer {
         let start = Instant::now();
         let remaining = || timeout.saturating_sub(start.elapsed());
         let (tx, rx) = mpsc::channel();
-        let first = self.get(url, epoch);
+        let first = self.get(url, expired);
         first.subscribe(&tx, false);
         let alt = backup.filter(|(other, _)| *other != url);
         let wait = alt
@@ -284,7 +277,7 @@ impl Buffer {
             self.forget(url, &first);
             bail!("segment unavailable")
         };
-        let second = self.get(other, epoch);
+        let second = self.get(other, expired);
         second.subscribe(&tx, true);
         let pending = if response.is_ok() { 1 } else { 2 };
         for _ in 0..pending {

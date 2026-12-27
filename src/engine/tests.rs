@@ -1398,7 +1398,8 @@ fn a_live_mirror_switch_keeps_usable_original_clip_links() {
         let page = engine.playlist().unwrap();
         let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
         let newest = names.next().unwrap();
-        let rescued = engine.segment(names.next().unwrap()).unwrap();
+        let older = names.next().unwrap();
+        let rescued = engine.segment(older).unwrap();
         assert_eq!(timing::first_video(&rescued), Some(101 * TICKS));
         engine.playlist().unwrap();
         #[cfg(feature = "desktop")]
@@ -1409,9 +1410,9 @@ fn a_live_mirror_switch_keeps_usable_original_clip_links() {
         engine.playlist().unwrap();
         engine.buffer.retain(&[]);
         let original_url = engine.state.lock().unwrap().fallback_links[newest][0].clone();
-        let expire = {
+        let expire = |clip: &str| {
             let reader = engine.clone();
-            let name = newest.to_owned();
+            let name = clip.to_owned();
             move || {
                 let mut s = reader.state.lock().unwrap();
                 s.retired.get_mut(&name).unwrap().1 = Instant::now();
@@ -1422,11 +1423,19 @@ fn a_live_mirror_switch_keeps_usable_original_clip_links() {
         let read = || engine.segment(newest).unwrap();
         let rescued = if expire_during_read {
             // The failed mirror releases the original download only after expiry.
-            *feeds.on_backup_clip.lock().unwrap() = Some(Box::new(expire));
+            *feeds.on_backup_clip.lock().unwrap() = Some(Box::new(expire(newest)));
             read()
         } else {
+            // An older clip expires while the mirror is failing. The
+            // already downloaded original is still valid for this request.
+            let cached = engine
+                .buffer
+                .fetch(&original_url, None, SOCKET_TIMEOUT)
+                .unwrap();
+            *feeds.on_backup_clip.lock().unwrap() = Some(Box::new(expire(older)));
             let bytes = read();
-            expire();
+            assert_eq!(bytes.as_ptr(), cached.bytes.as_ptr());
+            expire(newest)();
             bytes
         };
         assert_eq!(timing::first_video(&rescued), Some(102 * TICKS));
@@ -3783,23 +3792,48 @@ fn check_startup(order: [usize; 3], slide: usize, first: u64) {
 
 #[test]
 fn a_late_clip_keeps_its_clock_before_a_discontinuity() {
-    let rounded = 4 * timing::HZ + timing::HZ / 25;
-    for order in [[2, 1], [1, 2]] {
-        let source = Arc::new(Relinked(
-            Mutex::new(
-                "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
-                #EXTINF:4,\n101.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:4,\n102.ts\n"
-                    .into(),
-            ),
-            vec![("101.ts", rounded), ("102.ts", timing::HZ)],
-        ));
-        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source);
-        let page = engine.playlist().unwrap();
-        let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
-        for i in [0, order[0], order[1], 1] {
-            let clip = engine.segment(names[i]).unwrap();
-            if i == 1 {
-                assert_eq!(timing::first_video(&clip), Some(rounded), "{order:?}");
+    let frame = timing::HZ / 25;
+    let duration = 4 * timing::HZ;
+    // With an explicit cut, the earlier period can retire before any GET.
+    // Without a cut, either side of the skipped clip can contain the reset.
+    // If 101 itself reveals the reset, the only anchor is the end of 100.
+    // Otherwise 102 supplies a measured shift for the new encoder.
+    for (cut, slide, raw_second, in_order, late) in [
+        (true, false, duration + frame, frame, frame),
+        (true, true, duration + 10 * frame, 10 * frame, 10 * frame),
+        (false, false, duration + frame, frame, frame),
+        (false, false, 2 * duration + frame, 0, frame),
+    ] {
+        let tag = if cut { "#EXT-X-DISCONTINUITY\n" } else { "" };
+        let page = format!(
+            "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
+             #EXTINF:4,\n101.ts\n{tag}#EXTINF:4,\n102.ts\n"
+        );
+        let raw_third = if cut { timing::HZ } else { 3 * duration };
+        for (order, offset) in [([2, 1], late), ([1, 2], in_order)] {
+            let source = Arc::new(Relinked(
+                Mutex::new(page.clone()),
+                vec![("101.ts", raw_second), ("102.ts", raw_third)],
+            ));
+            let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+            let first = engine.playlist().unwrap();
+            let names: Vec<_> = first.lines().filter(|s| s.ends_with(".ts")).collect();
+            if slide {
+                *source.0.lock().unwrap() =
+                    "#EXT-X-MEDIA-SEQUENCE:102\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n\
+                    #EXTINF:4,\n102.ts\n#EXTINF:4,\n103.ts\n#EXTINF:4,\n104.ts\n"
+                        .into();
+                engine.playlist().unwrap();
+            }
+            for i in [0, order[0], order[1], 1] {
+                let clip = engine.segment(names[i]).unwrap();
+                if i == 1 {
+                    assert_eq!(
+                        timing::first_video(&clip),
+                        Some(duration + offset),
+                        "{order:?}, slide={slide}, cut={cut}, raw={raw_second}"
+                    );
+                }
             }
         }
     }
