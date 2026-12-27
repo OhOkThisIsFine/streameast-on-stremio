@@ -15,7 +15,7 @@ use crate::{
     splice,
     timeline::{Segment, Window},
     timing,
-    view::{Loaded, View, interval, remember_link},
+    view::{Loaded, View, adjacent, interval, remember_link},
 };
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -83,40 +83,8 @@ impl Peer {
         self.raw.as_ref().is_some_and(|view| !view.window.live)
     }
 
-    fn regresses(&self, next: &View) -> bool {
-        self.raw.as_ref().is_some_and(|old| {
-            let reopening = !old.window.live && next.window.live;
-            if let (Some(a), Some(b)) = (old.edge().sequence, next.edge().sequence) {
-                return b < a || (reopening && a == b);
-            }
-            let Some(placement) = next.placement_after(old) else {
-                return true;
-            };
-            let overlap = placement.overlap;
-            let incoming = &next.window.segments[placement.skip..];
-            let mixed = old.edge().sequence.is_some() != next.edge().sequence.is_some();
-            if let Some((before, now)) = old.edge().clock.zip(next.edge().clock)
-                && old.edge().discontinuity == next.edge().discontinuity
-            {
-                if mixed && overlap == 0 && !adjacent(old.edge(), &incoming[0]) {
-                    return true;
-                }
-                return if Segment::same_clock(before, now) {
-                    reopening || overlap < incoming.len()
-                } else {
-                    now < before
-                };
-            }
-            // A change of numbering needs dated evidence. With neither dates
-            // nor numbers, an overlap only in reverse indicates a stale page.
-            if mixed {
-                return true;
-            }
-            if reopening {
-                return !(1..incoming.len()).contains(&overlap);
-            }
-            overlap == 0 && old.overlap(next, 0) > 0
-        })
+    fn prepare(&self, next: &mut View) -> bool {
+        self.raw.as_ref().is_none_or(|old| next.stabilize(old))
     }
 
     fn has_mirrors(&self) -> bool {
@@ -162,11 +130,12 @@ impl Peer {
         }
     }
 
-    fn update(&mut self, mut loaded: Loaded) {
-        if let Some(old) = &self.raw {
-            loaded.view.stabilize(old);
+    fn update(&mut self, mut loaded: Loaded) -> bool {
+        if !self.prepare(&mut loaded.view) {
+            return false;
         }
         self.commit(loaded);
+        true
     }
     fn commit(&mut self, loaded: Loaded) {
         if let Some(old) = &self.raw
@@ -353,8 +322,7 @@ impl State {
         let peer = &mut self.peers[i];
         if let Ok(loaded) = result {
             self.counters.standby += loaded.bytes;
-            if !peer.regresses(&loaded.view) {
-                peer.update(loaded);
+            if peer.update(loaded) {
                 return true;
             }
             self.counters.rollbacks += 1;
@@ -947,7 +915,8 @@ impl Engine {
             }
             let mut s = self.state.lock().unwrap();
             s.counters.startup += loaded.bytes;
-            s.peers[i].update(loaded);
+            // Until startup succeeds, nothing has been published to match.
+            s.peers[i].commit(loaded);
             Some(i)
         };
         let mut ready = Vec::new();
@@ -1086,7 +1055,7 @@ impl Engine {
                 continue;
             };
             let mut s = self.state.lock().unwrap();
-            let behind = s.active == Some(i) && s.peers[i].regresses(&loaded.view);
+            let behind = s.active == Some(i) && !s.peers[i].prepare(&mut loaded.view);
             if behind && !check {
                 s.counters.rollbacks += 1;
                 if missing.is_none() {
@@ -1111,8 +1080,6 @@ impl Engine {
                         continue;
                     };
                     loaded.view = rescue;
-                } else {
-                    loaded.view.stabilize(old);
                 }
             }
             let mut splice = s.splice.clone();
@@ -1243,7 +1210,7 @@ impl Engine {
         let updated = match self.refresh_playlist(i, &previous) {
             Ok((mut loaded, retried)) => {
                 let mut s = self.state.lock().unwrap();
-                let regressed = s.peers[i].regresses(&loaded.view);
+                let regressed = !s.peers[i].prepare(&mut loaded.view);
                 let next = if regressed {
                     s.counters.rollbacks += 1;
                     let raw = s.peers[i].raw.clone().unwrap();
@@ -1253,9 +1220,6 @@ impl Engine {
                         s.local_view(raw)
                     }
                 } else {
-                    if let Some(old) = &s.peers[i].raw {
-                        loaded.view.stabilize(old);
-                    }
                     s.local_view(loaded.view.clone())
                 };
                 if next.is_err() {
@@ -1848,12 +1812,11 @@ impl Engine {
                     let mut candidate;
                     let p = if let Some((_, _, loaded)) = &mirror {
                         s.counters.standby += loaded.bytes;
-                        if s.peers[j].regresses(&loaded.view) {
+                        candidate = s.peers[j].clone();
+                        if !candidate.update(loaded.clone()) {
                             s.counters.rollbacks += 1;
                             continue;
                         }
-                        candidate = s.peers[j].clone();
-                        candidate.update(loaded.clone());
                         &candidate
                     } else {
                         &s.peers[j]
@@ -2048,20 +2011,6 @@ impl Engine {
             }
         }
         bail!("no advancing source")
-    }
-}
-
-fn adjacent(last: &Segment, next: &Segment) -> bool {
-    match (last.sequence, next.sequence) {
-        (Some(a), Some(b)) => a.checked_add(1) == Some(b),
-        // Never bridge an undated gap just because local numbering advanced.
-        _ => {
-            last.discontinuity == next.discontinuity
-                && last
-                    .clock
-                    .zip(next.clock)
-                    .is_some_and(|(start, end)| Segment::same_clock(start + last.duration, end))
-        }
     }
 }
 

@@ -2242,11 +2242,60 @@ fn mixed_numbering_cannot_wrap_the_player_sequence() {
     }
     let mut peer = Peer::new(broadcast(PRIMARY, &[]));
     peer.update(old);
-    let frozen = Loaded::load(&feeds, &SECONDARY.into(), 0).unwrap();
-    assert!(!peer.regresses(&frozen.view));
+    let mut frozen = Loaded::load(&feeds, &SECONDARY.into(), 0).unwrap();
+    assert!(peer.prepare(&mut frozen.view));
     feeds.b.store(1, Ordering::Relaxed);
-    let next = Loaded::load(&feeds, &SECONDARY.into(), 0).unwrap();
-    assert!(peer.regresses(&next.view));
+    let mut next = Loaded::load(&feeds, &SECONDARY.into(), 0).unwrap();
+    assert!(!peer.prepare(&mut next.view));
+}
+
+#[test]
+fn a_dated_final_page_can_change_paths_without_adding_footage() {
+    struct Final(AtomicBool);
+    impl Loader for Final {
+        fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+            if url != PRIMARY {
+                return Ok(packet(0));
+            }
+            let (path, end) = if self.0.load(Ordering::Relaxed) {
+                ("vod/", "#EXT-X-ENDLIST\n")
+            } else {
+                ("", "")
+            };
+            Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n#EXTINF:4,\n{path}a.ts\n#EXTINF:4,\n{path}b.ts\n{end}").into_bytes())
+        }
+    }
+    let source = Arc::new(Final(AtomicBool::new(false)));
+    let e = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+    let live = e.playlist().unwrap();
+    e.segment(live.lines().last().unwrap()).unwrap();
+    source.0.store(true, Ordering::Relaxed);
+    let end = e.playlist().unwrap();
+    assert_eq!(end, live + "#EXT-X-ENDLIST\n");
+    assert_eq!(e.playlist().unwrap(), end);
+}
+
+#[test]
+fn undated_windows_recognize_history_contained_between_the_edges() {
+    let feeds = Arc::new(Sliding {
+        clockless: true,
+        expand: true,
+        ..Sliding::default()
+    });
+    let e = feeds.playing();
+    let old = e.playlist().unwrap();
+    feeds.a.store(1, Ordering::Relaxed);
+    assert_eq!(e.playlist().unwrap(), old);
+    let shorter = feeds.playing();
+    let last = shorter.state.lock().unwrap().last.clone();
+    feeds.a.store(0, Ordering::Relaxed);
+    assert_eq!(e.playlist().unwrap(), old);
+    let wider = shorter.playlist().unwrap();
+    let window = crate::timeline::parse(&wider).unwrap().unwrap();
+    assert_eq!(window.segments.len(), 4);
+    assert_eq!(window.segments[2].name, last);
+    assert_eq!(window.segments[3].sequence, Some(3));
+    assert_eq!(shorter.playlist().unwrap(), wider);
 }
 
 #[test]

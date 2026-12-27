@@ -27,10 +27,10 @@ pub(crate) struct View {
     pub held_back: f64,
 }
 
-pub(crate) struct Placement {
+struct Placement {
     base: u64,
-    pub overlap: usize,
-    pub skip: usize,
+    overlap: usize,
+    skip: usize,
     suffix: Option<String>,
 }
 #[derive(Clone)]
@@ -205,11 +205,47 @@ impl View {
             }
         }
     }
-    pub fn stabilize(&mut self, prev: &View) {
-        if self.edge().sequence.is_none() || prev.edge().sequence.is_none() {
-            self.stabilize_unnumbered(prev);
-            return;
+    // Check progression and apply exactly the placement that was checked.
+    // A stale numbered mirror can still supply an individual matching clip.
+    pub fn stabilize(&mut self, prev: &View) -> bool {
+        let reopening = !prev.window.live && self.window.live;
+        if let (Some(a), Some(b)) = (prev.edge().sequence, self.edge().sequence) {
+            self.stabilize_numbered(prev);
+            return b > a || (b == a && !reopening);
         }
+        let Some(placement) = self.placement_after(prev) else {
+            return false;
+        };
+        let overlap = placement.overlap;
+        let incoming = &self.window.segments[placement.skip..];
+        let mixed = prev.edge().sequence.is_some() != self.edge().sequence.is_some();
+        let current = if let Some((before, now)) = prev.edge().clock.zip(self.edge().clock)
+            && prev.edge().discontinuity == self.edge().discontinuity
+        {
+            if mixed && overlap == 0 && !adjacent(prev.edge(), &incoming[0]) {
+                return false;
+            }
+            if Segment::same_clock(before, now) {
+                !reopening && overlap == incoming.len()
+            } else {
+                now > before
+            }
+        } else if mixed {
+            // A change of numbering needs dated evidence.
+            false
+        } else if reopening {
+            (1..incoming.len()).contains(&overlap)
+        } else {
+            // An overlap only in reverse indicates a stale page.
+            overlap != 0 || prev.overlap(self, 0) == 0
+        };
+        if current {
+            self.stabilize_unnumbered(prev, placement);
+        }
+        current
+    }
+
+    fn stabilize_numbered(&mut self, prev: &View) {
         // Signed URLs and the position of program-date tags can both change on a slide.
         for s in &mut self.window.segments {
             let Some(old) = prev
@@ -270,7 +306,7 @@ impl View {
         Some(rescue)
     }
 
-    pub fn overlap(&self, prev: &View, skip: usize) -> usize {
+    fn overlap(&self, prev: &View, skip: usize) -> usize {
         let old = &prev.window.segments;
         let clips = &self.window.segments[skip..];
         // Match the longest surviving suffix in order. An individual URL may
@@ -286,21 +322,40 @@ impl View {
             .unwrap_or(0)
     }
 
+    // A narrower page can be completely inside the other, touching
+    // neither end. Match the whole run, never just an isolated URL.
+    fn offset_of(&self, other: &View) -> Option<usize> {
+        let clips = &other.window.segments;
+        self.window.segments.windows(clips.len()).position(|span| {
+            span.iter()
+                .zip(clips)
+                .all(|(a, b)| self.matches_clip(a, other, b))
+        })
+    }
+
     // Check the whole range before accepting the first inferred number.
-    pub fn placement_after(&self, prev: &View) -> Option<Placement> {
+    fn placement_after(&self, prev: &View) -> Option<Placement> {
         let clips = &self.window.segments;
+        let old = &prev.window.segments;
         // A wider refresh can prepend history before our first number.
         // Keep the old positions and only extend the live end.
-        let first = &prev.window.segments[0];
-        let mut skip = if first.clock.is_some() {
-            clips
+        let mut skip = self.offset_of(prev).unwrap_or(0);
+        let mut overlap = self.overlap(prev, skip);
+        if overlap == 0 && prev.offset_of(self).is_some() {
+            return None;
+        }
+        // A final recording can move to a different directory. Accept the
+        // ending only if its entire dated tail matches the existing timeline.
+        if overlap == 0
+            && !self.window.live
+            && clips.len() <= old.len()
+            && clips
                 .iter()
-                .position(|clip| clip.same_timing(first))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let overlap = self.overlap(prev, skip);
+                .zip(&old[old.len() - clips.len()..])
+                .all(|(a, b)| a.clock.is_some() && a.same_timing(b))
+        {
+            overlap = clips.len();
+        }
         if overlap == 0
             && let Some(clock) = prev.edge().clock
         {
@@ -345,15 +400,12 @@ impl View {
         })
     }
 
-    fn stabilize_unnumbered(&mut self, prev: &View) {
+    fn stabilize_unnumbered(&mut self, prev: &View, placement: Placement) {
         let old = &prev.window.segments;
         // Older checkpoints can have one local name for multiple positions.
         if prev.links.len() != old.len() {
             return;
         }
-        let Some(placement) = self.placement_after(prev) else {
-            return;
-        };
         let count = placement.overlap;
         if let Some(body) = placement.suffix {
             self.body = body;
@@ -434,6 +486,20 @@ impl View {
             first.name = name;
         }
         Ok(result)
+    }
+}
+
+pub(crate) fn adjacent(last: &Segment, next: &Segment) -> bool {
+    match (last.sequence, next.sequence) {
+        (Some(a), Some(b)) => a.checked_add(1) == Some(b),
+        // Never bridge an undated gap just because local numbering advanced.
+        _ => {
+            last.discontinuity == next.discontinuity
+                && last
+                    .clock
+                    .zip(next.clock)
+                    .is_some_and(|(start, end)| Segment::same_clock(start + last.duration, end))
+        }
     }
 }
 
@@ -534,7 +600,10 @@ mod tests {
         let mut reset = view(
             "#EXTM3U\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n#EXTINF:4,\nd.ts\n",
         );
-        reset.stabilize(&next);
+        // An unrelated clock reset cannot by itself reopen a finished
+        // recording. The same reset is valid during live playback.
+        assert!(!reset.stabilize(&next));
+        assert!(reset.stabilize(&next.without_end().unwrap()));
         assert_eq!(reset.inferred_base, 3);
         assert_eq!(reset.edge().clock, Some(0.0));
         assert_eq!(reset.edge().discontinuity, 1);

@@ -26,7 +26,7 @@ The helper can switch immediately to a verified backup. If the cached clip URL f
 
 When switching mirrors, the helper keeps the previous links for matching clips until those clips expire. It can return to a previous playlist for new footage if the mirror stalls or a clip fails. A finished recording or a mirror that has fallen behind can supply a matching clip while the player stays on the live feed. For dated clips without sequence numbers, a trailing mirror must have a single match for the path, time, duration and discontinuity count.
 
-When a playlist omits sequence numbers, repeated uses of the same video URL get separate playback times. The helper matches the overlapping clips in order and advances the player's sequence as earlier clips leave the playlist. An overlap that only runs backwards signals an older playlist. If the playlist repeats exactly and provides no dates, the helper cannot tell a new loop from a stalled feed.
+When a playlist omits sequence numbers, repeated uses of the same video URL get separate playback times. The helper matches the overlapping clips in order, including when one playlist fits entirely inside the other. An overlap that only runs backwards signals an older playlist. Without dates or sequence numbers, a repeated run of identical clips can be indistinguishable from old footage.
 
 Matching program dates and paths can identify the same clips after their signed links or video hosts change. If a dated playlist adds older history, the helper leaves that history out of the player's next playlist. When one mirror supplies sequence numbers and another omits them, the helper needs program dates to establish continuity. It preserves the player's numbering across the switch.
 
