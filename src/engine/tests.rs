@@ -2135,6 +2135,7 @@ struct Sliding {
     b: AtomicU64,
     numbered_primary: bool,
     numbered_backup: bool,
+    sequence_origin: Option<u64>,
     clockless: bool,
     backup_clockless: Option<bool>,
     lose_dates_at: Option<u64>,
@@ -2167,13 +2168,16 @@ impl Loader for Sliding {
             return Ok(packet(ticks * 4 * timing::HZ));
         }
         let main = url == PRIMARY;
-        if main && self.fail.load(Ordering::Relaxed) {
+        if (main || url.contains("/offline/")) && self.fail.load(Ordering::Relaxed) {
             bail!("offline")
         }
         let start = if main { &self.a } else { &self.b }.load(Ordering::Relaxed);
         let mut page = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:4\n");
         if (main && self.numbered_primary) || (!main && self.numbered_backup) {
-            page += &format!("#EXT-X-MEDIA-SEQUENCE:{}\n", 100 + start);
+            page += &format!(
+                "#EXT-X-MEDIA-SEQUENCE:{}\n",
+                self.sequence_origin.unwrap_or(100) + start
+            );
         }
         if self.break_at.is_some_and(|n| n < start) {
             page += "#EXT-X-DISCONTINUITY-SEQUENCE:1\n";
@@ -2454,6 +2458,46 @@ fn a_numbered_mirror_can_refresh_a_signed_link_across_a_date_tag_change() {
         assert!(
             engine.state.lock().unwrap().view.as_ref().unwrap().links[name].ends_with("?sig=fresh")
         );
+    }
+}
+
+#[test]
+fn standby_mirrors_establish_their_own_sequence_after_numbering_changes() {
+    for (origin, dated) in [(10, true), (200, false)] {
+        let feeds = Arc::new(Sliding {
+            numbered_backup: true,
+            sequence_origin: Some(origin),
+            backup_clockless: Some(!dated),
+            b: 3.into(),
+            ..Sliding::default()
+        });
+        let engine = feeds.playing();
+        let url = "https://hs.embedse.com/offline/list.m3u8";
+        let mut standby = Peer::new(broadcast(url, &[SECONDARY]));
+        // The standby reached the same footage before its URL went offline.
+        for numbered_backup in [false, true] {
+            let prior = Sliding {
+                numbered_backup,
+                ..Sliding::default()
+            };
+            assert!(standby.update(Loaded::load(&prior, &standby.url, 1).unwrap()));
+        }
+        feeds.fail.store(true, Ordering::Relaxed);
+        let old = {
+            let mut state = engine.state.lock().unwrap();
+            state.peers.push(standby);
+            state.view.clone().unwrap()
+        };
+        let result = engine.handoff(0, &old, "stalled");
+        assert_eq!(result.is_ok(), dated, "mirror origin {origin}");
+        if let Ok(page) = result {
+            let name = page.lines().find(|l| l.ends_with(".ts")).unwrap();
+            assert_eq!(
+                timing::first_video(&engine.segment(name).unwrap()),
+                Some(12 * timing::HZ)
+            );
+            assert_eq!(engine.state.lock().unwrap().peers[1].url, SECONDARY);
+        }
     }
 }
 

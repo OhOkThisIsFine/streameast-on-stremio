@@ -87,6 +87,10 @@ impl Peer {
         self.raw.as_ref().is_none_or(|old| next.reload(old))
     }
 
+    fn prepare_mirror(&self, next: &mut View) -> bool {
+        self.raw.as_ref().is_none_or(|old| next.stabilize(old))
+    }
+
     fn has_mirrors(&self) -> bool {
         !self.backups.is_empty() || !self.previous.is_empty()
     }
@@ -1160,11 +1164,7 @@ impl Engine {
                 continue;
             };
             let mut s = self.state.lock().unwrap();
-            let behind = s.active == Some(i)
-                && s.peers[i]
-                    .raw
-                    .as_ref()
-                    .is_some_and(|old| !loaded.view.stabilize(old));
+            let behind = s.active == Some(i) && !s.peers[i].prepare_mirror(&mut loaded.view);
             if behind && !check {
                 s.counters.rollbacks += 1;
                 if missing.is_none() {
@@ -1940,13 +1940,14 @@ impl Engine {
                     }
                     let last = s.last_played(old).cloned();
                     let mut candidate;
-                    let p = if let Some((_, _, loaded)) = &mirror {
+                    let p = if let Some((_, _, loaded)) = &mut mirror {
                         s.counters.standby += loaded.bytes;
-                        candidate = s.peers[j].clone();
-                        if !candidate.update(loaded.clone()) {
+                        if !s.peers[j].prepare_mirror(&mut loaded.view) {
                             s.counters.rollbacks += 1;
                             continue;
                         }
+                        candidate = s.peers[j].clone();
+                        candidate.commit(loaded.clone());
                         &candidate
                     } else {
                         &s.peers[j]
@@ -2094,8 +2095,7 @@ impl Engine {
                         .map_or(Some(n), |cut| cut.source_sequence(n)),
                     None => s.peers[from].raw.as_ref().map(View::edge_number),
                 };
-                if let Some((backup, url, mut loaded)) = mirror.take() {
-                    loaded.view = raw;
+                if let Some((backup, url, loaded)) = mirror.take() {
                     s.peers[j].switch_to(backup, url, loaded);
                 }
                 s.peers[j].departed = None;
