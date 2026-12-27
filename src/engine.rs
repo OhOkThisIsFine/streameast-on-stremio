@@ -728,18 +728,22 @@ impl State {
             _ => self.next_pts?,
         };
         for item in &segments[previous.map_or(0, |i| i + 1)..end] {
-            // A duration estimate must not overwrite the time shared with
-            // an older link, even when a later request finishes first.
-            if self.relinked.contains(&item.name)
-                && let Some(&fixed) = self.pending_pts.get(&item.name)
-            {
-                pts = fixed;
-            } else {
-                self.pending_pts.insert(item.name.clone(), pts);
-            }
+            pts = self.projected_time(item, pts);
+            self.pending_pts.insert(item.name.clone(), pts);
             pts = advance(pts, item);
         }
         Some(pts)
+    }
+
+    // A newly measured duration can change the projection from the cursor,
+    // but it cannot move a shared link or jump over a fixed position.
+    fn projected_time(&self, item: &Segment, projected: i64) -> i64 {
+        if let Some(&old) = self.pending_pts.get(&item.name)
+            && (self.relinked.contains(&item.name) || !self.preserves_order(old, projected))
+        {
+            return old;
+        }
+        projected
     }
 
     fn clear_live_timing(&mut self) {
@@ -852,15 +856,32 @@ impl State {
         (lower, upper)
     }
 
-    // Rounding on one side cannot move a short clip onto or beyond a
-    // fixed neighbour on the other, regardless of which GET arrived first.
+    // A correction can fit before the next pending clip, or it can move
+    // the remaining clips together. In the latter case the last pending
+    // clip must still fit before the next fixed timestamp.
+    fn pending_space(&self, origin: i64, upper: i64) -> (i64, i64) {
+        let mut first = upper;
+        let mut last = 0;
+        for name in self.estimates.keys() {
+            if let Some(&pts) = self.pending_pts.get(name) {
+                let offset = delta(pts, origin);
+                if offset > 0 && offset < upper {
+                    first = first.min(offset);
+                    last = last.max(offset);
+                }
+            }
+        }
+        (first, upper - last)
+    }
+
     fn preserves_order(&self, expected: i64, time: i64) -> bool {
         let offset = delta(time, expected);
         if offset == 0 {
             return true;
         }
         let (lower, upper) = self.fixed_neighbors(expected);
-        lower < offset && offset < upper
+        let (next, room) = self.pending_space(expected, upper);
+        lower < offset && offset < next.max(room)
     }
 
     // The first response on either side of a slide can reveal an unmarked
@@ -888,7 +909,6 @@ impl State {
         };
         let origin = self.pending_pts.get(anchor).copied().unwrap_or(time);
         let (lower, upper) = self.fixed_neighbors(origin);
-        let correction = delta(time, origin);
         // A retired successor settles the replacement just like a live GET.
         // Earlier positions still need the clock from before the replacement.
         let settled = self
@@ -917,7 +937,7 @@ impl State {
             if !e.waiting || e.period != period {
                 continue;
             }
-            let Some(start) = self.pending_pts.get_mut(name) else {
+            let Some(start) = self.pending_pts.get(name) else {
                 continue;
             };
             let offset = delta(*start, origin);
@@ -939,11 +959,6 @@ impl State {
             // Once a delayed clip measures the old clock more precisely,
             // count the remaining durations from it, not the older origin.
             let forward = offset >= 0 && e.shift == Some(shift);
-            // A valid correction at this clip can still push a later
-            // estimate past an already fixed successor.
-            if forward && offset + correction < upper {
-                *start = (time + offset) & timing::MASK;
-            }
             if new_clock || forward {
                 clips.push((offset, e));
             }
@@ -1308,10 +1323,32 @@ impl State {
         self.record_timing(name, pts, shift);
     }
 
+    // Clock selection and clip order are independent. Move pending positions
+    // together, even if their two possible clocks are already known.
+    fn adjust_pending(&mut self, origin: i64, time: i64) {
+        let (_, upper) = self.fixed_neighbors(origin);
+        let (_, room) = self.pending_space(origin, upper);
+        let correction = delta(time, origin);
+        if correction >= room {
+            return;
+        }
+        for (name, start) in &mut self.pending_pts {
+            let offset = delta(*start, origin);
+            if offset > 0 && offset < upper && self.estimates.contains_key(name) {
+                *start = (time + offset) & timing::MASK;
+            }
+        }
+    }
+
     fn record_timing(&mut self, name: &str, pts: Option<i64>, shift: i64) {
         if let Some(raw) = pts {
-            self.pending_pts
-                .insert(name.into(), (raw + shift) & timing::MASK);
+            let time = (raw + shift) & timing::MASK;
+            if let Some(&origin) = self.pending_pts.get(name)
+                && time != origin
+            {
+                self.adjust_pending(origin, time);
+            }
+            self.pending_pts.insert(name.into(), time);
         }
         self.estimates.remove(name);
         self.shifts.insert(name.into(), shift);
@@ -1328,7 +1365,10 @@ impl State {
             .get(&item.name)
             .copied()
             .filter(|_| self.relinked.contains(&item.name));
-        let expected = exact.or(self.remember_pts(segments, index, previous));
+        let expected = self
+            .remember_pts(segments, index, previous)
+            .map(|pts| self.projected_time(item, pts))
+            .or(exact);
         let predecessor = self
             .predecessor
             .take()

@@ -4236,19 +4236,44 @@ fn a_short_clip_cannot_cross_a_fixed_replacement() {
     for order in [[1, 2], [2, 1]] {
         for start in 100..=103 {
             for slide in 0..=order.len() {
-                check_short_replacement(order, start, slide);
+                check_short_replacement([0, 44, 46], [0, 40, 42], order, start, slide);
+            }
+        }
+    }
+    for order in [[1, 2, 3], [1, 3, 2]] {
+        for start in 100..=104 {
+            for slide in 0..=order.len() {
+                check_short_replacement([0, 44, 84, 86], [0, 44, 80, 82], order, start, slide);
             }
         }
     }
 }
 
-fn check_short_replacement(order: [usize; 2], start: usize, slide: usize) {
-    let source = Relinked::with_times(
-        "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n#EXTINF:0.2,\n101.ts\n\
-         #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:16Z\n#EXTINF:4,\n102.ts\n"
-            .into(),
-        [0, 44, 46].map(|n| n * timing::HZ / 10),
-    );
+fn check_short_replacement<const N: usize, const M: usize>(
+    raw: [i64; N],
+    expected: [i64; N],
+    order: [usize; M],
+    start: usize,
+    slide: usize,
+) {
+    let last = 100 + N - 1;
+    let playlist = |start, changed| {
+        let mut page = format!("#EXT-X-MEDIA-SEQUENCE:{start}\n");
+        for n in start..start + N + usize::from(changed) {
+            let duration = if n + 1 == last { "0.2" } else { "4" };
+            let mut host = "";
+            if n == last {
+                if changed {
+                    host = "https://cdn.embedse.com/";
+                } else {
+                    page.push_str("#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:16Z\n");
+                }
+            }
+            page.push_str(&format!("#EXTINF:{duration},\n{host}{n}.ts\n"));
+        }
+        page
+    };
+    let source = Relinked::with_times(playlist(100, false), raw.map(|n| n * timing::HZ / 10));
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
     let original = engine.playlist().unwrap();
     let old = original.lines().last().unwrap();
@@ -4257,34 +4282,45 @@ fn check_short_replacement(order: [usize; 2], start: usize, slide: usize) {
     };
     let first = original.lines().find(|s| s.ends_with(".ts")).unwrap();
     assert_eq!(read(&engine, first), 0);
-    let publish = |source: &Relinked, engine: &Arc<Engine>, start| {
-        let mut page = format!("#EXT-X-MEDIA-SEQUENCE:{start}\n");
-        for n in start..start + 4 {
-            let duration = if n == 101 { "0.2" } else { "4" };
-            let host = if n == 102 {
-                "https://cdn.embedse.com/"
-            } else {
-                ""
-            };
-            page.push_str(&format!("#EXTINF:{duration},\n{host}{n}.ts\n"));
-        }
-        *source.0.lock().unwrap() = page;
-        engine.playlist().unwrap()
-    };
-    let page = publish(&source, &engine, 100);
+    *source.0.lock().unwrap() = playlist(100, true);
+    let page = engine.playlist().unwrap();
     let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
-    assert_ne!(old, names[2]);
+    assert_ne!(old, names[N - 1]);
     let check = |engine: &Arc<Engine>, i: usize| {
         assert_eq!(
             read(engine, names[i]),
-            [0, 40, 42][i] * timing::HZ / 10,
+            expected[i] * timing::HZ / 10,
             "{order:?} start={start} slide={slide} i={i}"
         );
     };
     let engine = source.check_across_slide(engine, order, slide, check, |source, engine| {
-        publish(source, engine, start);
+        *source.0.lock().unwrap() = playlist(start, true);
+        engine.playlist().unwrap();
     });
-    assert_eq!(read(&engine, old), 42 * timing::HZ / 10);
+    assert_eq!(read(&engine, old), expected[N - 1] * timing::HZ / 10);
+}
+
+#[test]
+fn a_reset_cannot_leave_an_earlier_short_clip_ahead_of_its_successor() {
+    // With two short clips the same correction would consume the entire
+    // space before the already served reset. Keep both advertised slots.
+    for (raw, expected, duration) in [
+        ([0, 44, 46, 0], [0, 44, 46, 82], "4"),
+        ([0, 43, 45, 0], [0, 40, 42, 44], "0.2"),
+    ] {
+        for start in 101..=104 {
+            for slide in 0..=4 {
+                check_slide(
+                    raw.map(|t| t * timing::HZ / 10),
+                    expected.map(|t| t * timing::HZ / 10),
+                    ["4", "0.2", duration, "4"],
+                    [0, 3, 1, 2],
+                    start,
+                    slide,
+                );
+            }
+        }
+    }
 }
 
 #[test]
