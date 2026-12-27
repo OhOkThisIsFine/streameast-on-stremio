@@ -2172,7 +2172,7 @@ struct Sliding {
     sequence_origin: Option<u64>,
     clockless: bool,
     backup_clockless: Option<bool>,
-    lose_dates_at: Option<u64>,
+    backup_loses_dates_at: Option<u64>,
     break_at: Option<u64>,
     signed: bool,
     expand: bool,
@@ -2232,7 +2232,7 @@ impl Loader for Sliding {
                 page += "#EXT-X-DISCONTINUITY\n";
             }
             if !clockless
-                && self.lose_dates_at.is_none_or(|at| start < at)
+                && (main || self.backup_loses_dates_at.is_none_or(|at| start < at))
                 && (n == start || self.break_at == Some(n))
             {
                 page += &format!("#EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:{:02}Z\n", n * 4);
@@ -2539,7 +2539,7 @@ fn standby_mirrors_establish_their_own_sequence_after_numbering_changes() {
 fn a_numbered_mirror_can_lose_dates_after_taking_over_an_unnumbered_feed() {
     let feeds = Arc::new(Sliding {
         numbered_backup: true,
-        lose_dates_at: Some(2),
+        backup_loses_dates_at: Some(2),
         break_at: Some(4),
         ..Sliding::default()
     });
@@ -2649,6 +2649,33 @@ fn a_mirror_can_continue_across_a_later_stream_break() {
             }
         }
     }
+}
+
+#[test]
+fn a_rewritten_overlap_keeps_its_date_for_a_second_switch() {
+    let feeds = Arc::new(Sliding {
+        numbered_primary: true,
+        numbered_backup: true,
+        backup_loses_dates_at: Some(2),
+        b: 1.into(),
+        ..Sliding::default()
+    });
+    let engine = feeds.with_backup();
+    let switch = |from| {
+        let old = engine.state.lock().unwrap().view.clone().unwrap();
+        engine.handoff(from, &old, "playlist")
+    };
+    let page = switch(0).unwrap();
+    let name = page.lines().last().unwrap();
+    engine.segment(name).unwrap();
+    feeds.b.store(2, Ordering::Relaxed);
+    engine.playlist().unwrap();
+    feeds.a.store(1, Ordering::Relaxed);
+    assert!(switch(1).is_err());
+    feeds.a.store(2, Ordering::Relaxed);
+    let page = switch(1).unwrap();
+    let name = page.lines().find(|l| l.ends_with(".ts")).unwrap();
+    assert!(engine.state.lock().unwrap().view.as_ref().unwrap().links[name].ends_with("/4.ts"));
 }
 
 #[test]
@@ -2921,6 +2948,15 @@ fn dated_window_rejects_replay_and_uses_first_available_after_a_gap() {
         target: 4.0,
         live: true,
     };
+    let mut partial = alternate.clone();
+    partial.segments[0].clock = None;
+    let mut gap = alternate.clone();
+    gap.segments[1].clock = None;
+    for (period, window) in [(1, &mut partial), (2, &mut gap)] {
+        for (i, clip) in window.segments.iter_mut().enumerate() {
+            clip.discontinuity = i.min(period) as u64;
+        }
+    }
     // The last segment ends at 104. The unrelated sequence numbers do not help.
     for (clock, index) in [
         (108.0, None),
@@ -2934,10 +2970,14 @@ fn dated_window_rejects_replay_and_uses_first_available_after_a_gap() {
         (72.0, Some(0)),
     ] {
         next.clock = Some(clock);
-        assert_eq!(
-            cut_position(&next, None, &alternate, 0.0).and_then(|s| s.sequence),
-            index
-        );
+        for (window, first) in [(&alternate, 0), (&partial, 1), (&gap, 0)] {
+            let expected = index.map(|i: u64| i.max(first));
+            assert_eq!(
+                cut_position(&next, None, window, 0.0).and_then(|s| s.sequence),
+                expected,
+                "clock={clock}"
+            );
+        }
     }
 }
 

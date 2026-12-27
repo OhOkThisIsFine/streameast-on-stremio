@@ -2215,14 +2215,15 @@ fn cut_position<'a>(
         _ => after.clock,
     };
     if let Some(when) = when {
-        if window.segments.iter().all(|s| s.clock.is_some())
+        // Earlier periods can lack dates. If the live edge is dated and
+        // known times are ordered, skip clips that have already played.
+        if window.segments.last()?.clock.is_some()
             && window
                 .segments
-                .windows(2)
-                .all(|pair| pair[0].clock < pair[1].clock)
+                .iter()
+                .filter_map(|s| s.clock)
+                .is_sorted_by(|a, b| a < b)
         {
-            // Keep a segment that spans the boundary, or the first available
-            // one after a gap. If the whole window is old, skip this feed.
             return window.segments.iter().find(|s| s.ends_after(when));
         }
         if let Some(item) = window.at_cut(when) {

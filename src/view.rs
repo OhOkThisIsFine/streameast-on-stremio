@@ -576,7 +576,19 @@ impl View {
     }
 
     pub fn rewritten(&self, body: String) -> Result<Self> {
-        let window = timeline::parse(&body)?.context("no replacement media")?;
+        let mut window = timeline::parse(&body)?.context("no replacement media")?;
+        // The rewrite keeps a suffix, possibly shortening its first clip.
+        // The body alone cannot recover dates retained from earlier reloads.
+        for (clip, source) in window
+            .segments
+            .iter_mut()
+            .rev()
+            .zip(self.window.segments.iter().rev())
+        {
+            if clip.clock.is_none() && clip.name == source.name {
+                clip.clock = source.clock.map(|t| t + (source.duration - clip.duration));
+            }
+        }
         let mut result = Self {
             body,
             window,
@@ -1018,6 +1030,12 @@ mod tests {
             assert!(next.stabilize(&old));
             assert!(cut.rewrite(&next.body).is_ok());
             assert!(next.links[&old.edge().name].ends_with("/101.ts?sig=101"));
+            let mut trimmed = Switch::new(None, &old.window, Some(old.edge()), false).unwrap();
+            trimmed.trim_start(1.0).unwrap();
+            let local = next
+                .rewritten(trimmed.rewrite(&next.body).unwrap())
+                .unwrap();
+            assert_eq!(local.window.segments[0].clock, Some(5.0));
         }
     }
 
