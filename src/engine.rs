@@ -6,7 +6,7 @@ mod refresh;
 #[cfg(test)]
 mod tests;
 use crate::{
-    alignment::{self, Evidence, Position},
+    alignment::{self, Evidence, Match, Position},
     buffer::{Buffer, Clip, Loader, SampleSize},
     catalog::SOCKET_TIMEOUT,
     handoff::Switch,
@@ -174,17 +174,17 @@ impl Peer {
     fn verified(&self) -> bool {
         self.evidence.as_ref().is_some_and(Evidence::verified)
     }
-    fn matching_clip(&self, main: &View, clip: &Segment) -> Option<&Segment> {
+    fn matching_clip(&self, main: &View, clip: &Segment, mode: Match) -> Option<&Segment> {
         self.evidence.as_ref()?.locate_in(
             &main.window.segments,
             clip,
             &self.raw.as_ref()?.window,
-            false,
+            mode,
         )
     }
     fn comparison_clip(&self, main: &View, clip: &Segment) -> Option<(&Segment, &str)> {
         let other = self.raw.as_ref()?;
-        let sample = self.matching_clip(main, clip).or_else(|| {
+        let sample = self.matching_clip(main, clip, Match::Clip).or_else(|| {
             alignment::sample_point(&main.window, clip, &other.window, main.held_back)
         })?;
         Some((sample, &other.links[&sample.name]))
@@ -425,16 +425,16 @@ impl State {
     fn has_aligned_backup(&self, current: usize) -> bool {
         let Some(view) = &self.view else { return false };
         let last = self.last_played(view);
-        let next = next_live_clip(view, last, self.awaiting_cut);
+        let (next, mode) = next_live_clip(view, last, self.awaiting_cut);
         self.peers.iter().enumerate().any(|(i, p)| {
             if i == current || !p.healthy() {
                 return false;
             }
             // A backup aligned right up to the last clip can still supply
             // its successor after one playlist refresh.
-            p.matching_clip(view, &next).is_some()
+            p.matching_clip(view, &next, mode).is_some()
                 || last
-                    .and_then(|clip| p.matching_clip(view, clip))
+                    .and_then(|clip| p.matching_clip(view, clip, Match::Clip))
                     .zip(p.raw.as_ref())
                     .is_some_and(|(item, raw)| item == raw.edge())
         })
@@ -480,12 +480,7 @@ impl State {
             .filter_map(|(i, p)| {
                 let proof = p.evidence.as_ref()?;
                 let view = p.raw.as_ref()?;
-                let matched = proof.locate_in(
-                    &self.view.as_ref()?.window.segments,
-                    segment,
-                    &view.window,
-                    false,
-                )?;
+                let matched = p.matching_clip(self.view.as_ref()?, segment, Match::Clip)?;
                 let other = &view.links[&matched.name];
                 (other != url).then_some((i, p, proof, other))
             })
@@ -1705,8 +1700,9 @@ impl Engine {
                 // comparison on the segment GET, within the sample budget.
                 if Some(*i) == s.active
                     || reference.is_none()
-                        && !playing
-                            .is_some_and(|(view, last)| p.matching_clip(view, last).is_some())
+                        && !playing.is_some_and(|(view, last)| {
+                            p.matching_clip(view, last, Match::Clip).is_some()
+                        })
                 {
                     return false;
                 }
@@ -1867,7 +1863,7 @@ impl Engine {
         let ending = cause == "ended";
         let next_clip = |last: Option<&Segment>, awaiting_cut: bool| {
             if ending {
-                successor(old.edge())
+                (successor(old.edge()), Match::Successor)
             } else {
                 next_live_clip(old, last, awaiting_cut)
             }
@@ -1899,13 +1895,13 @@ impl Engine {
             });
             // A known exact successor can go straight to validation even when
             // an unrelated playlist would have answered the network race first.
-            let after = next_clip(s.last_played(old), s.awaiting_cut);
+            let (after, mode) = next_clip(s.last_played(old), s.awaiting_cut);
             for &idx in &order {
                 let peer = &s.peers[idx];
                 if let (Some(view), Some(checked)) = (&peer.raw, peer.checked)
                     && peer.healthy()
                     && checked.elapsed().as_secs_f64() < view.window.target / 2.0
-                    && peer.matching_clip(old, &after).is_some()
+                    && peer.matching_clip(old, &after, mode).is_some()
                 {
                     ready.insert(idx, None);
                 }
@@ -1977,7 +1973,7 @@ impl Engine {
                         .as_ref()
                         .zip(p.evidence.as_ref())
                         .is_some_and(|(last, e)| {
-                            e.locate_in(&old.window.segments, last, &fresh.window, false)
+                            e.locate_in(&old.window.segments, last, &fresh.window, Match::Clip)
                                 == Some(fresh.edge())
                         });
                     if ended
@@ -2000,10 +1996,10 @@ impl Engine {
                     )
                 };
                 let fresh = raw.for_switch();
-                let after = next_clip(last.as_ref(), awaiting_cut);
+                let (after, mode) = next_clip(last.as_ref(), awaiting_cut);
                 let mut start = proof
                     .as_ref()
-                    .and_then(|e| e.locate_in(&old.window.segments, &after, &fresh.window, false));
+                    .and_then(|e| e.locate_in(&old.window.segments, &after, &fresh.window, mode));
                 // The end marker can arrive with unplayed clips. If a matching
                 // feed extends beyond them, let the player finish the original
                 // tail before validating the new clip against its final PTS.
@@ -2020,9 +2016,12 @@ impl Engine {
                     continue;
                 }
                 start = start.or_else(|| {
-                    proof
-                        .as_ref()?
-                        .locate_in(&old.window.segments, &after, &fresh.window, true)
+                    proof.as_ref()?.locate_in(
+                        &old.window.segments,
+                        &after,
+                        &fresh.window,
+                        Match::Cut,
+                    )
                 });
                 if start.is_none() && (last.is_some() || awaiting_cut) {
                     // The next unseen action starts at the end of the last delivery.
@@ -2166,13 +2165,16 @@ impl Engine {
     }
 }
 
-fn next_live_clip(old: &View, last: Option<&Segment>, awaiting_cut: bool) -> Segment {
+fn next_live_clip(old: &View, last: Option<&Segment>, awaiting_cut: bool) -> (Segment, Match) {
     if awaiting_cut {
         // A second failure before the first GET must not replay an
         // earlier broadcast behind a fresh local timestamp.
-        old.window.segments[0].clone()
+        (old.window.segments[0].clone(), Match::Clip)
     } else {
-        successor(last.unwrap_or_else(|| old.edge()))
+        (
+            successor(last.unwrap_or_else(|| old.edge())),
+            Match::Successor,
+        )
     }
 }
 
@@ -2200,7 +2202,7 @@ fn cut_position<'a>(
                 .last()
                 .is_some_and(|s| s.discontinuity == e.alternate.discontinuity)
         })
-        .and_then(|e| e.project(after, true));
+        .and_then(|e| e.project(after, Match::Cut));
     let when = match projected {
         Some(Position::Sequence(n))
             if window

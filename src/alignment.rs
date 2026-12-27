@@ -44,6 +44,14 @@ pub(crate) enum Position {
     Sequence(i128),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Match {
+    Clip,
+    // Only the start of the next clip is known.
+    Successor,
+    Cut,
+}
+
 // The matched anchor and the requested clip are checked separately. A
 // sequence offset says nothing about the elapsed time *between* them.
 fn between(window: &[Segment], anchor: u64, target: u64) -> Option<std::time::Duration> {
@@ -67,7 +75,8 @@ impl Evidence {
         matches!(self.kind, "identical" | "synchronized")
     }
 
-    pub(crate) fn project(&self, segment: &Segment, emergency: bool) -> Option<Position> {
+    pub(crate) fn project(&self, segment: &Segment, mode: Match) -> Option<Position> {
+        let emergency = mode == Match::Cut;
         let (a, b) = (&self.primary, &self.alternate);
         if !(self.verified() || emergency && self.kind == "delayed")
             || segment.discontinuity != a.discontinuity
@@ -80,7 +89,9 @@ impl Evidence {
             }
             (Some(_), Some(_), None) if !emergency => None,
             _ => {
-                if a.duration != b.duration || segment.duration != a.duration {
+                if a.duration != b.duration
+                    || (mode != Match::Successor && segment.duration != a.duration)
+                {
                     return None;
                 }
                 let shift = if emergency {
@@ -104,7 +115,12 @@ impl Evidence {
         window: &'a Window,
         emergency: bool,
     ) -> Option<&'a Segment> {
-        self.locate_in(&[], segment, window, emergency)
+        self.locate_in(
+            &[],
+            segment,
+            window,
+            if emergency { Match::Cut } else { Match::Clip },
+        )
     }
 
     pub(crate) fn locate_in<'a>(
@@ -112,19 +128,17 @@ impl Evidence {
         primary: &[Segment],
         segment: &Segment,
         window: &'a Window,
-        emergency: bool,
+        mode: Match,
     ) -> Option<&'a Segment> {
-        let candidate = match self.project(segment, emergency)? {
+        let candidate = match self.project(segment, mode)? {
             Position::Clock(when) => {
-                // An emergency cut needs the first unseen instant. The
-                // previous duration can span multiple replacement clips.
-                let other = if emergency {
-                    window.at_cut(when)
-                } else {
-                    window.at(when + segment.duration / 2.0)
+                let other = match mode {
+                    Match::Clip => window.at(when + segment.duration / 2.0),
+                    Match::Successor => window.at(when),
+                    Match::Cut => window.at_cut(when),
                 }?;
                 // Program dates in the observed playlists have millisecond precision.
-                if !emergency && ((other.clock? - when) * 1000.0).round_ties_even() != 0.0 {
+                if mode != Match::Cut && ((other.clock? - when) * 1000.0).round_ties_even() != 0.0 {
                     return None;
                 }
                 other
@@ -144,7 +158,7 @@ impl Evidence {
             }
         };
         (candidate.discontinuity == self.alternate.discontinuity
-            && (emergency || candidate.duration == segment.duration))
+            && (mode != Match::Clip || candidate.duration == segment.duration))
             .then_some(candidate)
     }
 }
@@ -267,19 +281,24 @@ mod tests {
         let target = &main.segments[2];
         assert!(proof.locate(target, &other, false).is_none());
         assert_eq!(
-            proof.locate_in(&main.segments, target, &other, false),
+            proof.locate_in(&main.segments, target, &other, Match::Clip),
             Some(&other.segments[2])
         );
         other.segments[1].duration = 2.0;
         other.segments[3].duration = 2.0;
         assert!(
             proof
-                .locate_in(&main.segments, target, &other, false)
+                .locate_in(&main.segments, target, &other, Match::Clip)
                 .is_none()
         );
         assert!(
             proof
-                .locate_in(&main.segments, target, &other, true)
+                .locate_in(&main.segments, target, &other, Match::Cut)
+                .is_none()
+        );
+        assert!(
+            proof
+                .locate_in(&main.segments, target, &other, Match::Successor)
                 .is_none()
         );
     }
@@ -296,6 +315,16 @@ mod tests {
         }
         assert!(proof.locate(&next, &other, false).is_none());
         assert_eq!(proof.locate(&next, &other, true), Some(&other.segments[0]));
+        assert_eq!(
+            proof.locate_in(&[], &next, &other, Match::Successor),
+            Some(&other.segments[0])
+        );
+        other.segments[0].clock = Some(103.999);
+        assert!(
+            proof
+                .locate_in(&[], &next, &other, Match::Successor)
+                .is_none()
+        );
     }
 
     #[test]

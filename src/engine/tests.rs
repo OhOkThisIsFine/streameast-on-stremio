@@ -3155,6 +3155,23 @@ fn an_ended_feed_can_continue_on_an_exact_verified_successor() {
     check_continuation_after_end(&feeds, &e);
 }
 
+#[test]
+fn an_ended_feed_accepts_a_shorter_successor_at_the_exact_boundary() {
+    struct Shorter;
+    impl provider::PlaylistReader for Shorter {
+        fn read(&self, _: &str, _: bool) -> Result<Vec<u8>> {
+            Ok(
+                b"#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:100\n\
+                #EXTINF:4.004,\n100.ts\n#EXTINF:3.992,\n101.ts\n"
+                    .to_vec(),
+            )
+        }
+    }
+    let (feeds, e) = playing_with_verified_peer(100);
+    e.state.lock().unwrap().peers[1].url.reader = Some(Arc::new(Shorter));
+    check_continuation_after_end(&feeds, &e);
+}
+
 struct BadEnd(u64, &'static str);
 
 impl provider::PlaylistReader for BadEnd {
