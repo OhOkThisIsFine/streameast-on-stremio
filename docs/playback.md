@@ -12,7 +12,7 @@ On all devices, a successful schedule refresh clears idle lookup results. Reopen
 
 **Watch Live** points to the local helper. Playback waits for a playable feed. Later results become backups. During discovery or when several broadcasts are listed, the helper looks for a live playlist. If discovery finds just one broadcast, a finished playlist can play when its live mirrors are unavailable. If none work, reopen the game after the feed goes live.
 
-The helper groups matching paths, numbers and labels, removes duplicate playlists and tries other mirrors for the same server. It uses the first rendition of a master playlist. After a [Windows build](development.md#windows-build), run `target\windows-payload\streameast.exe` with Node.js 26 on PATH. Use `--mirror URL` to prefer a listed mirror or `--port PORT` to change the local port. Install the address it prints.
+For each game, the helper groups broadcasts by number and label, removes duplicate playlists and tries other mirrors for the same server. A player without a menu counts as the first broadcast. To reopen it, the helper uses the game page itself. It uses the first rendition of a master playlist. After a [Windows build](development.md#windows-build), run `target\windows-payload\streameast.exe` with Node.js 26 on PATH. Use `--mirror URL` to prefer a listed mirror or `--port PORT` to change the local port. Install the address it prints.
 
 ## Recovery
 

@@ -626,7 +626,15 @@ impl State {
             _ => self.next_pts?,
         };
         for item in &segments[previous.map_or(0, |i| i + 1)..end] {
-            self.pending_pts.insert(item.name.clone(), pts);
+            // A duration estimate must not overwrite the time shared with
+            // an older link, even when a later request finishes first.
+            if self.relinked.contains(&item.name)
+                && let Some(&fixed) = self.pending_pts.get(&item.name)
+            {
+                pts = fixed;
+            } else {
+                self.pending_pts.insert(item.name.clone(), pts);
+            }
             pts = advance(pts, item);
         }
         Some(pts)

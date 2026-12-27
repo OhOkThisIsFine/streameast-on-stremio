@@ -3704,6 +3704,36 @@ fn unchanged_clips_keep_their_measured_spacing_in_either_order() {
 }
 
 #[test]
+fn skipping_a_replacement_cannot_change_its_preserved_time() {
+    // The next measured timestamp is one frame later than EXTINF predicts.
+    // Both links for 102 must still agree when 103 arrives before either.
+    let source = Arc::new(Relinked(
+        Mutex::new(
+            "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n#EXTINF:4,\n101.ts\n\
+             #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:16Z\n#EXTINF:4,\n102.ts\n"
+                .into(),
+        ),
+        4 * timing::HZ + timing::HZ / 25,
+    ));
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+    let page = engine.playlist().unwrap();
+    let old = page.lines().last().unwrap();
+    let read = |name: &str| timing::first_video(&engine.segment(name).unwrap()).unwrap();
+    assert_eq!(read(page.lines().find(|s| s.ends_with(".ts")).unwrap()), 0);
+    *source.0.lock().unwrap() =
+        "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n#EXTINF:4,\n101.ts\n\
+        #EXTINF:4,\nhttps://cdn.embedse.com/102.ts\n#EXTINF:4,\n103.ts\n"
+            .into();
+    let page = engine.playlist().unwrap();
+    let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+    assert_ne!(old, names[2]);
+    assert_eq!(read(names[1]), source.1);
+    read(names[3]);
+    assert_eq!(read(old), 8 * timing::HZ);
+    assert_eq!(read(names[2]), read(old));
+}
+
+#[test]
 fn a_new_link_for_the_last_sequence_preserves_the_decoder_clock() {
     let source = Arc::new(Relinked(
         Mutex::new(
