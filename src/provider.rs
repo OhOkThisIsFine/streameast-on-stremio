@@ -249,25 +249,36 @@ mod desktop {
             .clone()
         }
 
-        fn resolve(&self, option: &Backup, first: Option<&str>) -> Option<PlaylistUrl> {
+        fn configuration(
+            option: &Backup,
+            first: Option<&str>,
+            load: impl FnOnce(&str) -> Option<(String, String)>,
+        ) -> Option<(String, Value)> {
             if !is_mirror(&option.origin) || !option.path.starts_with('/') {
                 return None;
             }
-            let fresh;
-            let page = if let Some(html) = first {
-                html
-            } else {
-                let (host, html) = Visit::new(&[])
-                    .ok()?
-                    .page(&format!("{}{}", option.origin, option.path))
-                    .ok()?;
-                if host != option.origin {
-                    return None;
+            if let Some(html) = first {
+                // An inline-only choice already points to this page. Only a
+                // separately advertised free choice can have another URL.
+                if option.path.ends_with('/') {
+                    return player_config(&option.origin, html);
                 }
-                fresh = html;
-                &fresh
-            };
-            let (script, config) = player_config(&option.origin, page)?;
+                if html.contains("_seEsBoot")
+                    && let Some(config) = player_config(&option.origin, html)
+                {
+                    return Some(config);
+                }
+            }
+            let (host, html) = load(&format!("{}{}", option.origin, option.path))?;
+            if host != option.origin {
+                return None;
+            }
+            player_config(&host, &html)
+        }
+
+        fn resolve(&self, option: &Backup, first: Option<&str>) -> Option<PlaylistUrl> {
+            let (script, config) =
+                Self::configuration(option, first, |url| Visit::new(&[]).ok()?.page(url).ok())?;
             let library = self.script(&script, |url| Ok(Visit::new(&[])?.page(url)?.1))?;
             let url = match run_player(&library, &config, &option.origin) {
                 Ok(url) => url?,
@@ -291,6 +302,18 @@ mod desktop {
         Player::default().resolve(option, None)
     }
 
+    impl Backup {
+        // A game page without a menu is the primary choice for matching
+        // mirrors, but its real address must survive deferred resolution.
+        fn number(&self) -> &str {
+            self.path
+                .rsplit('/')
+                .next()
+                .filter(|n| !n.is_empty())
+                .unwrap_or("1")
+        }
+    }
+
     fn choices(game: &Event, html: &str) -> Vec<(String, String)> {
         let document = Html::parse_document(html);
         let menu = Selector::parse(r#"a[class*="stream-alt-item"]"#).unwrap();
@@ -299,7 +322,7 @@ mod desktop {
         let mut entries = document.select(&menu).peekable();
         // A menu with only paid or malformed entries must not trigger the fallback.
         if entries.peek().is_none() && html.contains("se-player-root") {
-            return vec![(format!("{}1", game.path), game.sport.clone())];
+            return vec![(game.path.clone(), game.sport.clone())];
         }
         let mut result = Vec::new();
         for link in entries {
@@ -379,7 +402,6 @@ mod desktop {
         }
         let mut seen = HashSet::new();
         let unique: Vec<_> = mirrors.iter().filter(|m| seen.insert(*m)).collect();
-        let primary = format!("{}1", game.path);
         let announced = Once::new();
         let first_alternate = OnceLock::new();
         let checked = Mutex::new(HashMap::new());
@@ -393,7 +415,7 @@ mod desktop {
                 .or_insert_with(|| Arc::new(OnceLock::new()))
                 .clone();
             slot.get_or_init(|| {
-                let url = select(option, (option.path == primary).then_some(page))?;
+                let url = select(option, (option.number() == "1").then_some(page))?;
                 if let Some(ready) = ready {
                     announced.call_once(|| {
                         ready(Broadcast {
@@ -436,8 +458,8 @@ mod desktop {
                             .find_map_any(|option| resolve(option, &page));
                     } else if first_alternate.set(()).is_ok() {
                         let (default, others) = (
-                            options.iter().filter(|o| o.path == primary),
-                            options.iter().filter(|o| o.path != primary),
+                            options.iter().filter(|o| o.number() == "1"),
+                            options.iter().filter(|o| o.number() != "1"),
                         );
                         default
                             .chain(others)
@@ -459,7 +481,7 @@ mod desktop {
             // different broadcasts, or a label for several independent feeds.
             for option in options {
                 let index = indexes
-                    .entry((option.path.clone(), option.name.to_lowercase()))
+                    .entry((option.number().to_owned(), option.name.to_lowercase()))
                     .or_insert_with(|| {
                         groups.push(Vec::new());
                         groups.len() - 1
@@ -751,11 +773,82 @@ mod desktop {
         }
 
         #[test]
+        fn menu_only_primary_uses_its_advertised_page() {
+            let inline = r#"<script src="/js/se-es-main.js"></script>
+                <script>var _seEsBoot = {"hs":"https://hs.embedse.com/v/hs"};</script>"#;
+            for has_player in [false, true] {
+                let mut page = entry("1", "Free");
+                if has_player {
+                    page.push_str(inline);
+                }
+                let feeds = collect(
+                    &[FIRST.into()],
+                    &game(),
+                    |origin| Some((origin.into(), page.clone())),
+                    |option, first| {
+                        Player::configuration(option, first, |url| {
+                            assert!(!has_player);
+                            assert_eq!(url, format!("{FIRST}/nba/final/1"));
+                            Some((FIRST.into(), inline.into()))
+                        })?;
+                        Some("live".into())
+                    },
+                );
+                assert_eq!(feeds.len(), 1);
+                assert_eq!(feeds[0].url, "live");
+            }
+        }
+
+        #[test]
+        fn deferred_inline_mirrors_reopen_the_game_page() {
+            let inline = r#"<div id="se-player-root"></div><script src="/js/se-es-main.js"></script>
+                <script>var _seEsBoot = {"hs":"https://hs.embedse.com/v/hs"};</script>"#;
+            for first in [inline.to_owned(), entry("1", "NBA")] {
+                let feeds = collect(
+                    &[FIRST.into(), NEXT.into()],
+                    &game(),
+                    |origin| {
+                        Some((
+                            origin.into(),
+                            if origin == FIRST {
+                                first.clone()
+                            } else {
+                                inline.into()
+                            },
+                        ))
+                    },
+                    |option, page| {
+                        assert_eq!(option.origin, FIRST);
+                        assert_eq!(page, Some(first.as_str()));
+                        Some("live".into())
+                    },
+                );
+                assert_eq!(feeds.len(), 1);
+                let backup = &feeds[0].backups[0];
+                let config = Player::configuration(backup, None, |url| {
+                    assert_eq!(url, format!("{NEXT}/nba/final/"));
+                    Some((NEXT.into(), inline.into()))
+                });
+                assert!(config.is_some());
+            }
+        }
+
+        #[test]
         fn only_resolve_free_choices_belonging_to_the_requested_game() {
             let paid =
                 entry("1", "Pro").replace("stream-alt-item", "stream-alt-item stream-alt-item-pro");
             let root = "<div id='se-player-root'></div>";
             assert!(choices(&game(), &format!("{root}{paid}")).is_empty());
+            let feeds = collect(
+                &[FIRST.into()],
+                &game(),
+                |origin| Some((origin.into(), root.into())),
+                |option, first| {
+                    Player::configuration(option, first, |_| panic!("no advertised link"))?;
+                    Some("live".into())
+                },
+            );
+            assert!(feeds.is_empty());
             let html = paid
                 + &entry("2", "TV &amp; HD")
                 + &entry("3", "Wrong game").replace("final/", "different/")
@@ -767,7 +860,7 @@ mod desktop {
             );
             assert_eq!(
                 choices(&game(), root),
-                [("/nba/final/1".into(), "NBA".into())]
+                [("/nba/final/".into(), "NBA".into())]
             );
             let mut locked = game();
             locked.premium = true;

@@ -2,11 +2,14 @@
 //! independent transport timestamps, a smaller picture and lower audio bitrate.
 #![cfg(not(target_os = "android"))]
 
+#[path = "support/background.rs"]
+mod background;
+
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fmt::Write,
     io::Write as _,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -16,7 +19,7 @@ use std::{
 use streameast::{buffer::Loader, engine::Engine, provider::Broadcast, timeline, timing};
 
 fn clip(start: u64, duration: i64, width: u64, bitrate: &str) -> Result<Vec<u8>> {
-    let generated = Command::new("ffmpeg")
+    let generated = background::command("ffmpeg")
         .args([
             "-v",
             "error",
@@ -59,7 +62,7 @@ fn clip(start: u64, duration: i64, width: u64, bitrate: &str) -> Result<Vec<u8>>
 }
 
 fn pipe(program: &str, args: &[&str], data: &[u8]) -> Result<Vec<u8>> {
-    let mut child = Command::new(program)
+    let mut child = background::command(program)
         .args(["-v", "error", "-f", "mpegts"])
         .args(args)
         .stdin(Stdio::piped())

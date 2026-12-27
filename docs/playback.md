@@ -4,7 +4,7 @@
 
 The catalog combines games and sports from the [mirror directory](https://gostreameast.link/) and distinct HTTPS mirrors. It reads each shared sport page once with fallback, so it can miss a game listed only on another copy. Premium-only games and unsupported feeds are skipped.
 
-On desktop, opening a live card starts a background lookup. Each desktop player lookup uses the same time budget as the Android player. Android waits for the first live playlist request and releases idle players when their media expires. For upcoming games, Android checks availability before offering the stream, releases the players and opens them again when playback starts.
+On desktop, opening a live card starts a background lookup. If a free primary broadcast has no player on the game page, the helper checks its advertised link. Each desktop player lookup uses the same time budget as the Android player. Android waits for the first live playlist request and releases idle players when their media expires. For upcoming games, Android checks availability before offering the stream, releases the players and opens them again when playback starts.
 
 If the directory and home pages list no games and every sport page fails, the helper keeps the last successful schedule. Android can still show that schedule during a background refresh. On desktop the failed browse request returns an error, but saved links can still use the cached games. A valid empty schedule can clear the list.
 
@@ -12,7 +12,7 @@ On all devices, a successful schedule refresh clears idle lookup results. Reopen
 
 **Watch Live** points to the local helper. Playback waits for a playable feed. Later results become backups. During discovery or when several broadcasts are listed, the helper looks for a live playlist. If discovery finds just one broadcast, a finished playlist can play when its live mirrors are unavailable. If none work, reopen the game after the feed goes live.
 
-The helper groups matching paths, numbers and labels, removes duplicate playlists and tries other mirrors for the same server. It uses the first rendition of a master playlist. After a [Windows build](development.md#windows-build), run `target\windows-payload\streameast.exe` with Node.js 26 on PATH. Use `--mirror URL` to prefer a listed mirror or `--port PORT` to change the local port. Install the address it prints.
+For each game, the helper groups broadcasts by number and label, removes duplicate playlists and tries other mirrors for the same server. A player without a menu counts as the first broadcast. To reopen it, the helper uses the game page itself. It uses the first rendition of a master playlist. After a [Windows build](development.md#windows-build), run `target\windows-payload\streameast.exe` with Node.js 26 on PATH. Use `--mirror URL` to prefer a listed mirror or `--port PORT` to change the local port. Install the address it prints.
 
 ## Recovery
 
@@ -40,7 +40,9 @@ When the current playlist ends, playback can continue on a live mirror that has 
 
 Switching playlists without a cut requires matching content, the expected next segment and a continuous transport clock. The next clip can have a different duration from the one that just finished. A replacement for an existing clip must match its duration. Otherwise the helper can retry the current feed while the buffer lasts, or switch broadcasts and adjust MPEG-TS timestamps. Camera angles or commentary can change. Different broadcast delays can still skip or repeat footage.
 
-The helper uses clip durations to keep the clock in order when parallel requests finish out of order. If the playlist advances before the first download finishes, the helper remembers where the earlier clips belong until it receives a video timestamp or those links expire.
+The helper uses clip durations to keep the clock in order when parallel requests finish out of order. Integer playlist durations round to the nearest second (RFC 8216, section 4.3.2.1). Across several clips, those rounding errors can add up. The helper preserves the measured spacing within that range, but treats a difference as large as the shortest intervening clip as a reset. If an encoder resets while a clip is pending, the helper compares its timestamp with the clocks already measured on either side, even if the clip has left the playlist. The helper rejects a correction if it would reverse two pending clips or move a clip onto or past the fixed time of an already served clip or a replacement link. Once served, its playback time stays fixed.
+
+After a broadcast switch, outstanding requests from the old broadcast can still establish their spacing without changing the new broadcast’s clock. A declared discontinuity keeps the two periods separate. The first download in each period establishes its clock, even if the playlist has already moved on. After a replacement, the first unchanged clip tells the helper whether the original encoder resumed or the replacement clock continued. When a reload moves a numbered clip to a different host, the old and new links keep the same playback time. If the playlist advances before the first download finishes, the helper remembers where the earlier clips belong until it receives a video timestamp or those links expire.
 
 On desktop, FFmpeg and FFprobe can compare motion and sound. For a confirmed partial H.264/AAC overlap, libx264 re-encodes the first replacement segment and the helper retains the matching AAC packet range. If tools, time or a reliable match are missing, playback uses an ordinary cut.
 
@@ -64,7 +66,7 @@ Since 2.1.0, the worker keeps the same local playback URL and transfers the feed
 
 The helper waits for active playlist and media reads to finish before expiring playback. Each successful playlist response keeps the session available for another playlist window, even if the stream has stalled. If the player and the source have different windows, the longer one sets the session lifetime.
 
-A clip that expires during a download keeps its timestamp correction for that request. New requests for the expired clip fail. The helper discards the cached download when the old link expires, so a later broadcast can reuse the upstream URL.
+A clip that expires during a download keeps its timestamp correction for that request. New requests for the expired clip fail. Expiry drops downloads from mirrors and verified standby feeds, including those used only for a late request or a length check. The helper can reuse the same verified download until that clip expires, even if another clip expires during a retry. It rechecks standby alignment before fetching another clip from that feed. A late retry can finish but cannot refill the cache with old footage.
 
 Once playback and previously advertised segments expire, the helper releases the sources and any replacement playback process. On all platforms, reopening the same playlist URL then starts a fresh source lookup and playback clock.
 

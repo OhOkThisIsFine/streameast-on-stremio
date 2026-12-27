@@ -2,6 +2,9 @@
 //! only HTTP listener is a new loopback port. No installed add-on is contacted.
 #![cfg(all(windows, feature = "desktop"))]
 
+#[path = "support/background.rs"]
+mod background;
+
 #[path = "support/mpv.rs"]
 mod mpv;
 
@@ -9,7 +12,6 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
     fs,
-    process::Command,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -40,7 +42,7 @@ fn generate() -> Result<Vec<Vec<u8>>> {
     fs::create_dir(&dir)?;
     let result = (|| {
         let count = 4 * WINDOW; // two windows playing, one buffered, one clock offset
-        let status = Command::new("ffmpeg")
+        let status = background::command("ffmpeg")
             .current_dir(&dir)
             .args([
                 "-nostdin",
@@ -201,7 +203,7 @@ fn play(port: u16) -> Result<()> {
     );
     // Run libmpv in an isolated process so proxy settings and DLL state are
     // local to the player, leaving the test server's environment unchanged.
-    let status = Command::new(std::env::current_exe()?)
+    let status = background::command(std::env::current_exe()?)
         .args([
             "--ignored",
             "--nocapture",

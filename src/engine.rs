@@ -243,13 +243,36 @@ struct State {
     // A GET can acquire new timing while the download is in flight.
     #[cfg_attr(feature = "desktop", serde(skip))]
     readers: HashMap<String, usize>,
+    // GET and HEAD retries share the lifetime of their advertised clip, not
+    // the lifetime of unrelated downloads. A restored worker has no readers.
+    #[cfg_attr(feature = "desktop", serde(skip))]
+    expiry: HashMap<String, Arc<AtomicBool>>,
     #[cfg_attr(feature = "desktop", serde(default))]
     fallback_links: HashMap<String, Vec<String>>,
+    // Cache ownership only. Unlike mirrors, another feed must still match
+    // the current alignment evidence before we can use it again.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    standby_links: HashMap<String, Vec<String>>,
     availability: HashMap<String, Duration>,
     shifts: HashMap<String, i64>,
-    // An earlier GET may arrive after a cut, when its playlist is gone.
+    // Keep the output time for pending GETs and delivered positions alike.
+    // A replacement link can have a different raw timestamp and need a new shift.
     #[cfg_attr(feature = "desktop", serde(default))]
     pending_pts: HashMap<String, i64>,
+    // A switch can offer the same positions on an independent clock.
+    // Only retired positions need a tag; the live timeline is untagged.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    retired_timeline: HashMap<String, u64>,
+    // Only a replacement link has to agree exactly with another URL for
+    // the same clip. Ordinary duration estimates can be rounded.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    relinked: HashSet<String>,
+    // A replacement can be the only clip with a different transport clock.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    before_relink: Option<i64>,
+    // A delayed GET should use the same clock after a playlist slide.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    estimates: HashMap<String, Estimate>,
     // Before the first video timestamp, older URLs have only a position
     // relative to the beginning of the current playlist.
     #[cfg_attr(feature = "desktop", serde(default))]
@@ -283,6 +306,107 @@ struct State {
     preferred: Option<usize>,
     generation: u64,
 }
+
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
+struct Span {
+    rounding: i64,
+    shortest: i64,
+}
+
+impl Span {
+    const EMPTY: Self = Self {
+        rounding: 0,
+        shortest: i64::MAX,
+    };
+
+    // Each integer EXTINF can round by half a second (RFC 8216 §4.3.2.1).
+    // The errors add up over skipped clips, but losing a whole clip is a
+    // reset even when it is shorter than the accumulated rounding error.
+    fn plus(self, duration: i64) -> Self {
+        Self {
+            rounding: self.rounding + timing::HZ / 2,
+            shortest: self.shortest.min(duration),
+        }
+    }
+
+    fn through(self, item: &Segment) -> Self {
+        self.plus(duration_ticks(item))
+    }
+
+    // A reset may be on either side of a delayed clip. Prefer the measured
+    // clock that best fits the expected position before adjusting timestamps.
+    fn matching_shift(
+        self,
+        expected: i64,
+        raw: i64,
+        current: i64,
+        alternate: Option<(i64, Self)>,
+    ) -> Option<i64> {
+        std::iter::once((current, self))
+            .chain(alternate)
+            .filter_map(|(shift, span)| {
+                let error = delta(expected, raw + shift).abs();
+                (error <= span.rounding && error < span.shortest).then_some((error, shift))
+            })
+            .min_by_key(|&(error, _)| error)
+            .map(|(_, shift)| shift)
+    }
+}
+
+#[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
+struct Estimate {
+    #[cfg_attr(feature = "desktop", serde(default))]
+    period: u64,
+    // After a cut the position is known before this period's first GET.
+    shift: Option<i64>,
+    // An unmarked reset can put this clip on either clock. Each shift
+    // has its own rounding allowance from the response that measured it.
+    original: Option<(i64, Span)>,
+    // A replacement can supply its correction on replay, after a slide.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    pending_replacement: Option<String>,
+    // A slide can remove this clip before its next neighbour is measured.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    waiting: bool,
+    duration: i64,
+    span: Span,
+}
+
+struct Boundary {
+    offset: i64,
+    shift: Option<i64>,
+}
+
+impl Estimate {
+    fn between_resets(&self, shift: i64) -> bool {
+        self.shift != Some(shift) && self.original.is_some_and(|(old, _)| old != shift)
+    }
+
+    // Keep the clock and its rounding distance from the opposite end.
+    fn replace_shift(&mut self, shift: i64, opposite: Option<i64>) {
+        if !self.original.is_some_and(|(old, _)| opposite == Some(old)) {
+            self.original = self.shift.map(|s| (s, self.span));
+        }
+        self.shift = Some(shift);
+    }
+
+    // Positions are relative to the response that established this clock.
+    fn measure_spans(mut clips: Vec<(i64, &mut Self)>, mut backward: Span) {
+        clips.sort_unstable_by_key(|&(pos, _)| pos);
+        let split = clips.partition_point(|&(pos, _)| pos < 0);
+        let mut forward = Span::EMPTY;
+        for (_, e) in &mut clips[split..] {
+            e.span = forward;
+            forward = forward.plus(e.duration);
+        }
+        for (_, e) in clips[..split].iter_mut().rev() {
+            backward = backward.plus(e.duration);
+            e.span = backward;
+        }
+    }
+}
+
 enum MirrorRequest<'a> {
     Playlist,
     Continuation(&'a View),
@@ -297,9 +421,10 @@ struct Plan {
     timeout: Duration,
 }
 impl Plan {
-    fn fetch(&self, buffer: &Buffer) -> Result<Clip> {
+    fn fetch(&self, buffer: &Buffer, expired: Option<&AtomicBool>) -> Result<Clip> {
         let started = Instant::now();
-        let mut result = buffer.fetch(
+        let mut result = buffer.fetch_for(
+            expired,
             &self.url,
             self.backup.as_ref().map(|(url, t)| (url.as_str(), *t)),
             self.timeout,
@@ -311,7 +436,7 @@ impl Plan {
             if result.is_ok() || left.is_zero() {
                 break;
             }
-            result = buffer.fetch(other, None, left);
+            result = buffer.fetch_for(expired, other, None, left);
         }
         result
     }
@@ -343,6 +468,11 @@ fn rewind(pts: i64, segment: &Segment) -> i64 {
 fn delta(expected: i64, raw: i64) -> i64 {
     let half = (timing::MASK + 1) / 2;
     ((expected - raw + half) & timing::MASK) - half
+}
+
+// A new host can give the same numbered position a different local link.
+fn same_position(a: &Segment, b: &Segment) -> bool {
+    a.name == b.name || a.sequence.is_some() && a.sequence == b.sequence && a.compatible_timing(b)
 }
 
 impl State {
@@ -469,7 +599,7 @@ impl State {
         }
     }
 
-    fn plan(&self, segment: &Segment, url: &str, target: f64) -> Plan {
+    fn plan(&mut self, segment: &Segment, url: &str, target: f64) -> Plan {
         let current = self.active.expect("published playlist");
         let primary = &self.peers[current];
         let alternate = self
@@ -490,6 +620,7 @@ impl State {
                     .then_with(|| a.1.transfer.total_cmp(&b.1.transfer))
             });
         if let Some((i, p, proof, other)) = alternate {
+            remember_link(&mut self.standby_links, &segment.name, other.clone());
             let favor = self.preferred == Some(i)
                 || primary.failures > 0
                 || (primary.transfer >= segment.duration
@@ -572,13 +703,23 @@ impl State {
             }
             // Playlist polls can outlive a media URL's availability. A later
             // broadcast at this URL needs a fresh job. Readers keep their Arc.
+            if let Some(expired) = self.expiry.remove(name) {
+                expired.store(true, Ordering::Relaxed);
+            }
             buffer.evict(url);
             if !self.readers.contains_key(name) {
                 self.shifts.remove(name);
+                self.estimates.remove(name);
                 self.pending_pts.remove(name);
+                self.retired_timeline.remove(name);
                 self.startup_offsets.remove(name);
             }
-            self.fallback_links.remove(name);
+            // Downloads can also be cached under a mirror or standby URL.
+            for links in [&mut self.fallback_links, &mut self.standby_links] {
+                for url in links.remove(name).unwrap_or_default() {
+                    buffer.evict(&url);
+                }
+            }
             self.edits.remove(name);
             false
         });
@@ -605,85 +746,499 @@ impl State {
             _ => self.next_pts?,
         };
         for item in &segments[previous.map_or(0, |i| i + 1)..end] {
+            pts = self.projected_time(item, pts);
             self.pending_pts.insert(item.name.clone(), pts);
             pts = advance(pts, item);
         }
         Some(pts)
     }
 
-    fn clear_live_timing(&mut self) {
-        self.startup_offsets.clear();
-        let keep = |name: &String, _: &mut i64| {
-            self.retired.contains_key(name) || self.readers.contains_key(name)
-        };
-        self.pending_pts.retain(keep);
-        self.shifts.retain(keep);
+    // A newly measured duration can change the projection from the cursor,
+    // but it cannot move a shared link or jump over a fixed position.
+    fn projected_time(&self, item: &Segment, projected: i64) -> i64 {
+        if let Some(&old) = self.pending_pts.get(&item.name)
+            && (self.relinked.contains(&item.name)
+                || !self.preserves_order(&item.name, old, projected))
+        {
+            return old;
+        }
+        projected
     }
 
-    fn remember_startup(&mut self, old: &View, first: &Segment) {
-        let clips = &old.window.segments;
-        let Some(end) = clips
-            .iter()
-            .position(|s| s.name == first.name)
-            .or_else(|| adjacent(old.edge(), first).then_some(clips.len()))
-        else {
-            // No common anchor across a gap.
-            self.startup_offsets.clear();
+    fn advance_timeline(&mut self) {
+        self.startup_offsets.clear();
+        let keep =
+            |name: &String| self.retired.contains_key(name) || self.readers.contains_key(name);
+        self.pending_pts.retain(|name, _| keep(name));
+        self.shifts.retain(|name, _| keep(name));
+        self.estimates.retain(|name, _| keep(name));
+        self.retired_timeline.retain(|name, _| keep(name));
+        for name in self.pending_pts.keys() {
+            self.retired_timeline
+                .entry(name.clone())
+                .or_insert(self.generation);
+        }
+        self.generation += 1;
+        self.before_relink = None;
+        self.relinked.clear();
+    }
+
+    fn estimate(
+        &mut self,
+        item: &Segment,
+        shift: Option<i64>,
+        original: Option<i64>,
+        pending_replacement: Option<&str>,
+        waiting: bool,
+        span: Span,
+    ) {
+        if !self.relinked.contains(&item.name) && !self.shifts.contains_key(&item.name) {
+            self.estimates.insert(
+                item.name.clone(),
+                Estimate {
+                    period: item.discontinuity,
+                    shift,
+                    original: original.map(|s| (s, span)),
+                    pending_replacement: pending_replacement.map(str::to_owned),
+                    waiting,
+                    duration: duration_ticks(item),
+                    span,
+                },
+            );
+        }
+    }
+
+    // A GET for an earlier page can measure the alternate clock before the
+    // first live response. Keep that measurement through further slides.
+    fn alternate_shift(&self, first: &Segment) -> Option<i64> {
+        self.before_relink.or_else(|| {
+            self.estimates
+                .get(&first.name)
+                .filter(|e| e.period == first.discontinuity)
+                .and_then(|e| e.original.map(|(shift, _)| shift))
+        })
+    }
+
+    // Measure from the adjacent delivery, even if this position already
+    // had an estimate before its predecessor switched encoders. Only use
+    // the saved clock and its distance when the cursor has slid out.
+    fn clock_at(&self, first: &Segment, prior: Option<&Segment>) -> (Option<i64>, Span) {
+        if prior.is_none()
+            && let Some(e) = self.estimates.get(&first.name)
+        {
+            return (e.shift, e.span);
+        }
+        let span = prior.map_or(Span::EMPTY, |item| Span::EMPTY.through(item));
+        ((!self.awaiting_cut).then_some(self.shift), span)
+    }
+
+    // A cut separates clocks, not pending requests. Keep the positions in
+    // every period until a GET supplies that period's first measurement.
+    fn estimate_period<'a>(
+        &mut self,
+        clips: impl Iterator<Item = &'a Segment>,
+        period: u64,
+        mut unmeasured: Option<String>,
+        (shift, mut span): (Option<i64>, Span),
+    ) {
+        let mut clips = clips.peekable();
+        let Some(first) = clips.peek() else { return };
+        let alternate = self.alternate_shift(first);
+        for item in clips {
+            if item.discontinuity == period {
+                if self.relinked.contains(&item.name) {
+                    unmeasured = Some(item.name.clone());
+                }
+                self.estimate(item, shift, alternate, unmeasured.as_deref(), true, span);
+            } else if !self.estimates.contains_key(&item.name) {
+                self.estimate(item, None, None, None, true, span);
+            }
+            span = span.through(item);
+        }
+    }
+
+    fn timeline_positions(&self, anchor: &str) -> impl Iterator<Item = (&String, i64)> {
+        let timeline = self.retired_timeline.get(anchor);
+        self.pending_pts.iter().filter_map(move |(name, &pts)| {
+            (self.retired_timeline.get(name) == timeline).then_some((name, pts))
+        })
+    }
+
+    // Served timestamps and the time shared by two links for the same
+    // clip are fixed, even if both links have already left the playlist.
+    fn fixed_neighbors(&self, anchor: &str, origin: i64) -> (Boundary, Boundary) {
+        let mut lower = Boundary {
+            offset: i64::MIN,
+            shift: None,
+        };
+        let mut upper = Boundary {
+            offset: i64::MAX,
+            shift: None,
+        };
+        for (name, pts) in self.timeline_positions(anchor) {
+            let shift = self.shifts.get(name).copied();
+            let fixed = shift.is_some()
+                || self.relinked.contains(name)
+                || self.retired.contains_key(name) && !self.estimates.contains_key(name);
+            if !fixed {
+                continue;
+            }
+            let offset = delta(pts, origin);
+            let bound = if offset < 0 { &mut lower } else { &mut upper };
+            if offset.unsigned_abs() < bound.offset.unsigned_abs()
+                || offset == bound.offset && shift.is_some()
+            {
+                *bound = Boundary { offset, shift };
+            }
+        }
+        (lower, upper)
+    }
+
+    // A correction can fit before the next pending clip, or it can move
+    // the remaining clips together. In the latter case the last pending
+    // clip must still fit before the next fixed timestamp.
+    fn pending_space(&self, anchor: &str, origin: i64, upper: i64) -> (i64, i64) {
+        let mut first = upper;
+        let mut last = 0;
+        for (name, pts) in self.timeline_positions(anchor) {
+            if self.estimates.contains_key(name) {
+                let offset = delta(pts, origin);
+                if offset > 0 && offset < upper {
+                    first = first.min(offset);
+                    last = last.max(offset);
+                }
+            }
+        }
+        (first, upper - last)
+    }
+
+    fn preserves_order(&self, anchor: &str, expected: i64, time: i64) -> bool {
+        let offset = delta(time, expected);
+        if offset == 0 {
+            return true;
+        }
+        // Only successors can move together. Even an unmeasured predecessor
+        // needs its slot when the new clock would move this clip backwards.
+        if offset < 0 {
+            return self.timeline_positions(anchor).all(|(_, pts)| {
+                let distance = delta(pts, expected);
+                distance >= 0 || distance < offset
+            });
+        }
+        let upper = self.fixed_neighbors(anchor, expected).1.offset;
+        let (next, room) = self.pending_space(anchor, expected, upper);
+        offset < next.max(room)
+    }
+
+    // The first response on either side of a slide can reveal an unmarked
+    // encoder reset. Offer that correction to its pending neighbours without
+    // letting a retired GET move the live cursor or change a served clip.
+    fn complete_estimates(
+        &mut self,
+        anchor: &str,
+        period: u64,
+        clock: Option<(i64, i64)>,
+        skipped: &[Segment],
+    ) {
+        if self.estimates.is_empty() {
+            return;
+        }
+        let timeline = self.retired_timeline.get(anchor);
+        let Some((time, shift)) = clock else {
+            // A fixed replacement cannot measure its neighbours. Settle its successors,
+            // not the earlier clips. Those can still measure each other.
+            for (name, e) in &mut self.estimates {
+                if self.retired_timeline.get(name) == timeline
+                    && e.period == period
+                    && e.pending_replacement.is_some()
+                {
+                    e.waiting = false;
+                }
+            }
             return;
         };
+        let origin = self.pending_pts.get(anchor).copied().unwrap_or(time);
+        let (lower, upper) = self.fixed_neighbors(anchor, origin);
+        // A late response can disagree with both outer clocks. It then
+        // becomes the nearest measurement on this side of each neighbour.
+        let reset = self
+            .estimates
+            .get(anchor)
+            .is_some_and(|e| e.between_resets(shift));
+        // A retired successor settles the replacement just like a live GET.
+        // Earlier positions still need the clock from before the replacement.
+        let settled = self
+            .estimates
+            .get(anchor)
+            .and_then(|e| e.pending_replacement.clone())
+            .filter(|name| {
+                self.pending_pts
+                    .get(name)
+                    .is_some_and(|&t| delta(origin, t) > 0)
+            });
+        if settled.as_ref() == Some(&self.last) {
+            self.relinked.remove(&self.last);
+            self.before_relink = None;
+            self.shift = shift;
+        }
+        // New clips between the previous window and this GET do not have
+        // estimates yet, but their durations still count for retired URLs.
+        let backward = skipped
+            .iter()
+            .rev()
+            .take_while(|s| s.discontinuity == period && !self.estimates.contains_key(&s.name))
+            .fold(Span::EMPTY, Span::through);
+        let mut clips = Vec::new();
+        for (name, e) in &mut self.estimates {
+            if e.period != period || self.retired_timeline.get(name) != timeline {
+                continue;
+            }
+            let Some(start) = self.pending_pts.get(name) else {
+                continue;
+            };
+            let offset = delta(*start, origin);
+            if offset <= lower.offset || offset >= upper.offset {
+                continue;
+            }
+            let middle = reset && e.between_resets(shift);
+            if !e.waiting && !middle {
+                continue;
+            }
+            if offset >= 0 && settled.is_some() && e.pending_replacement == settled {
+                e.pending_replacement = None;
+                e.original = None;
+                e.shift = Some(shift);
+            }
+            let new_clock = e.shift != Some(shift) && (e.original.is_none() || middle);
+            if new_clock {
+                e.replace_shift(shift, if offset < 0 { lower.shift } else { upper.shift });
+            }
+            // At startup even the first live GET can be on the far side of
+            // a reset. A late GET can still supply the other clock.
+            e.waiting = e.original.is_none() && e.pending_replacement.is_none();
+            // Once a delayed clip measures the old clock more precisely,
+            // count the remaining durations from it, not the older origin.
+            let forward = offset >= 0 && e.shift == Some(shift);
+            if new_clock || forward {
+                clips.push((offset, e));
+            }
+        }
+        Estimate::measure_spans(clips, backward);
+    }
+
+    fn estimate_earlier(
+        &mut self,
+        clips: &[Segment],
+        next: &Segment,
+        mut shift: i64,
+        prior: Option<i64>,
+        mut forward: Span,
+    ) {
+        // Walk backwards on the measured clock, returning to the original
+        // encoder only on the far side of the replacement, not before it.
+        let mut backward = Span::EMPTY;
+        let mut following = next;
+        for earlier in clips.iter().rev() {
+            if earlier.discontinuity != following.discontinuity {
+                if !self.estimates.contains_key(&earlier.name) {
+                    self.estimate(earlier, None, None, None, true, Span::EMPTY);
+                }
+                continue;
+            }
+            if self.relinked.contains(&following.name) {
+                shift = self.before_relink.unwrap_or(shift);
+            }
+            // A reset with no discontinuity tag could be on either side
+            // of the skipped clip. Keep both measured clocks until its GET.
+            backward = backward.through(earlier);
+            let original = self.before_relink.or(prior).filter(|&old| old != shift);
+            // A replacement can settle its successors, not the clock
+            // of the earlier clips. They can still measure each other.
+            self.estimate(
+                earlier,
+                Some(shift),
+                original,
+                None,
+                original.is_none(),
+                backward,
+            );
+            following = earlier;
+        }
+        // Only a prior GET in the same period can establish a forward
+        // span. Across a cut the latest GET is the measured origin.
+        if prior.is_some() && forward.rounding != 0 {
+            for item in clips
+                .iter()
+                .take_while(|s| s.discontinuity == next.discontinuity)
+            {
+                if let Some(e) = self.estimates.get_mut(&item.name) {
+                    if let Some((_, span)) = &mut e.original {
+                        *span = forward;
+                    } else {
+                        e.span = forward;
+                    }
+                }
+                forward = forward.through(item);
+            }
+        }
+    }
+
+    fn remember_startup(&mut self, clips: &[Segment], end: usize, view: &View) {
         let elapsed = clips[..end].iter().fold(0, advance);
         for offset in self.startup_offsets.values_mut() {
             *offset = (*offset - elapsed) & timing::MASK;
         }
-        let mut offset = 0;
-        for clip in clips[..end].iter().rev() {
-            offset = rewind(offset, clip);
-            self.startup_offsets.insert(clip.name.clone(), offset);
+        let first = &view.window.segments[0];
+        // An unchanged prefix can still precede a replaced URL. Its original
+        // link may provide the first timestamp, even without a window slide.
+        if end == 0 && !self.estimates.contains_key(&first.name) {
+            self.estimate(first, None, None, None, true, Span::EMPTY);
+        }
+        // A slide can retire a whole period before any response arrives.
+        // Each period needs its own positions. Only the one supplying the
+        // first response will have a known clock at startup.
+        for group in clips[..end].chunk_by(|a, b| a.discontinuity == b.discontinuity) {
+            self.estimate_period(
+                group.iter().chain(std::iter::once(first)),
+                group[0].discontinuity,
+                self.pending_replacement(&group[0], None),
+                (None, Span::EMPTY),
+            );
+        }
+        // Replaced links can fall on either side of the new window start.
+        let mut offset = -elapsed & timing::MASK;
+        for clip in clips {
+            if !view.links.contains_key(&clip.name) {
+                self.startup_offsets.insert(clip.name.clone(), offset);
+            }
+            offset = advance(offset, clip);
         }
     }
 
-    fn resolve_startup(&mut self, start: i64) {
+    fn resolve_startup(&mut self, start: i64, period: Option<u64>, offset: i64, backward: Span) {
+        let mut replacements = HashSet::new();
+        let first = self.view.as_ref().map(|v| &v.window.segments[0].name);
+        let clips = self
+            .estimates
+            .iter_mut()
+            .filter_map(|(name, e)| {
+                let position = if Some(name) == first {
+                    0
+                } else {
+                    delta(*self.startup_offsets.get(name)?, 0)
+                };
+                // Both links are fixed, but their duration still counts once.
+                // Positions beyond the first live clip are in the caller's span.
+                if !e.waiting && (position > 0 || !replacements.insert(position)) {
+                    return None;
+                }
+                // Across a cut only the position is known until a GET
+                // measures that period's clock.
+                e.shift = (Some(e.period) == period).then_some(self.shift);
+                e.original = None;
+                Some((position - offset, e))
+            })
+            .collect();
+        Estimate::measure_spans(clips, backward);
+        self.estimates
+            .retain(|name, e| e.waiting || !self.startup_offsets.contains_key(name));
         for (name, offset) in self.startup_offsets.drain() {
             self.pending_pts
                 .insert(name, (start + offset) & timing::MASK);
         }
     }
 
+    // A replacement's own timestamp cannot tell us which encoder supplies
+    // its successor, even when this is the first response at startup.
+    fn pending_replacement(&self, first: &Segment, last: Option<usize>) -> Option<String> {
+        if self.relinked.contains(&self.last) {
+            return Some(self.last.clone());
+        }
+        self.estimates
+            .get(&first.name)
+            .filter(|_| last.is_none())
+            .and_then(|e| e.pending_replacement.clone())
+    }
+
+    fn preserve_timing(&mut self, old: &View, view: &View) {
+        // Time outgoing links before moving the cursor or losing an anchor.
+        let clips = &old.window.segments;
+        let last = clips.iter().rposition(|s| s.name == self.last);
+        let first = &view.window.segments[0];
+        let overlap = clips.iter().position(|s| same_position(s, first));
+        if clips[last.unwrap_or(0)..]
+            .iter()
+            .any(|s| !view.links.contains_key(&s.name))
+        {
+            if let Some(end) = self.remember_pts(clips, clips.len(), last) {
+                let successor = adjacent(old.edge(), first).then_some(first);
+                if successor.is_some() {
+                    self.pending_pts.insert(first.name.clone(), end);
+                }
+                let remaining = &clips[last.map_or(0, |i| i + 1)..];
+                let next = remaining.first().unwrap_or(first);
+                // A retired response can measure a new period without moving
+                // the cursor. Only an adjacent predecessor still anchors it.
+                let prior = self
+                    .last_played(old)
+                    .filter(|p| last.is_some() || adjacent(p, next));
+                // A replacement at the window start has an exact timestamp
+                // rather than an estimate. Its successors still need a clock,
+                // even if a retired GET timed the window before the first live GET.
+                let period = prior.map_or(next.discontinuity, |clip| clip.discontinuity);
+                self.estimate_period(
+                    remaining.iter().chain(successor),
+                    period,
+                    self.pending_replacement(&clips[0], last),
+                    self.clock_at(next, prior),
+                );
+            } else if self.last.is_empty() {
+                if let Some(start) =
+                    overlap.or_else(|| adjacent(old.edge(), first).then_some(clips.len()))
+                {
+                    self.remember_startup(clips, start, view);
+                } else {
+                    self.startup_offsets.clear();
+                }
+            }
+        }
+        // Carry timing, never bytes, between links for the same position.
+        // The last delivery can already have slid out of both windows.
+        if let Some(start) = overlap {
+            for (prior, moved) in clips[start..].iter().zip(&view.window.segments) {
+                if prior.name == moved.name || !same_position(prior, moved) {
+                    continue;
+                }
+                self.estimates.remove(&moved.name);
+                if let Some(&offset) = self.startup_offsets.get(&prior.name) {
+                    // Either link can supply the first timestamp after both
+                    // retire. Retain the period but never round either link.
+                    self.startup_offsets.insert(moved.name.clone(), offset);
+                    for link in [prior, moved] {
+                        self.estimate(link, None, None, None, false, Span::EMPTY);
+                    }
+                } else {
+                    self.estimates.remove(&prior.name);
+                }
+                self.relinked.insert(moved.name.clone());
+                if prior.name == self.last {
+                    self.last.clone_from(&moved.name);
+                    self.used.insert(moved.name.clone());
+                    if let Some(next) = self.next_pts {
+                        self.pending_pts
+                            .insert(moved.name.clone(), rewind(next, moved));
+                    }
+                } else if let Some(&pts) = self.pending_pts.get(&prior.name) {
+                    self.pending_pts.insert(moved.name.clone(), pts);
+                }
+            }
+        }
+    }
+
     fn publish(&mut self, view: View) -> String {
         let now = Instant::now();
         if let Some(old) = self.view.take() {
-            // A host change can give the last numbered position a separate
-            // link. Carry the cursor and its time without reusing its bytes.
-            if !view.links.contains_key(&self.last)
-                && let Some(last) = old.window.get(&self.last)
-                && last.sequence.is_some()
-                && let Some(moved) = view
-                    .window
-                    .segments
-                    .iter()
-                    .find(|clip| clip.sequence == last.sequence && clip.compatible_timing(last))
-            {
-                self.last.clone_from(&moved.name);
-                self.used.insert(moved.name.clone());
-                if let Some(next) = self.next_pts {
-                    self.pending_pts
-                        .insert(moved.name.clone(), rewind(next, moved));
-                }
-            }
-            // Preserve the clock of outstanding URLs before a slide or
-            // handoff removes the anchor needed to calculate it.
-            if !view.links.contains_key(&self.last) {
-                let clips = &old.window.segments;
-                let last = clips.iter().rposition(|s| s.name == self.last);
-                let first = &view.window.segments[0];
-                if let Some(end) = self.remember_pts(clips, clips.len(), last) {
-                    if adjacent(old.edge(), first) {
-                        self.pending_pts.insert(first.name.clone(), end);
-                    }
-                } else if self.last.is_empty() {
-                    self.remember_startup(&old, first);
-                }
-            }
+            self.preserve_timing(&old, &view);
             // Keep the last delivery's program date for replay checks across
             // gaps. Only adjacent clips inherit its decoder clock directly.
             self.predecessor = self
@@ -702,15 +1257,27 @@ impl State {
         let duration = view.window.duration();
         for item in &view.window.segments {
             self.retired.remove(&item.name);
-            self.startup_offsets.remove(&item.name);
+            self.retired_timeline.remove(&item.name);
             let span = interval(duration + item.duration);
             let available = self.availability.entry(item.name.clone()).or_default();
             *available = (*available).max(span);
         }
+        // A speculative successor may never have been published.
+        self.standby_links
+            .retain(|name, _| view.links.contains_key(name) || self.retired.contains_key(name));
+        self.relinked
+            .retain(|s| *s == self.last || view.links.contains_key(s));
         self.used.retain(|s| view.links.contains_key(s));
         let body = view.player_body();
         self.view = Some(view);
         body
+    }
+
+    fn begin_read(&mut self, name: &str, deliver: bool) -> Arc<AtomicBool> {
+        if deliver {
+            *self.readers.entry(name.to_owned()).or_default() += 1;
+        }
+        self.expiry.entry(name.into()).or_default().clone()
     }
 
     // A slide can assign the clock after a GET starts. Release it only after
@@ -720,48 +1287,159 @@ impl State {
         source: Option<usize>,
         name: &str,
         clip: Option<&Clip>,
-    ) -> Option<impl FnOnce(&Bytes) -> Bytes + use<>> {
-        // A retired URL can supply the very first clock without moving the
-        // live cursor. Its position fixes the start of the current page.
-        if let Some(&offset) = self.startup_offsets.get(name)
-            && let Some(raw) = clip.and_then(|c| timing::first_video(&c.bytes))
-            && let Some(view) = &self.view
-        {
-            let start = (raw - offset) & timing::MASK;
-            self.pending_pts
-                .insert(view.window.segments[0].name.clone(), start);
-            self.resolve_startup(start);
-        }
+    ) -> Option<i64> {
         let listed = self
             .view
             .as_ref()
             .is_some_and(|v| v.links.contains_key(name));
-        let replay =
-            (source.is_none() || !listed || self.active != source || self.used.contains(name))
-                .then(|| self.replay(name));
+        let replaying =
+            source.is_none() || !listed || self.active != source || self.used.contains(name);
+        let replay = replaying.then(|| {
+            let pts = clip.and_then(|c| timing::first_video(&c.bytes));
+            // A retired URL can supply the very first clock. Its position
+            // fixes the start of the current page, not the live cursor.
+            let startup = self.startup_offsets.get(name).copied();
+            if let Some(offset) = startup
+                && let Some(raw) = pts
+                && let Some(view) = &self.view
+            {
+                let start = (raw - offset) & timing::MASK;
+                self.pending_pts
+                    .insert(view.window.segments[0].name.clone(), start);
+                let period = self.estimates.get(name).map(|e| e.period);
+                // The first estimate includes its own duration. Count only
+                // the intervening clips if our anchor is later in this view.
+                let position = delta(offset, 0);
+                let backward = view
+                    .window
+                    .segments
+                    .iter()
+                    .skip(1)
+                    .take_while(|s| {
+                        position > 0 && self.startup_offsets.get(&s.name) != Some(&offset)
+                    })
+                    .fold(Span::EMPTY, Span::through);
+                self.resolve_startup(start, period, position, backward);
+            }
+            let shift = self.replay_shift(name, None, pts);
+            if pts.is_some() && self.estimates.contains_key(name) {
+                self.record_late_timing(name, pts, shift);
+            } else if pts.is_some()
+                && self.pending_pts.contains_key(name)
+                && !self.shifts.contains_key(name)
+            {
+                // The replacement may be the current cursor or already retired.
+                // Share its shift without advancing playback or moving the clip.
+                if self.last == name && self.relinked.contains(name) {
+                    self.before_relink.get_or_insert(self.shift);
+                    self.shift = shift;
+                }
+                for e in self
+                    .estimates
+                    .values_mut()
+                    .filter(|e| e.waiting && e.pending_replacement.as_deref() == Some(name))
+                {
+                    e.replace_shift(shift, None);
+                }
+                self.shifts.insert(name.into(), shift);
+            }
+            shift
+        });
         let readers = self.readers.get_mut(name).unwrap();
         *readers -= 1;
         if *readers == 0 {
             self.readers.remove(name);
             if !listed && !self.retired.contains_key(name) {
                 self.shifts.remove(name);
+                self.estimates.remove(name);
                 self.pending_pts.remove(name);
+                self.retired_timeline.remove(name);
                 self.startup_offsets.remove(name);
             }
         }
         replay
     }
 
-    // Capture the final timing before pruning.
-    fn replay(&self, name: &str) -> impl FnOnce(&Bytes) -> Bytes + use<> {
-        let expected = self.pending_pts.get(name).copied();
-        let shift = self.shifts.get(name).copied().unwrap_or_default();
-        move |bytes| {
-            let offset = expected
-                .and_then(|pts| timing::first_video(bytes).map(|raw| delta(pts, raw)))
-                .unwrap_or(shift);
-            shifted(bytes, offset).0
+    // Capture timing before pruning. Only a delivery or a replacement URL
+    // has an exact time. For a late clip on the same clock, keep the measured
+    // spacing within the precision of a rounded playlist duration.
+    fn replay_shift(&self, name: &str, projected: Option<i64>, pts: Option<i64>) -> i64 {
+        let expected = self.pending_pts.get(name).copied().or(projected);
+        let estimate = self.estimates.get(name);
+        match (expected.zip(pts), estimate) {
+            (Some((expected, raw)), estimate) => estimate
+                .and_then(|e| e.span.matching_shift(expected, raw, e.shift?, e.original))
+                .filter(|&shift| self.preserves_order(name, expected, raw + shift))
+                .unwrap_or_else(|| delta(expected, raw)),
+            (None, Some(e)) => e.shift.unwrap_or_default(),
+            (None, None) => self.shifts.get(name).copied().unwrap_or_default(),
         }
+    }
+
+    fn record_late_timing(&mut self, name: &str, pts: Option<i64>, shift: i64) {
+        if let Some(raw) = pts
+            && let Some(e) = self.estimates.get(name)
+            && (e.waiting || e.between_resets(shift))
+        {
+            let time = (raw + shift) & timing::MASK;
+            self.complete_estimates(name, e.period, Some((time, shift)), &[]);
+        }
+        self.record_timing(name, pts, shift);
+    }
+
+    // Refine the pending positions on this clock, not the next encoder's
+    // rounding origin. Only move a different clock if the previous clip
+    // would otherwise overtake it. Fixed timestamps never move.
+    fn adjust_pending(&mut self, name: &str, origin: i64, time: i64, shift: i64) {
+        let upper = self.fixed_neighbors(name, origin).1.offset;
+        let timeline = self.retired_timeline.get(name);
+        let period = self.estimates.get(name).map(|e| e.period);
+        let mut pending = Vec::new();
+        for (key, start) in &mut self.pending_pts {
+            if self.retired_timeline.get(key) != timeline {
+                continue;
+            }
+            let Some(e) = self.estimates.get(key) else {
+                continue;
+            };
+            let offset = delta(*start, origin);
+            if offset > 0 && offset < upper {
+                let independent = e.original.is_some()
+                    || e.shift
+                        .is_some_and(|s| s != shift || Some(e.period) != period);
+                pending.push((offset, independent, start));
+            }
+        }
+        pending.sort_unstable_by_key(|&(offset, ..)| offset);
+        let correction = delta(time, origin);
+        let mut last = correction;
+        let mut count = 0;
+        for &(offset, independent, _) in &pending {
+            if independent && last < offset {
+                break;
+            }
+            last = offset + correction;
+            count += 1;
+        }
+        if last < upper {
+            for (offset, _, start) in pending.into_iter().take(count) {
+                *start = (time + offset) & timing::MASK;
+            }
+        }
+    }
+
+    fn record_timing(&mut self, name: &str, pts: Option<i64>, shift: i64) {
+        if let Some(raw) = pts {
+            let time = (raw + shift) & timing::MASK;
+            if let Some(&origin) = self.pending_pts.get(name)
+                && time != origin
+            {
+                self.adjust_pending(name, origin, time, shift);
+            }
+            self.pending_pts.insert(name.into(), time);
+        }
+        self.estimates.remove(name);
+        self.shifts.insert(name.into(), shift);
     }
 
     fn deliver(&mut self, item: &Segment, view: &View, clip: &Clip) -> Bytes {
@@ -770,7 +1448,15 @@ impl State {
         let index = segments.iter().position(|s| s.name == item.name).unwrap();
         let before = &segments[..index];
         let previous = before.iter().rposition(|s| s.name == self.last);
-        let expected = self.remember_pts(segments, index, previous);
+        let exact = self
+            .pending_pts
+            .get(&item.name)
+            .copied()
+            .filter(|_| self.relinked.contains(&item.name));
+        let expected = self
+            .remember_pts(segments, index, previous)
+            .map(|pts| self.projected_time(item, pts))
+            .or(exact);
         let predecessor = self
             .predecessor
             .take()
@@ -785,14 +1471,65 @@ impl State {
         // Parallel GETs can cross a cut or encoder reset out of order. next_pts
         // belongs to the first unseen clip, not necessarily the one that arrived.
         let pts = timing::first_video(&clip.bytes);
-        if self.awaiting_cut || (prior.is_none() && expected.is_some()) {
+        let first = &segments[0];
+        let skipped = &before[first_unseen..];
+        let unmeasured = self.pending_replacement(first, previous);
+        let crosses_relink =
+            unmeasured.is_some() || skipped.iter().any(|s| self.relinked.contains(&s.name));
+        // Only the replacement itself must agree exactly with the old URL.
+        // If its successor arrived first, its clock may still be continuous.
+        let reference = prior.or_else(|| {
+            (crosses_relink || self.estimates.contains_key(&first.name)).then_some(first)
+        });
+        let clock = self.clock_at(&segments[first_unseen], prior);
+        let (measured, span) = clock;
+        if expected.is_some()
+            && let Some(anchor) = reference
+            && anchor.discontinuity != item.discontinuity
+        {
+            self.estimate_period(skipped.iter(), anchor.discontinuity, unmeasured, clock);
+        }
+        // A retired GET may have established the clock on the far side of a
+        // discontinuity without advancing the live cursor.
+        if let Some(shift) = measured {
+            self.shift = shift;
+        }
+        // A retired GET after a broadcast switch can measure the new
+        // encoder without taking the live cursor out of handoff mode.
+        let unmeasured = measured.is_none();
+        let cut = unmeasured || reference.is_some_and(|p| p.discontinuity != item.discontinuity);
+        let earlier_shift = reference.filter(|_| !cut).map(|_| self.shift);
+        if cut {
+            // Never compare the new period with a pre-cut replacement.
+            self.before_relink = None;
+        } else if crosses_relink || exact.is_some() {
+            self.before_relink = self.alternate_shift(first).or(Some(self.shift));
+        }
+        if self.awaiting_cut && unmeasured
+            || exact.is_some()
+            || reference.is_none() && expected.is_some()
+        {
             self.shift = expected
                 .zip(pts)
                 .map_or(0, |(expected, raw)| delta(expected, raw));
-        } else if let (Some(prior), Some(expected), Some(raw)) = (prior, expected, pts) {
-            // Correct whole-segment errors without chasing rounding jitter.
-            let error = delta(expected, raw + self.shift);
-            if error.abs() >= duration_ticks(prior) || prior.discontinuity != item.discontinuity {
+        } else if let (Some(expected), Some(raw)) = (expected, pts) {
+            let alternate = if previous.is_none() && first.discontinuity == item.discontinuity {
+                self.alternate_shift(first)
+            } else {
+                self.before_relink
+            };
+            let distance = skipped.iter().fold(span, Span::through);
+            if !cut
+                && let Some(shift) = distance.matching_shift(
+                    expected,
+                    raw,
+                    self.shift,
+                    alternate.map(|s| (s, distance)),
+                )
+                && self.preserves_order(&item.name, expected, raw + shift)
+            {
+                self.shift = shift;
+            } else {
                 self.counters.resets += 1;
                 self.shift = delta(expected, raw);
             }
@@ -814,11 +1551,23 @@ impl State {
                 start = rewind(start, earlier);
                 self.pending_pts.insert(earlier.name.clone(), start);
             }
-            self.resolve_startup(start);
+            self.resolve_startup(
+                start,
+                Some(item.discontinuity),
+                0,
+                before.iter().fold(Span::EMPTY, Span::through),
+            );
+        }
+        let following = pts
+            .filter(|_| exact.is_none())
+            .map(|raw| ((raw + shift) & timing::MASK, shift));
+        self.complete_estimates(&item.name, item.discontinuity, following, skipped);
+        self.estimate_earlier(skipped, item, shift, earlier_shift, span);
+        if pts.is_some() && !self.relinked.contains(&item.name) {
+            self.before_relink = None;
         }
         self.next_pts = pts.map(|t| advance(t + shift, item));
-        self.pending_pts.remove(&item.name);
-        self.shifts.insert(item.name.clone(), shift);
+        self.record_timing(&item.name, pts, shift);
         if let Some(last) = self.last_delivery
             && (self.awaiting_cut || !self.last.is_empty())
         {
@@ -940,14 +1689,13 @@ impl Engine {
             s.last_access = None;
             s.delivered_until = None;
             s.used.clear();
-            s.clear_live_timing();
+            s.advance_timeline();
             s.clear_failures();
             s.shift = 0;
             s.awaiting_cut = false;
             s.next_pts = None;
             s.play_until = None;
             s.preferred = None;
-            s.generation += 1;
             for p in &mut s.peers {
                 p.evidence = None;
             }
@@ -1252,13 +2000,20 @@ impl Engine {
             let Some(result) = validate(&replacement, &loaded.view) else {
                 continue;
             };
-            // If the request cannot change playback, another mirror could
-            // only repeat a successful download.
-            if check {
-                return Some((replacement, result));
+            // A current mirror may supersede an earlier rescue. The first
+            // download still belongs to this clip and must expire with it.
+            let prior =
+                selected.replace((backup, url, loaded, splice, replacement, result, current));
+            if let Some(item) = missing
+                && let Some((_, _, _, _, earlier, ..)) = prior
+            {
+                remember_link(
+                    &mut self.state.lock().unwrap().fallback_links,
+                    &item.name,
+                    earlier.links[&item.name].clone(),
+                );
             }
-            selected = Some((backup, url, loaded, splice, replacement, result, current));
-            if current {
+            if check || current {
                 break;
             }
             if missing.is_some() {
@@ -1270,18 +2025,15 @@ impl Engine {
         }
         let (backup, url, loaded, splice, replacement, result, current) = selected?;
         let mut s = self.state.lock().unwrap();
-        let stale = obsolete(&s);
-        if stale || (missing.is_some() && (!current || s.peers[i].ended())) {
-            // A clip rescue must not end a live feed, roll it back, or
-            // replace a known ending before its continuation is validated.
+        if check || obsolete(&s) || (missing.is_some() && (!current || s.peers[i].ended())) {
+            // A late GET or HEAD cannot switch the live feed. Its mirror
+            // download still belongs to this clip and must expire with it.
             let item = missing?;
-            if !stale {
-                remember_link(
-                    &mut s.fallback_links,
-                    &item.name,
-                    replacement.links[&item.name].clone(),
-                );
-            }
+            remember_link(
+                &mut s.fallback_links,
+                &item.name,
+                replacement.links[&item.name].clone(),
+            );
             return Some((replacement, result));
         }
         if let MirrorRequest::Continuation(end) = request
@@ -1468,7 +2220,7 @@ impl Engine {
             }
         }
         if let Some((item, plan)) = plan
-            && plan.fetch(&self.buffer).is_err()
+            && plan.fetch(&self.buffer, None).is_err()
         {
             // A segment can be advertised before its media is available. Recheck
             // the remaining buffer after the failed read, including a retry budget.
@@ -1522,7 +2274,7 @@ impl Engine {
     }
 
     fn read_segment(self: &Arc<Self>, name: &str, deliver: bool) -> Result<Bytes> {
-        let (i, original, item, plan, edited) = {
+        let (i, original, item, plan, edited, expired) = {
             let mut s = self.state.lock().unwrap();
             s.prune(&self.buffer);
             let view = s.view.as_ref().context("no playlist")?;
@@ -1530,11 +2282,10 @@ impl Engine {
             let Some(item) = view.window.get(name).cloned() else {
                 if let Some((url, _)) = s.retired.get(name) {
                     let plan = s.link_plan(name, url, None, SOCKET_TIMEOUT / 2, SOCKET_TIMEOUT);
-                    if deliver {
-                        *s.readers.entry(name.to_owned()).or_default() += 1;
-                    }
+                    let expired = s.begin_read(name, deliver);
                     drop(s);
-                    let result = edited.map_or_else(|| plan.fetch(&self.buffer), Ok);
+                    let result =
+                        edited.map_or_else(|| plan.fetch(&self.buffer, Some(&expired)), Ok);
                     if !deliver {
                         return Ok(result?.bytes);
                     }
@@ -1544,24 +2295,24 @@ impl Engine {
                         .unwrap()
                         .finish_read(None, name, result.as_ref().ok())
                         .unwrap();
-                    return Ok(replay(&result?.bytes));
+                    return Ok(shifted(&result?.bytes, replay).0);
                 }
                 s.counters.missed += 1;
                 bail!("unknown segment")
             };
             let i = s.active.context("no source")?;
-            let mut plan = s.plan(&item, &view.links[name], view.window.target);
-            if s.peers.len() == 1 || s.peers[i].ended() || !view.window.live || s.last.is_empty() {
+            let original = view.links[name].clone();
+            let live = view.window.live;
+            let target = view.window.target;
+            let mut plan = s.plan(&item, &original, target);
+            if s.peers.len() == 1 || s.peers[i].ended() || !live || s.last.is_empty() {
                 plan.timeout = SOCKET_TIMEOUT;
             }
-            let original = view.links[name].clone();
-            if deliver {
-                *s.readers.entry(name.to_owned()).or_default() += 1;
-            }
-            (i, original, item, plan, edited)
+            let expired = s.begin_read(name, deliver);
+            (i, original, item, plan, edited, expired)
         };
         let result = edited
-            .map_or_else(|| plan.fetch(&self.buffer), Ok)
+            .map_or_else(|| plan.fetch(&self.buffer, Some(&expired)), Ok)
             .or_else(|err| {
                 self.recover_segment(i, &item, &original, plan.timeout, deliver)
                     .ok_or(err)
@@ -1575,36 +2326,13 @@ impl Engine {
         let clip = result?;
         if let Some(replay) = replay {
             drop(s);
-            return Ok(replay(&clip.bytes));
+            return Ok(shifted(&clip.bytes, replay).0);
         }
         if let Some(span) = s.through_cursor(name) {
-            // A reset can fall between two parallel requests. Check the later
-            // adjustment against the output clock without rewinding the cursor.
-            let offset = span
-                .iter()
-                .skip(1)
-                .take_while(|seg| seg.discontinuity == item.discontinuity)
-                .filter(|seg| s.used.contains(&seg.name))
-                .find_map(|seg| s.shifts.get(&seg.name).copied());
-            let expected = s
-                .pending_pts
-                .get(name)
-                .copied()
-                .or_else(|| Some(span.iter().fold(s.next_pts?, rewind)));
-            // Without a shift from this continuity period, even a small
-            // clock reset needs correction. Zero is a valid measured shift.
-            let offset = if let (Some(expected), Some(raw)) =
-                (expected, timing::first_video(&clip.bytes))
-                && offset
-                    .is_none_or(|shift| delta(expected, raw + shift).abs() >= duration_ticks(&item))
-            {
-                delta(expected, raw)
-            } else {
-                offset.unwrap_or_default()
-            };
-            let (output, shift) = shifted(&clip.bytes, offset);
-            s.pending_pts.remove(name);
-            s.shifts.insert(name.into(), shift);
+            let projected = s.next_pts.map(|pts| span.iter().fold(pts, rewind));
+            let pts = timing::first_video(&clip.bytes);
+            let (output, shift) = shifted(&clip.bytes, s.replay_shift(name, projected, pts));
+            s.record_late_timing(name, pts, shift);
             s.used.insert(name.into());
             s.counters.delivered += clip.bytes.len() as u64;
             return Ok(output);
@@ -2163,7 +2891,6 @@ impl Engine {
                 s.last_media = None;
                 s.clear_failures();
                 s.preferred = None;
-                s.generation += 1;
                 for peer in &mut s.peers {
                     peer.evidence = None;
                     peer.sampled = None;
@@ -2178,7 +2905,7 @@ impl Engine {
                 let body = s.publish(local);
                 // Keep the last delivered time across switches until a new
                 // clip actually reaches the player.
-                s.clear_live_timing();
+                s.advance_timeline();
                 s.last.clear();
                 s.predecessor = None;
                 s.awaiting_cut = s.last_delivery.is_some();

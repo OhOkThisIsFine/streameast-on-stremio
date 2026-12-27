@@ -313,6 +313,7 @@ fn shortcut_reopen_cannot_race_the_final_tray_snapshot() {
     use std::{
         fs::{self, TryLockError},
         io::{BufRead, BufReader, Read, Write},
+        os::windows::process::CommandExt,
         process::Stdio,
     };
 
@@ -334,6 +335,7 @@ fn shortcut_reopen_cannot_race_the_final_tray_snapshot() {
     let root = env::temp_dir().join(format!("launcher-reopen-{:x}", rand::random::<u128>()));
     fs::create_dir(&root).unwrap();
     let mut child = Command::new(env::current_exe().unwrap())
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
         .args([
             "--exact",
             "shortcut_reopen_cannot_race_the_final_tray_snapshot",

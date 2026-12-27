@@ -1,6 +1,9 @@
 //! Exercise Stremio's wire format via a private ephemeral listener and in-memory feeds.
 #![cfg(feature = "desktop")]
 
+#[path = "support/background.rs"]
+mod background;
+
 use anyhow::{Result, bail};
 use reqwest::{
     Method,
@@ -352,6 +355,9 @@ fn lazy_upcoming_checks_keep_the_url_without_holding_a_player() {
     let upcoming = "/stream/tv/streameast:mlb:game-2.json";
     let response = local.json(upcoming);
     assert_eq!(local.json(upcoming), response);
+    let lookup = &local.json("/diagnostics.json")["lookups"][0];
+    let first = lookup["firstSourceSeconds"].as_f64().unwrap();
+    assert!(first <= lookup["allSourcesSeconds"].as_f64().unwrap());
     assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
     let path = response["streams"][0]["url"]
         .as_str()
@@ -818,9 +824,9 @@ fn native_hls_keeps_playing_across_catalog_changes() {
 fn worker_command() -> Command {
     if cfg!(target_os = "android") {
         // build-android.ps1 copies the worker next to the suite on the device.
-        Command::new(std::env::current_exe().unwrap().with_extension("worker"))
+        background::command(std::env::current_exe().unwrap().with_extension("worker"))
     } else {
-        Command::new(env!("CARGO_BIN_EXE_streameast"))
+        background::command(env!("CARGO_BIN_EXE_streameast"))
     }
 }
 

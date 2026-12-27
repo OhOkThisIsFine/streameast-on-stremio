@@ -194,9 +194,13 @@ impl Buffer {
         };
         self.cache.get_mut().unwrap().insert(url, Arc::new(job));
     }
-    fn get(&self, url: &str) -> Arc<Job> {
+    fn get(&self, url: &str, expired: Option<&AtomicBool>) -> Arc<Job> {
         let mut jobs = self.cache.lock().unwrap();
-        if let Some(job) = jobs.get(url)
+        // A delayed retry may start after a URL expired. Finish the old
+        // request privately without reading or repopulating the new cache.
+        let shared = !expired.is_some_and(|e| e.load(Ordering::Relaxed));
+        if shared
+            && let Some(job) = jobs.get(url)
             && !matches!(job.slot.lock().unwrap().result, Some(None))
         {
             return job.clone();
@@ -207,7 +211,9 @@ impl Buffer {
             slot: slot.clone(),
             stop: stop.clone(),
         });
-        jobs.insert(url.to_string(), job.clone());
+        if shared {
+            jobs.insert(url.to_string(), job.clone());
+        }
         let url = url.to_owned();
         let loader = self.loader.clone();
         let bytes = self.transferred.clone();
@@ -237,7 +243,7 @@ impl Buffer {
         job
     }
     pub fn prefetch(&self, url: &str) {
-        self.get(url);
+        self.get(url, None);
     }
     pub fn fetch(
         &self,
@@ -245,10 +251,19 @@ impl Buffer {
         backup: Option<(&str, Duration)>,
         timeout: Duration,
     ) -> Result<Clip> {
+        self.fetch_for(None, url, backup, timeout)
+    }
+    pub(crate) fn fetch_for(
+        &self,
+        expired: Option<&AtomicBool>,
+        url: &str,
+        backup: Option<(&str, Duration)>,
+        timeout: Duration,
+    ) -> Result<Clip> {
         let start = Instant::now();
         let remaining = || timeout.saturating_sub(start.elapsed());
         let (tx, rx) = mpsc::channel();
-        let first = self.get(url);
+        let first = self.get(url, expired);
         first.subscribe(&tx, false);
         let alt = backup.filter(|(other, _)| *other != url);
         let wait = alt
@@ -262,7 +277,7 @@ impl Buffer {
             self.forget(url, &first);
             bail!("segment unavailable")
         };
-        let second = self.get(other);
+        let second = self.get(other, expired);
         second.subscribe(&tx, true);
         let pending = if response.is_ok() { 1 } else { 2 };
         for _ in 0..pending {
