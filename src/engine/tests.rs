@@ -3841,13 +3841,14 @@ fn startup_links(middle: i64) -> (Arc<Relinked>, Arc<Engine>, String, String) {
 fn an_original_link_can_measure_the_startup_clock_before_its_replacement() {
     for spacing in [44, 36] {
         for start in 100..=103 {
-            for slide in 0..=3 {
-                for order in [[0, 1], [1, 0]] {
+            for slide in 0..=4 {
+                for order in THREE_GET_ORDERS {
                     let middle = (100 + spacing) * timing::HZ / 10;
                     let (source, engine, old, page) = startup_links(middle);
                     let names = segment_links(&page);
-                    let [a, b] = order.map(|i| (names[i], [10 * timing::HZ, middle][i]));
-                    let links = [(old.as_str(), middle), a, b];
+                    let expected = [10 * timing::HZ, middle, 18 * timing::HZ];
+                    let [a, b, c] = order.map(|i| (names[i], expected[i]));
+                    let links = [(old.as_str(), middle), a, b, c];
                     let check = |engine: &Arc<Engine>, &(link, expected): &(&str, i64)| {
                         let data = engine.segment(link).unwrap();
                         assert_eq!(

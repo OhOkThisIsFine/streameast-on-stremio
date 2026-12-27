@@ -1116,10 +1116,7 @@ impl State {
     }
 
     fn resolve_startup(&mut self, start: i64, period: Option<u64>, offset: i64, backward: Span) {
-        // Links for the same position only supplied their period. Both
-        // receive the exact same time, not two independent estimates.
-        self.estimates
-            .retain(|name, e| e.waiting || !self.startup_offsets.contains_key(name));
+        let mut replacements = HashSet::new();
         let first = self.view.as_ref().map(|v| &v.window.segments[0].name);
         let clips = self
             .estimates
@@ -1130,6 +1127,11 @@ impl State {
                 } else {
                     delta(*self.startup_offsets.get(name)?, 0)
                 };
+                // Both links are fixed, but their duration still counts once.
+                // Positions beyond the first live clip are in the caller's span.
+                if !e.waiting && (position > 0 || !replacements.insert(position)) {
+                    return None;
+                }
                 // Across a cut only the position is known until a GET
                 // measures that period's clock.
                 e.shift = (Some(e.period) == period).then_some(self.shift);
@@ -1138,6 +1140,8 @@ impl State {
             })
             .collect();
         Estimate::measure_spans(clips, backward);
+        self.estimates
+            .retain(|name, e| e.waiting || !self.startup_offsets.contains_key(name));
         for (name, offset) in self.startup_offsets.drain() {
             self.pending_pts
                 .insert(name, (start + offset) & timing::MASK);
