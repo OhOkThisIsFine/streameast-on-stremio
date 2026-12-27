@@ -199,7 +199,7 @@ impl View {
         }
     }
     pub fn stabilize(&mut self, prev: &View) {
-        if self.edge().sequence.is_none() {
+        if self.edge().sequence.is_none() || prev.edge().sequence.is_none() {
             self.stabilize_unnumbered(prev);
             return;
         }
@@ -250,16 +250,38 @@ impl View {
             .unwrap_or(0)
     }
 
+    // Check the whole range before accepting the first inferred number.
+    pub fn placement_after(&self, prev: &View) -> Option<(u64, usize)> {
+        let overlap = self.overlap(prev);
+        let len = self.window.segments.len();
+        let end = prev.edge_number().checked_add((len - overlap) as u64)?;
+        Some((end - (len - 1) as u64, overlap))
+    }
+
     fn stabilize_unnumbered(&mut self, prev: &View) {
         let old = &prev.window.segments;
         // Older checkpoints can have one local name for multiple positions.
-        if prev.edge().sequence.is_some() || prev.links.len() != old.len() {
+        if prev.links.len() != old.len() {
             return;
         }
-        let count = self.overlap(prev);
+        let Some((base, count)) = self.placement_after(prev) else {
+            return;
+        };
         let clips = &mut self.window.segments;
         let overlap = &old[old.len() - count..];
-        self.inferred_base = prev.inferred_base + (old.len() - count) as u64;
+        self.inferred_base = base;
+        // Returning to a numbered mirror must keep the player's existing
+        // numbering. Its upstream counter may have a different origin.
+        if clips[0].sequence.is_some() {
+            for clip in clips.iter_mut() {
+                clip.sequence = None;
+            }
+            self.body = self
+                .body
+                .split_inclusive('\n')
+                .filter(|line| !line.starts_with("#EXT-X-MEDIA-SEQUENCE:"))
+                .collect();
+        }
         if count != 0 {
             if overlap
                 .iter()

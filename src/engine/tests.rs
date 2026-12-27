@@ -1914,6 +1914,7 @@ struct Sliding {
     a: AtomicU64,
     b: AtomicU64,
     numbered_primary: bool,
+    numbered_backup: bool,
     clockless: bool,
     reset: bool,
     ended: AtomicBool,
@@ -1941,7 +1942,7 @@ impl Loader for Sliding {
         }
         let start = if main { &self.a } else { &self.b }.load(Ordering::Relaxed);
         let mut page = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:4\n");
-        if main && self.numbered_primary {
+        if (main && self.numbered_primary) || (!main && self.numbered_backup) {
             page += &format!("#EXT-X-MEDIA-SEQUENCE:{}\n", 100 + start);
         }
         if !self.clockless {
@@ -2036,43 +2037,87 @@ fn a_verified_unnumbered_feed_continues_after_the_final_unread_clip() {
 
 #[test]
 fn unnumbered_mirror_must_advance_past_the_ending() {
-    for start in [0, 1, 3, 4] {
-        let feeds = Arc::new(Sliding {
-            reset: true,
-            ..Sliding::default()
-        });
-        let e = feeds.playing();
-        e.state.lock().unwrap().peers[0].backups = broadcast(PRIMARY, &[SECONDARY]).backups.into();
-        feeds.ended.store(true, Ordering::Relaxed);
-        feeds.b.store(start, Ordering::Relaxed);
-        let page = e.playlist().unwrap();
-        assert_eq!(
-            page.contains("#EXT-X-ENDLIST"),
-            !matches!(start, 1 | 3),
-            "start={start}"
-        );
-        if matches!(start, 1 | 3) {
-            let names = page.lines().filter(|line| line.ends_with(".ts"));
-            for (n, name) in (start..).zip(names).filter(|(n, _)| *n >= 3) {
-                let clip = e.segment(name).unwrap();
-                assert_eq!(
-                    timing::first_video(&clip),
-                    Some(n as i64 * 4 * timing::HZ),
-                    "start={start}, n={n}"
-                );
+    for (numbered_primary, numbered_backup) in [(true, false), (false, true), (false, false)] {
+        for start in [0, 1, 3, 4] {
+            let feeds = Arc::new(Sliding {
+                reset: true,
+                numbered_primary,
+                numbered_backup,
+                ..Sliding::default()
+            });
+            let e = feeds.playing();
+            e.state.lock().unwrap().peers[0].backups =
+                broadcast(PRIMARY, &[SECONDARY]).backups.into();
+            feeds.ended.store(true, Ordering::Relaxed);
+            feeds.b.store(start, Ordering::Relaxed);
+            let page = e.playlist().unwrap();
+            assert_eq!(
+                page.contains("#EXT-X-ENDLIST"),
+                !matches!(start, 1 | 3),
+                "start={start}, numbered primary={numbered_primary}, numbered backup={numbered_backup}"
+            );
+            if matches!(start, 1 | 3) {
+                let window = crate::timeline::parse(&page).unwrap().unwrap();
+                let base = if numbered_primary { 100 } else { 0 };
+                assert_eq!(window.segments[0].sequence, Some(base + start));
+                let names = page.lines().filter(|line| line.ends_with(".ts"));
+                for (n, name) in (start..).zip(names).filter(|(n, _)| *n >= 3) {
+                    let clip = e.segment(name).unwrap();
+                    assert_eq!(
+                        timing::first_video(&clip),
+                        Some(n as i64 * 4 * timing::HZ),
+                        "start={start}, n={n}"
+                    );
+                }
+                feeds.b.store(start + 1, Ordering::Relaxed);
+                let next = crate::timeline::parse(&e.playlist().unwrap())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(next.segments[0].sequence, Some(base + start + 1));
             }
         }
     }
 }
 
 #[test]
+fn mixed_numbering_cannot_wrap_the_player_sequence() {
+    let feeds = Sliding {
+        numbered_primary: true,
+        ..Sliding::default()
+    };
+    let mut old = Loaded::load(&feeds, &PRIMARY.into(), 0).unwrap();
+    for (offset, clip) in old.view.window.segments.iter_mut().rev().enumerate() {
+        clip.sequence = Some(u64::MAX - offset as u64);
+    }
+    let mut peer = Peer::new(broadcast(PRIMARY, &[]));
+    peer.update(old);
+    let frozen = Loaded::load(&feeds, &SECONDARY.into(), 0).unwrap();
+    assert!(!peer.regresses(&frozen.view));
+    feeds.b.store(1, Ordering::Relaxed);
+    let next = Loaded::load(&feeds, &SECONDARY.into(), 0).unwrap();
+    assert!(peer.regresses(&next.view));
+}
+
+#[test]
 fn older_unnumbered_windows_do_not_create_new_footage() {
-    let feeds = Arc::new(Sliding::default());
-    feeds.a.store(1, Ordering::Relaxed);
-    let e = feeds.playing();
-    let old = e.playlist().unwrap();
-    feeds.a.store(0, Ordering::Relaxed);
-    assert_eq!(e.playlist().unwrap(), old);
+    for clockless in [true, false] {
+        let feeds = Arc::new(Sliding {
+            clockless,
+            ..Sliding::default()
+        });
+        feeds.a.store(1, Ordering::Relaxed);
+        let e = feeds.playing();
+        let old = e.playlist().unwrap();
+        feeds.a.store(0, Ordering::Relaxed);
+        assert_eq!(e.playlist().unwrap(), old);
+        for (start, base) in [(2, 1), (6, 4)] {
+            feeds.a.store(start, Ordering::Relaxed);
+            let page = crate::timeline::parse(&e.playlist().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.segments[0].sequence, Some(base));
+        }
+    }
 }
 
 #[test]

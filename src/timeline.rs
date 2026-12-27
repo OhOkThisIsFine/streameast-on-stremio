@@ -31,7 +31,8 @@ impl Segment {
     }
 
     pub(crate) fn same_timing(&self, other: &Self) -> bool {
-        self.sequence == other.sequence
+        (self.sequence == other.sequence
+            || (self.clock.is_some() && (self.sequence.is_none() || other.sequence.is_none())))
             && self.duration == other.duration
             && self.discontinuity == other.discontinuity
             && match (self.clock, other.clock) {

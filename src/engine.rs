@@ -85,24 +85,35 @@ impl Peer {
 
     fn regresses(&self, next: &View) -> bool {
         self.raw.as_ref().is_some_and(|old| {
-            if old.edge().sequence.is_none() && next.edge().sequence.is_none() {
-                let reopening = !old.window.live && next.window.live;
-                if let Some((before, now)) = old.edge().clock.zip(next.edge().clock)
-                    && old.edge().discontinuity == next.edge().discontinuity
-                {
-                    return if Segment::same_clock(before, now) {
-                        reopening
-                    } else {
-                        now < before
-                    };
-                }
-                // Without dates a live page must retain the ending and extend it.
-                return reopening && !(1..next.window.segments.len()).contains(&next.overlap(old));
+            let reopening = !old.window.live && next.window.live;
+            if let (Some(a), Some(b)) = (old.edge().sequence, next.edge().sequence) {
+                return b < a || (reopening && a == b);
             }
-            next.edge().sequence < old.edge().sequence
-                || (!old.window.live
-                    && next.window.live
-                    && next.edge().sequence == old.edge().sequence)
+            let Some((_, overlap)) = next.placement_after(old) else {
+                return true;
+            };
+            let mixed = old.edge().sequence.is_some() != next.edge().sequence.is_some();
+            if let Some((before, now)) = old.edge().clock.zip(next.edge().clock)
+                && old.edge().discontinuity == next.edge().discontinuity
+            {
+                if mixed && overlap == 0 && !adjacent(old.edge(), &next.window.segments[0]) {
+                    return true;
+                }
+                return if Segment::same_clock(before, now) {
+                    reopening || overlap < next.window.segments.len()
+                } else {
+                    now < before
+                };
+            }
+            // A change of numbering needs dated evidence. With neither dates
+            // nor numbers, an overlap only in reverse indicates a stale page.
+            if mixed {
+                return true;
+            }
+            if reopening {
+                return !(1..next.window.segments.len()).contains(&overlap);
+            }
+            overlap == 0 && old.overlap(next) > 0
         })
     }
 
@@ -1007,7 +1018,7 @@ impl Engine {
                 .map(View::edge)
                 .or_else(|| s.last_played(s.view.as_ref()?));
             let item = if let Some(last) = last {
-                let next = if last.sequence.is_some() {
+                let next = if last.sequence.is_some() && view.edge().sequence.is_some() {
                     let first = view
                         .window
                         .segments
@@ -2018,14 +2029,13 @@ fn adjacent(last: &Segment, next: &Segment) -> bool {
     match (last.sequence, next.sequence) {
         (Some(a), Some(b)) => a.checked_add(1) == Some(b),
         // Never bridge an undated gap just because local numbering advanced.
-        (None, None) => {
+        _ => {
             last.discontinuity == next.discontinuity
                 && last
                     .clock
                     .zip(next.clock)
                     .is_some_and(|(start, end)| Segment::same_clock(start + last.duration, end))
         }
-        _ => false,
     }
 }
 
