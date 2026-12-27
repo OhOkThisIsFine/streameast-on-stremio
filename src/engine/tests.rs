@@ -4390,6 +4390,33 @@ fn check_spacing(raw: [i64; 3], middle: &str, expected: impl Fn([usize; 3]) -> [
     }
 }
 
+#[test]
+fn a_reset_cannot_reverse_pending_clips() {
+    // A correction in either direction can consume the entire 0.2 s slot.
+    // Which clock wins depends on request order, but the order of clips cannot.
+    for (raw, durations) in [
+        ([0, 40, 0, 44], ["4", "0.2", "4", "4"]),
+        ([0, 44, 46, 0], ["4", "0.2", "4", "4"]),
+        ([0, 43, 45, 0], ["4", "0.2", "0.2", "4"]),
+        ([0, 44, 84, 82], ["4", "4", "0.2", "4"]),
+    ] {
+        let raw = raw.map(|t| t * timing::HZ / 10);
+        for [a, b, c] in THREE_GET_ORDERS {
+            for order in [[3, a, b, c], [a, 3, b, c], [a, b, 3, c], [a, b, c, 3]] {
+                for start in 101..=104 {
+                    for slide in 0..=order.len() {
+                        let times = read_slide(raw, durations, order, start, slide);
+                        assert!(
+                            times.windows(2).all(|t| delta(t[1], t[0]) > 0),
+                            "{order:?} start={start} slide={slide} raw={raw:?} times={times:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn check_slide<const N: usize>(
     raw: [i64; N],
     expected: [i64; N],
@@ -4398,6 +4425,20 @@ fn check_slide<const N: usize>(
     start: usize,
     slide: usize,
 ) {
+    assert_eq!(
+        read_slide(raw, durations, order, start, slide),
+        expected.map(|t| t & timing::MASK),
+        "{order:?} start={start} slide={slide} raw={raw:?}"
+    );
+}
+
+fn read_slide<const N: usize>(
+    raw: [i64; N],
+    durations: [&str; N],
+    order: [usize; N],
+    start: usize,
+    slide: usize,
+) -> [i64; N] {
     let playlist = |first| {
         let mut page = format!("#EXT-X-MEDIA-SEQUENCE:{first}\n");
         for n in first..first + N {
@@ -4410,18 +4451,22 @@ fn check_slide<const N: usize>(
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
     let page = engine.playlist().unwrap();
     let links: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+    let mut times = [None; N];
     let read = |engine: &Arc<Engine>, i: usize| {
         let clip = engine.segment(links[i]).unwrap();
-        assert_eq!(
-            timing::first_video(&clip),
-            Some(expected[i] & timing::MASK),
-            "{order:?} start={start} slide={slide} i={i} raw={raw:?}"
-        );
+        let time = timing::first_video(&clip).unwrap();
+        if let Some(first) = times[i].replace(time) {
+            assert_eq!(
+                time, first,
+                "replay {order:?} start={start} slide={slide} i={i} raw={raw:?}"
+            );
+        }
     };
     source.check_across_slide(engine, order, slide, read, |source, engine| {
         *source.0.lock().unwrap() = playlist(start);
         engine.playlist().unwrap();
     });
+    times.map(Option::unwrap)
 }
 
 #[test]

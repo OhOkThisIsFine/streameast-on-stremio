@@ -879,9 +879,17 @@ impl State {
         if offset == 0 {
             return true;
         }
-        let (lower, upper) = self.fixed_neighbors(expected);
+        // Only successors can move together. Even an unmeasured predecessor
+        // needs its slot when the new clock would move this clip backwards.
+        if offset < 0 {
+            return self.pending_pts.values().all(|&pts| {
+                let distance = delta(pts, expected);
+                distance >= 0 || distance < offset
+            });
+        }
+        let (_, upper) = self.fixed_neighbors(expected);
         let (next, room) = self.pending_space(expected, upper);
-        lower < offset && offset < next.max(room)
+        offset < next.max(room)
     }
 
     // The first response on either side of a slide can reveal an unmarked
