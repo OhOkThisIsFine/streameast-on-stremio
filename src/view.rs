@@ -229,6 +229,9 @@ impl View {
         };
         let overlap = placement.overlap;
         let incoming = &self.window.segments[placement.skip..];
+        if !advances(prev.edge(), &incoming[overlap..]) {
+            return false;
+        }
         let mixed = prev.edge().sequence.is_some() != self.edge().sequence.is_some();
         let current = if let Some((before, now)) = prev.edge().clock.zip(self.edge().clock)
             && prev.edge().discontinuity == self.edge().discontinuity
@@ -263,23 +266,25 @@ impl View {
         let Some(first) = prev.window.segments[0].sequence else {
             return false;
         };
-        let mut current = true;
+        let next = self
+            .window
+            .segments
+            .partition_point(|s| s.sequence <= prev.edge().sequence);
+        let mut current = advances(prev.edge(), &self.window.segments[next..]);
         // Signed URLs and the position of program-date tags can both change on a slide.
-        for s in &mut self.window.segments {
+        for s in &mut self.window.segments[..next] {
             let Some(sequence) = s.sequence else {
                 return false;
             };
             let Some(index) = sequence.checked_sub(first) else {
                 continue;
             };
-            // A later break can hide a rollback at the actual successor.
             // Keep matching names for isolated reads even on a stale page.
             let Some(old) = usize::try_from(index)
                 .ok()
                 .and_then(|i| prev.window.segments.get(i))
             else {
-                current &= s.discontinuity >= prev.edge().discontinuity;
-                continue;
+                return false;
             };
             current &= s.compatible_timing(old);
             if old.name == s.name {
@@ -515,6 +520,23 @@ impl View {
         }
         Ok(result)
     }
+}
+
+// A later break can hide a rollback at an earlier clip. Check the whole
+// new tail, including the transition out of the previous live window.
+fn advances(last: &Segment, clips: &[Segment]) -> bool {
+    std::iter::once(last)
+        .chain(clips)
+        .zip(clips)
+        .all(|(before, clip)| {
+            if before.discontinuity != clip.discontinuity {
+                return clip.discontinuity > before.discontinuity;
+            }
+            before.clock.zip(clip.clock).is_none_or(|(start, next)| {
+                let end = start + before.duration;
+                next >= end || Segment::same_clock(next, end)
+            })
+        })
 }
 
 fn same_reload_clip(clip: &Segment, url: &str, old: &Segment, before: &str) -> bool {
@@ -788,6 +810,40 @@ mod tests {
         assert_eq!(next.window, old.window);
         assert!(next.links[&old.edge().name].ends_with("a.ts?sig=new"));
         assert!(switch.rewrite(&next.body).is_ok());
+    }
+
+    #[test]
+    fn numbered_slides_cannot_replay_earlier_program_times() {
+        let old = view(
+            "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n\
+            #EXTINF:4,\n10.ts\n#EXTINF:4,\n11.ts\n#EXTINF:4,\n12.ts\n",
+        );
+        for prefix in [
+            "#EXT-X-MEDIA-SEQUENCE:13\n",
+            "#EXT-X-MEDIA-SEQUENCE:12\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:08Z\n#EXTINF:4,\n12.ts\n",
+        ] {
+            for (time, reset, valid) in [
+                ("08", "", false),
+                ("10", "", false),
+                ("11.999", "", true),
+                ("12", "", true),
+                ("16", "", true),
+                ("00", "#EXT-X-DISCONTINUITY\n", true),
+            ] {
+                let mut next = view(&format!(
+                    "#EXTM3U\n{prefix}{reset}#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:{time}Z\n#EXTINF:4,\n13.ts\n"
+                ));
+                assert_eq!(next.stabilize(&old), valid, "{prefix}{reset}{time}");
+            }
+        }
+        // A valid first successor cannot excuse a later repeat.
+        for numbered in ["", "#EXT-X-MEDIA-SEQUENCE:13\n"] {
+            let mut next = view(&format!(
+                "#EXTM3U\n{numbered}#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:12Z\n\
+                 #EXTINF:4,\n13.ts\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:12Z\n#EXTINF:4,\n14.ts\n"
+            ));
+            assert!(!next.stabilize(&old));
+        }
     }
 
     #[test]
