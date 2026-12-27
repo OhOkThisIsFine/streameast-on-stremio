@@ -1360,6 +1360,58 @@ fn an_unplayed_successor_keeps_its_clock_when_retired() {
 }
 
 #[test]
+fn repeated_uris_keep_distinct_clocks_and_retries_across_a_slide() {
+    struct Repeated(AtomicBool);
+    impl Loader for Repeated {
+        fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+            if url.ends_with(".m3u8") {
+                let clips = if self.0.load(Ordering::Relaxed) {
+                    "bcada"
+                } else {
+                    "abcad"
+                };
+                let mut page = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:5\n");
+                for c in clips.chars() {
+                    page += &format!("#EXTINF:4,\n{c}.ts\n");
+                }
+                return Ok(page.into_bytes());
+            }
+            let seconds = match url.rsplit('/').next().unwrap() {
+                "a.ts" => 0,
+                "b.ts" | "d.ts" => 4,
+                "c.ts" => 8,
+                _ => unreachable!(),
+            };
+            Ok(packet(seconds * timing::HZ))
+        }
+    }
+    let source = Arc::new(Repeated(AtomicBool::new(false)));
+    let e = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+    let names = |page: String| {
+        page.lines()
+            .filter(|s| s.ends_with(".ts"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let page = names(e.playlist().unwrap());
+    let read = |name: &str| timing::first_video(&e.segment(name).unwrap()).unwrap();
+    assert_eq!(page.len(), 4);
+    assert_eq!(read(&page[1]), 4 * timing::HZ);
+    assert_eq!(read(&page[2]), 8 * timing::HZ);
+    assert_eq!(read(&page[3]), 12 * timing::HZ);
+    assert_ne!(page[0], page[3]);
+    assert_eq!(read(&page[0]), 0);
+    source.0.store(true, Ordering::Relaxed);
+    let next = names(e.playlist().unwrap());
+    assert_eq!(next[..3], page[1..]);
+    assert_eq!(read(&next[3]), 16 * timing::HZ);
+    assert_eq!(read(&next[4]), 20 * timing::HZ);
+    assert_eq!(read(&page[0]), 0);
+    assert_eq!(read(&page[3]), 12 * timing::HZ);
+    assert_eq!(names(e.playlist().unwrap()), next);
+}
+
+#[test]
 fn a_retired_read_keeps_its_clock_through_concurrent_pruning() {
     for (delivered, retired_at_start) in
         [(true, false), (false, false), (false, true), (true, true)]

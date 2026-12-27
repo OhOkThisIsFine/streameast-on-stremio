@@ -53,6 +53,7 @@ pub fn playlist(data: &[u8], base: &str, scope: &str) -> Result<(String, HashMap
     let mut sequence: Option<u64> = None;
     let mut timestamp = "";
     let mut line_number = 0u64;
+    let mut previous = scope.to_owned();
     for line in lines.map(str::trim).filter(|s| !s.is_empty()) {
         if line.starts_with('#') {
             let (tag, arg) = line.split_once(':').unwrap_or((line, ""));
@@ -100,8 +101,8 @@ pub fn playlist(data: &[u8], base: &str, scope: &str) -> Result<(String, HashMap
             let url = resolve(&base, line, suffix)?;
             // Signed URLs can change every reload. Key names to the scoped media sequence
             // when possible, never to a segment's position in a sliding window.
-            let identity = match (scope.is_empty(), suffix, sequence) {
-                (false, ".m3u8", _) => format!("{scope}:{line_number}:{info}"),
+            let name = match (scope.is_empty(), suffix, sequence) {
+                (false, ".m3u8", _) => local_name(&format!("{scope}:{line_number}:{info}"), suffix),
                 (false, ".ts", Some(base)) => {
                     let n = base
                         .checked_add(line_number)
@@ -110,11 +111,17 @@ pub fn playlist(data: &[u8], base: &str, scope: &str) -> Result<(String, HashMap
                     let arg = info.trim_start_matches("#EXTINF:");
                     let (seconds, title) = arg.split_once(',').unwrap_or((arg, ""));
                     let duration = seconds.parse::<f64>()?;
-                    format!("{scope}:{n}:{timestamp}:#EXTINF:{duration},{title}")
+                    local_name(
+                        &format!("{scope}:{n}:{timestamp}:#EXTINF:{duration},{title}"),
+                        suffix,
+                    )
                 }
-                _ => url.clone(),
+                (_, ".ts", None) => {
+                    previous = unnumbered_name(&previous, &url);
+                    previous.clone()
+                }
+                _ => local_name(&url, suffix),
             };
-            let name = format!("{:x}{suffix}", Sha256::digest(identity.as_bytes()));
             output.push_str(&name);
             links.insert(name, url);
             timestamp = "";
@@ -124,6 +131,16 @@ pub fn playlist(data: &[u8], base: &str, scope: &str) -> Result<(String, HashMap
     }
     ensure!(pending.is_none() && !links.is_empty(), "Missing media URI");
     Ok((output, links))
+}
+
+fn local_name(identity: &str, suffix: &str) -> String {
+    format!("{:x}{suffix}", Sha256::digest(identity.as_bytes()))
+}
+
+// A playlist can use one upstream URL at several different playback times.
+// Chain the names so a new occurrence gets its own local clock and cursor.
+pub(crate) fn unnumbered_name(previous: &str, url: &str) -> String {
+    local_name(&format!("{previous}:{url}"), ".ts")
 }
 
 // Match Pillow's Image.MAX_IMAGE_PIXELS on the original worker (Pillow 13, RGB).

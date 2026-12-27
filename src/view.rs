@@ -160,6 +160,10 @@ impl View {
         }
     }
     pub fn stabilize(&mut self, prev: &View) {
+        if self.edge().sequence.is_none() {
+            self.stabilize_unnumbered(prev);
+            return;
+        }
         // Signed URLs and the position of program-date tags can both change on a slide.
         for s in &mut self.window.segments {
             let Some(old) = prev
@@ -186,6 +190,62 @@ impl View {
             self.links.insert(s.name.clone(), url);
         }
     }
+
+    fn stabilize_unnumbered(&mut self, prev: &View) {
+        let old = &prev.window.segments;
+        let clips = &mut self.window.segments;
+        // Older checkpoints can have one local name for multiple positions.
+        if prev.edge().sequence.is_some() || prev.links.len() != old.len() {
+            return;
+        }
+        // Match the longest surviving suffix in order. An individual URL may
+        // occur more than once, including at both ends of a sliding window.
+        let count = (1..=old.len().min(clips.len()))
+            .rev()
+            .find(|&n| {
+                old[old.len() - n..]
+                    .iter()
+                    .zip(&clips[..n])
+                    .all(|(a, b)| a.same_timing(b) && prev.links[&a.name] == self.links[&b.name])
+            })
+            .unwrap_or(0);
+        let overlap = &old[old.len() - count..];
+        if let Some(first) = overlap.first() {
+            if first.name == clips[0].name {
+                return;
+            }
+        } else if !prev
+            .edge()
+            .clock
+            .zip(clips[0].clock)
+            .is_some_and(|(old, new)| new > old)
+        {
+            // Only a clock can distinguish wholly new footage at identical URLs.
+            return;
+        }
+        let mut previous = prev.edge().name.clone();
+        let mut original = std::mem::take(&mut self.links);
+        let mut positions = clips.iter_mut().enumerate();
+        let mut body = String::with_capacity(self.body.len());
+        for line in self.body.lines() {
+            if line.starts_with('#') {
+                body.push_str(line);
+            } else {
+                let (i, clip) = positions.next().unwrap();
+                let url = original.remove(line).unwrap();
+                previous = match overlap.get(i) {
+                    Some(old) => old.name.clone(),
+                    None => media::unnumbered_name(&previous, &url),
+                };
+                clip.name.clone_from(&previous);
+                self.links.insert(previous.clone(), url);
+                body.push_str(&previous);
+            }
+            body.push('\n');
+        }
+        self.body = body;
+    }
+
     pub fn rewritten(&self, body: String) -> Result<Self> {
         let window = timeline::parse(&body)?.context("no replacement media")?;
         let mut result = Self {
@@ -247,7 +307,27 @@ mod tests {
         .startup();
         assert_eq!(v.window.duration(), 16.0);
         assert_eq!(timeline::parse(&v.body).unwrap().unwrap(), v.window);
-        assert_eq!(v.links.len(), 3);
+        assert_eq!(v.links.len(), 4);
+        let clips = &v.window.segments;
+        assert_ne!(clips[0].name, clips[3].name);
+        assert_eq!(v.links[&clips[0].name], v.links[&clips[3].name]);
+    }
+
+    #[test]
+    fn unnumbered_loops_with_a_new_program_date_are_new_footage() {
+        let dated = |second| {
+            view(&format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\na.ts\n\
+             #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:{second:02}Z\n#EXTINF:4,\na.ts\n"
+            ))
+        };
+        let old = dated(4);
+        let mut next = dated(12);
+        next.stabilize(&old);
+        assert!(next.links.keys().all(|name| !old.links.contains_key(name)));
+        let mut reload = dated(12);
+        reload.stabilize(&next);
+        assert_eq!(next.body, reload.body);
     }
 
     #[test]
