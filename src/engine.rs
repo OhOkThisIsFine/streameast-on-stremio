@@ -924,7 +924,7 @@ impl State {
         }
         let timeline = self.retired_timeline.get(anchor);
         let Some((time, shift)) = clock else {
-            // A GET crossing a replacement settles its pending successors,
+            // A fixed replacement cannot measure its neighbours. Settle its successors,
             // not the earlier clips. Those can still measure each other.
             for (name, e) in &mut self.estimates {
                 if self.retired_timeline.get(name) == timeline
@@ -1527,7 +1527,7 @@ impl State {
             );
         }
         let following = pts
-            .filter(|_| !crosses_relink && exact.is_none())
+            .filter(|_| exact.is_none())
             .map(|raw| ((raw + shift) & timing::MASK, shift));
         self.complete_estimates(&item.name, item.discontinuity, following, skipped);
         self.estimate_earlier(skipped, item, shift, earlier_shift, span);

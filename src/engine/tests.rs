@@ -3775,6 +3775,10 @@ fn numbered_playlist(last_pts: i64) -> (Arc<Relinked>, Arc<Engine>, String) {
             ("offset-103.ts", 94 * timing::HZ / 10),
             ("continued-102.ts", 5 * timing::HZ),
             ("continued-103.ts", 9 * timing::HZ),
+            ("longer-102.ts", 5 * timing::HZ),
+            ("longer-103.ts", 94 * timing::HZ / 10),
+            ("shorter-102.ts", 5 * timing::HZ),
+            ("shorter-103.ts", 86 * timing::HZ / 10),
         ],
     ));
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
@@ -4615,7 +4619,14 @@ fn a_replacement_can_return_to_the_original_stream_or_continue() {
     for order in THREE_GET_ORDERS {
         for slide in 0..=order.len() {
             for start in 101..=104 {
-                for encoder in ["original", "continued", "rounded", "offset"] {
+                for encoder in [
+                    "original",
+                    "continued",
+                    "rounded",
+                    "offset",
+                    "longer",
+                    "shorter",
+                ] {
                     for replay in [false, true] {
                         check_replacement(order, slide, start, encoder, replay);
                     }
@@ -4644,14 +4655,16 @@ fn check_replacement(order: [usize; 3], slide: usize, start: u64, encoder: &str,
         .collect();
     assert_ne!(old, names[0]);
     let check = |engine: &Arc<Engine>, i: usize| {
-        // The original encoder can resume one frame after the rounded EXTINF.
-        let spacing = if encoder == "rounded" && i > 0 {
-            timing::HZ / 25
-        } else if encoder == "offset" && i > 0 && order[0] == 0 {
-            // Only if 101 arrived first can the player use its correction.
-            4 * timing::HZ / 10
-        } else {
-            0
+        // The first measured clip anchors the continued encoder. Without
+        // 101, a response for 103 must also time 102 backwards.
+        let rounding = 4 * timing::HZ / 10;
+        let spacing = match (encoder, i, order[0]) {
+            (_, 0, _) => 0,
+            ("rounded", _, _) => timing::HZ / 25,
+            ("offset", _, 0) => rounding,
+            ("longer", 1, 2) | ("shorter", 2, 0 | 1) => -rounding,
+            ("shorter", 1, 2) | ("longer", 2, 0 | 1) => rounding,
+            _ => 0,
         };
         assert_eq!(
             read(engine, names[i]),
