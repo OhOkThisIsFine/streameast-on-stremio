@@ -2079,6 +2079,9 @@ impl Engine {
                 let delivered = last.as_ref().and_then(|item| {
                     item.sequence
                         .or_else(|| previous.window.get(&item.name)?.sequence)
+                        // An unnumbered predecessor has slid out. None of
+                        // the clips in the current window were delivered.
+                        .or_else(|| previous.window.segments[0].sequence?.checked_sub(1))
                 });
                 s.peers[from].departed = match delivered {
                     Some(n) => s

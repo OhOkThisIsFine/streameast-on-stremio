@@ -242,8 +242,10 @@ impl View {
                 now > before
             }
         } else if mixed {
-            // A change of numbering needs dated evidence.
-            false
+            // A later encoder break does not undo a dated overlap or
+            // exact continuation established before the break.
+            self.edge().discontinuity > prev.edge().discontinuity
+                && (overlap != 0 || adjacent(prev.edge(), &incoming[0]))
         } else if reopening {
             (1..incoming.len()).contains(&overlap)
         } else {

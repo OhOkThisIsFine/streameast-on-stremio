@@ -2137,6 +2137,7 @@ struct Sliding {
     numbered_backup: bool,
     clockless: bool,
     backup_clockless: Option<bool>,
+    break_at: Option<u64>,
     signed: bool,
     expand: bool,
     rotate: bool,
@@ -2173,17 +2174,14 @@ impl Loader for Sliding {
         if (main && self.numbered_primary) || (!main && self.numbered_backup) {
             page += &format!("#EXT-X-MEDIA-SEQUENCE:{}\n", 100 + start);
         }
+        if self.break_at.is_some_and(|n| n < start) {
+            page += "#EXT-X-DISCONTINUITY-SEQUENCE:1\n";
+        }
         let clockless = if main {
             self.clockless
         } else {
             self.backup_clockless.unwrap_or(self.clockless)
         };
-        if !clockless {
-            page += &format!(
-                "#EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:{:02}Z\n",
-                start * 4
-            );
-        }
         let count = if self.expand && start == 0 { 5 } else { 3 };
         let signature = match (self.signed, main) {
             (false, _) => "",
@@ -2191,6 +2189,12 @@ impl Loader for Sliding {
             (true, false) => "?sig=fresh",
         };
         for n in start..start + count {
+            if self.break_at == Some(n) {
+                page += "#EXT-X-DISCONTINUITY\n";
+            }
+            if !clockless && (n == start || self.break_at == Some(n)) {
+                page += &format!("#EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:{:02}Z\n", n * 4);
+            }
             let host = if self.rotate && start == 2 && n == 2 {
                 "cdn"
             } else {
@@ -2445,6 +2449,76 @@ fn a_numbered_mirror_can_refresh_a_signed_link_across_a_date_tag_change() {
         assert_eq!(timing::first_video(&clip), Some(4 * timing::HZ));
         assert!(
             engine.state.lock().unwrap().view.as_ref().unwrap().links[name].ends_with("?sig=fresh")
+        );
+    }
+}
+
+#[test]
+fn a_dated_mirror_overlap_can_extend_across_a_later_stream_break() {
+    for (numbered_primary, first, clockless) in [
+        (false, 1, false),
+        (true, 1, false),
+        (false, 3, false),
+        (false, 3, true),
+        (false, 4, false),
+    ] {
+        let feeds = Arc::new(Sliding {
+            numbered_primary,
+            numbered_backup: !numbered_primary,
+            clockless,
+            break_at: Some(4),
+            ..Sliding::default()
+        });
+        let engine = feeds.playing();
+        engine.state.lock().unwrap().peers[0].backups =
+            broadcast(PRIMARY, &[SECONDARY]).backups.into();
+        feeds.ended.store(true, Ordering::Relaxed);
+        for start in first..=5 {
+            feeds.b.store(start, Ordering::Relaxed);
+            let page = engine.playlist().unwrap();
+            // A later period alone cannot establish the connection.
+            if clockless || first == 4 {
+                assert!(page.contains("#EXT-X-ENDLIST"));
+                break;
+            }
+            let name = page.lines().last().unwrap();
+            assert!(
+                engine.state.lock().unwrap().view.as_ref().unwrap().links[name]
+                    .ends_with(&format!("/{}.ts", start + 2)),
+                "at {start}"
+            );
+            let clip = engine.segment(name).unwrap();
+            assert_eq!(
+                timing::first_video(&clip),
+                Some((start + 2) as i64 * 4 * timing::HZ)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_return_can_use_the_undelivered_window_after_the_last_clip_slides_out() {
+    for start in [3, 4] {
+        let feeds = Arc::new(Sliding::default());
+        let e = feeds.with_backup();
+        feeds.a.store(3, Ordering::Relaxed);
+        feeds.b.store(3, Ordering::Relaxed);
+        e.playlist().unwrap();
+        let switch = |from| {
+            let old = e.state.lock().unwrap().view.clone().unwrap();
+            let page = e.handoff(from, &old, "playlist").unwrap();
+            page.lines()
+                .find(|l| l.ends_with(".ts"))
+                .unwrap()
+                .to_owned()
+        };
+        e.segment(&switch(0)).unwrap();
+        feeds.a.store(start, Ordering::Relaxed);
+        let next = switch(1);
+        assert!(e.state.lock().unwrap().view.as_ref().unwrap().links[&next].ends_with("/4.ts"));
+        assert_eq!(
+            timing::first_video(&e.segment(&next).unwrap()),
+            Some(16 * timing::HZ)
         );
     }
 }
