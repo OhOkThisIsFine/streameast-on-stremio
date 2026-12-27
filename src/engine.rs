@@ -386,9 +386,11 @@ impl State {
     }
 
     fn local_view(&mut self, raw: View) -> Result<View> {
-        if let Some(switch) = &mut self.splice {
+        if let Some(mut switch) = self.splice.clone() {
             let view = raw.for_switch();
-            view.rewritten(switch.rewrite(&view.body)?)
+            let local = view.rewritten(switch.rewrite(&view.body)?)?;
+            self.splice = Some(switch);
+            Ok(local)
         } else if self.last.is_empty() {
             Ok(raw.startup())
         } else {
@@ -1226,25 +1228,31 @@ impl Engine {
         }
         self.probe(None);
         let updated = match self.refresh_playlist(i, &previous) {
-            Ok((loaded, retried)) => {
+            Ok((mut loaded, retried)) => {
                 let mut s = self.state.lock().unwrap();
                 let regressed = s.peers[i].regresses(&loaded.view);
-                if regressed {
+                let next = if regressed {
                     s.counters.rollbacks += 1;
-                } else {
-                    s.peers[i].update(loaded);
-                }
-                let raw = s.peers[i].raw.clone().unwrap();
-                let next =
-                    if regressed && raw.window.live && raw.edge().name == previous.edge().name {
+                    let raw = s.peers[i].raw.clone().unwrap();
+                    if raw.window.live && raw.edge().name == previous.edge().name {
                         Ok(previous.clone())
                     } else {
                         s.local_view(raw)
-                    };
+                    }
+                } else {
+                    if let Some(old) = &s.peers[i].raw {
+                        loaded.view.stabilize(old);
+                    }
+                    s.local_view(loaded.view.clone())
+                };
                 if next.is_err() {
                     s.counters.refresh.rewrite += 1;
-                } else if retried && !regressed {
-                    s.counters.refresh.recovered += 1;
+                } else if !regressed {
+                    // A rejected end marker must not block the corrected live page.
+                    s.peers[i].commit(loaded);
+                    if retried {
+                        s.counters.refresh.recovered += 1;
+                    }
                 }
                 next
             }

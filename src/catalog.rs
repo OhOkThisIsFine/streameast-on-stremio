@@ -206,6 +206,9 @@ mod desktop {
                 })
             })
             .collect();
+        // An empty sport schedule is still a successful visit. If every
+        // request failed, a menu alone cannot replace the cached schedule.
+        let sport_loaded = additions.iter().any(Option::is_some);
         for (index, games) in additions.into_iter().flatten() {
             rows[index].extend(games);
         }
@@ -224,6 +227,10 @@ mod desktop {
                 events.push(game);
             }
         }
+        ensure!(
+            sport_loaded || !events.is_empty(),
+            "No usable StreamEast schedule"
+        );
         events.retain(|event| !event.premium);
         events.sort_by(|a, b| {
             a.sport
@@ -308,6 +315,30 @@ mod desktop {
                 games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
                 ["Basketball", "Early", "Late", "Unknown", "Football"]
             );
+        }
+
+        #[test]
+        fn failed_sport_pages_do_not_report_an_empty_schedule() {
+            let discover = |home: &str, sport: Option<&str>| {
+                merge(vec![A.into()], vec![], "", |url| {
+                    if url == format!("{A}/") {
+                        return Ok((A.into(), format!("{NBA}{home}")));
+                    }
+                    assert_eq!(url, format!("{A}/nba-streams/"));
+                    Ok((
+                        A.into(),
+                        sport.ok_or_else(|| anyhow::anyhow!("offline"))?.into(),
+                    ))
+                })
+            };
+            assert!(discover("", None).is_err());
+            assert!(discover("", Some("<link href='/se-live-matches.css'>")).is_err());
+            let empty = "<div class='se-live-matches'></div>";
+            assert!(discover("", Some(empty)).unwrap().1.is_empty());
+            let game = card("final", "Final");
+            assert_eq!(discover(&game, None).unwrap().1.len(), 1);
+            let paid = game.replace("<a ", "<a data-pro-only='1' ");
+            assert!(discover(&paid, None).unwrap().1.is_empty());
         }
 
         #[test]

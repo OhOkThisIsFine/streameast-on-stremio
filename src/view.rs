@@ -282,23 +282,16 @@ impl View {
                 .filter(|line| !line.starts_with("#EXT-X-MEDIA-SEQUENCE:"))
                 .collect();
         }
-        if count != 0 {
-            if overlap
+        if count != 0
+            && overlap
                 .iter()
                 .zip(clips.iter())
                 .all(|(a, b)| a.name == b.name)
-            {
-                return;
-            }
-        } else if !prev
-            .edge()
-            .clock
-            .zip(clips[0].clock)
-            .is_some_and(|(old, new)| new > old)
         {
-            // Only a clock can distinguish wholly new footage at identical URLs.
             return;
         }
+        // An accepted page with no overlap starts after the old edge, even
+        // when it reuses the first URL of an earlier window.
         let mut previous = prev.edge().name.clone();
         let mut original = std::mem::take(&mut self.links);
         let mut positions = clips.iter_mut().enumerate();

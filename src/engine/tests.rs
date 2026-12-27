@@ -1361,15 +1361,11 @@ fn an_unplayed_successor_keeps_its_clock_when_retired() {
 
 #[test]
 fn repeated_uris_keep_distinct_clocks_and_retries_across_a_slide() {
-    struct Repeated(AtomicBool);
+    struct Repeated(Mutex<&'static str>);
     impl Loader for Repeated {
         fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
             if url.ends_with(".m3u8") {
-                let clips = if self.0.load(Ordering::Relaxed) {
-                    "bcada"
-                } else {
-                    "abcad"
-                };
+                let clips = *self.0.lock().unwrap();
                 let mut page = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:5\n");
                 for c in clips.chars() {
                     page += &format!("#EXTINF:4,\n{c}.ts\n");
@@ -1379,13 +1375,13 @@ fn repeated_uris_keep_distinct_clocks_and_retries_across_a_slide() {
             let seconds = match url.rsplit('/').next().unwrap() {
                 "a.ts" => 0,
                 "b.ts" | "d.ts" => 4,
-                "c.ts" => 8,
+                "c.ts" | "e.ts" => 8,
                 _ => unreachable!(),
             };
             Ok(packet(seconds * timing::HZ))
         }
     }
-    let source = Arc::new(Repeated(AtomicBool::new(false)));
+    let source = Arc::new(Repeated(Mutex::new("abcad")));
     let e = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
     let names = |page: String| {
         page.lines()
@@ -1401,7 +1397,7 @@ fn repeated_uris_keep_distinct_clocks_and_retries_across_a_slide() {
     assert_eq!(read(&page[3]), 12 * timing::HZ);
     assert_ne!(page[0], page[3]);
     assert_eq!(read(&page[0]), 0);
-    source.0.store(true, Ordering::Relaxed);
+    *source.0.lock().unwrap() = "bcada";
     let slid = e.playlist().unwrap();
     let playlist = crate::timeline::parse(&slid).unwrap().unwrap();
     let next = names(slid);
@@ -1418,6 +1414,23 @@ fn repeated_uris_keep_distinct_clocks_and_retries_across_a_slide() {
         .unwrap()
         .unwrap();
     assert_eq!(reloaded, playlist);
+
+    // Two different windows can start with the same upstream URL even
+    // though no part of the previous tail survived the slide.
+    let source = Arc::new(Repeated(Mutex::new("abc")));
+    let e = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+    let before = names(e.playlist().unwrap());
+    for name in &before {
+        e.segment(name).unwrap();
+    }
+    *source.0.lock().unwrap() = "ade";
+    let after = names(e.playlist().unwrap());
+    e.segment(&after[0]).unwrap();
+    assert_eq!(e.state.lock().unwrap().last, after[0]);
+    assert_ne!(after[0], before[0]);
+    e.segment(&before[0]).unwrap();
+    assert_eq!(e.state.lock().unwrap().last, after[0]);
+    assert_eq!(names(e.playlist().unwrap()), after);
 }
 
 #[test]
@@ -2358,6 +2371,30 @@ fn check_continuation_after_end(feeds: &Feeds, e: &Arc<Engine>) {
 fn an_ended_feed_can_continue_on_an_exact_verified_successor() {
     let (feeds, e) = playing_with_verified_peer(101);
     check_continuation_after_end(&feeds, &e);
+}
+
+#[test]
+fn rejected_end_marker_cannot_block_the_corrected_live_playlist() {
+    struct BadEnd;
+    impl provider::PlaylistReader for BadEnd {
+        fn read(&self, _: &str, _: bool) -> Result<Vec<u8>> {
+            // The replacement changed the duration of the clip just played.
+            Ok(b"#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:101\n#EXTINF:3,\n101.ts\n#EXTINF:4.004,\n102.ts\n#EXT-X-ENDLIST\n".to_vec())
+        }
+    }
+    let (feeds, e) = playing_with_verified_peer(101);
+    check_continuation_after_end(&feeds, &e);
+    feeds.fail.store(true, Ordering::Relaxed);
+    feeds.backup.store(102, Ordering::Relaxed);
+    e.state.lock().unwrap().peers[1].url.reader = Some(Arc::new(BadEnd));
+    late(&e, 0.0);
+    assert!(e.playlist().is_err());
+    assert_eq!(e.status()["playlistRewriteFailures"], 1);
+    e.state.lock().unwrap().peers[1].url.reader = None;
+    let page = e.playlist().unwrap();
+    let clip = e.segment(page.lines().last().unwrap()).unwrap();
+    assert_eq!(timing::first_video(&clip), Some(102 * TICKS));
+    assert_eq!(e.status()["playlistRegressions"], 0);
 }
 
 #[test]

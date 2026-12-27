@@ -6,6 +6,8 @@ The catalog combines games and sports from the [mirror directory](https://gostre
 
 On desktop, opening a live card starts a background lookup. Each desktop player lookup uses the same time budget as the Android player. Android waits for the first live playlist request and releases idle players when their media expires. For upcoming games, Android checks availability before offering the stream, releases the players and opens them again when playback starts.
 
+If the directory and home pages list no games and every sport page fails, the helper keeps the last successful schedule. A valid empty schedule can still clear the list.
+
 On all devices, a successful schedule refresh clears idle lookup results. Reopening a saved link for a listed game then uses the latest mirrors. Active games, previously advertised segments that have yet to expire and lookups in progress keep their players.
 
 **Watch Live** points to the local helper. Playback waits for a playable feed. Later results become backups. During discovery or when several broadcasts are listed, the helper looks for a live playlist. If discovery finds just one broadcast, a finished playlist can play when its live mirrors are unavailable. If none work, reopen the game after the feed goes live.
