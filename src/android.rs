@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JByteArray, JObject, JString, JValue},
+    sys::jint,
 };
 use serde_json::Value;
 use std::sync::{Mutex, OnceLock};
@@ -16,17 +17,24 @@ static SERVER: Mutex<Option<Server>> = Mutex::new(None);
 // A process-wide application context, never an Activity or Service.
 static PLAYER: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
 
-fn serve(env: &mut JNIEnv, service: JObject, player: JObject) -> Result<()> {
+fn serve(env: &mut JNIEnv, service: JObject, player: JObject, port: jint) -> Result<()> {
     if PLAYER.get().is_none() {
         let _ = PLAYER.set((env.get_java_vm()?, env.new_global_ref(player)?));
     }
-    let server = Server::bind(7000, String::new())?
+    // TVs with AirPlay already listen on 7000. Java remembers the port we get,
+    // and the server keeps to fixed alternatives so the installed URL survives.
+    let server = Server::bind_worker(u16::try_from(port)?, true, String::new())?
         .with_background_catalog()
         .with_lazy_live_sources();
     *SERVER.lock().unwrap() = Some(server.clone());
     // A stop may have arrived while binding. Publish the handle before checking.
     let result = match env
-        .call_method(service, "ready", "()Z", &[])
+        .call_method(
+            service,
+            "ready",
+            "(I)Z",
+            &[JValue::Int(server.port().into())],
+        )
         .and_then(|v| v.z())
     {
         Ok(true) => server.serve(),
@@ -42,8 +50,9 @@ pub extern "system" fn Java_local_streameast_HelperService_runServer(
     mut env: JNIEnv,
     service: JObject,
     player: JObject,
+    port: jint,
 ) {
-    if let Err(error) = serve(&mut env, service, player) {
+    if let Err(error) = serve(&mut env, service, player, port) {
         let _ = env.throw_new("java/io/IOException", error.to_string());
     }
 }

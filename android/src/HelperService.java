@@ -1,7 +1,7 @@
 package local.streameast;
 
 import android.app.*;
-import android.content.Intent;
+import android.content.*;
 import android.os.*;
 import java.io.IOException;
 import java.util.HashSet;
@@ -11,6 +11,7 @@ import java.util.concurrent.Executors;
 public final class HelperService extends Service {
     static { System.loadLibrary("streameast"); }
 
+    static final int DEFAULT_PORT = 7000;
     private static final String CHANNEL = "helper";
     private static final String STOP = "local.streameast.STOP";
     private static final Executor WORKER = Executors.newSingleThreadExecutor();
@@ -23,7 +24,7 @@ public final class HelperService extends Service {
     // Registration, removal and updates all run on the main thread.
     static final HashSet<Runnable> listeners = new HashSet<>();
 
-    private native void runServer(Player player) throws IOException;
+    private native void runServer(Player player, int port) throws IOException;
     private native void stopServer();
 
     private static void publish(State next) {
@@ -31,10 +32,21 @@ public final class HelperService extends Service {
         for (Runnable listener : listeners) listener.run();
     }
 
+    private static SharedPreferences preferences(Context context) {
+        return context.getSharedPreferences("helper", MODE_PRIVATE);
+    }
+
+    // Reuse the last working port to preserve the URL installed in Stremio.
+    static int port(Context context) {
+        return preferences(context).getInt("port", DEFAULT_PORT);
+    }
+
     // Called from Rust after binding, before the blocking HTTP loop.
-    private boolean ready() {
+    private boolean ready(int port) {
         main.post(() -> {
-            if (!destroyed) publish(State.READY);
+            if (destroyed) return;
+            preferences(this).edit().putInt("port", port).apply();
+            publish(State.READY);
         });
         return !destroyed;
     }
@@ -67,7 +79,7 @@ public final class HelperService extends Service {
         publish(State.STARTING);
         WORKER.execute(() -> {
             try {
-                runServer(new Player(getApplicationContext()));
+                runServer(new Player(getApplicationContext()), port(this));
             } catch (IOException e) {
                 android.util.Log.e("StreamEast", "Local server failed", e);
             }

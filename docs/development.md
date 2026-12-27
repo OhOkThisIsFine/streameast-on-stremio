@@ -25,7 +25,7 @@ The script builds for the host reported by `rustc -vV` and packages the worker f
 
 Outputs land in `target/installer`. Linux uses a Debian package with XDG login startup. Mac downloads are ad hoc signed previews without Apple notarization. The native jobs extract or mount the final package and exercise its loopback manifest using the bundled runtime with no system tools on the worker's PATH.
 
-The Mac menu bar app owns the worker through its parent pipe. Quitting closes the pipe. It passes `--prefer-port` with the last working port, initially 7000, to preserve the URL installed in Stremio. Only an address-in-use error triggers an OS-assigned port. The menu uses the worker’s `PORT` reply for both actions. The Mac package test checks fallback and reuse with the mounted worker.
+The Mac menu bar app owns the worker through its parent pipe. Quitting closes the pipe. It passes `--prefer-port` with the last working port, initially 7000, to preserve the URL installed in Stremio. If the port stays busy for two seconds, the helper tries 17000 through 17009 in order, then an OS-assigned port. The menu uses the worker’s `PORT` reply for both actions. The Mac package test checks fallback and reuse with the mounted worker.
 
 ## Release
 

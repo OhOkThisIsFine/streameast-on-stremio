@@ -10,7 +10,6 @@ import android.os.Bundle;
 import android.widget.*;
 
 public final class MainActivity extends Activity {
-    private static final String URL = "http://127.0.0.1:7000/manifest.json";
     private static final int REQUEST_NOTIFICATIONS = 0;
     private Button open, browse, toggle;
     private TextView status;
@@ -31,9 +30,7 @@ public final class MainActivity extends Activity {
         toggle = findViewById(R.id.toggle);
         open = findViewById(R.id.open);
         browse = findViewById(R.id.browse);
-        ((TextView) findViewById(R.id.url)).setText(URL);
         boolean tv = isTelevision(this);
-        String manifest = Uri.encode(URL);
         String base = tv ? "stremio:///" : "https://web.stremio.com/#/";
         String missing = tv ? "Install Stremio for Android TV" : "Install a browser to open Stremio Web";
         // A stremio://host/manifest.json link forces HTTPS on both Android clients.
@@ -46,12 +43,12 @@ public final class MainActivity extends Activity {
             });
         } else {
             open.setText("Open in Stremio Web");
-            open.setOnClickListener(v -> launch(base + "addons?addon=" + manifest, missing));
+            open.setOnClickListener(v -> launch(base + "addons?addon=" + Uri.encode(url()), missing));
             findViewById(R.id.copy).setOnClickListener(v -> copyUrl());
             ((TextView) findViewById(R.id.instructions)).setText(
                     "Use the same Stremio account in your browser and the app.");
         }
-        browse.setOnClickListener(v -> launch(base + "discover/" + manifest + "/tv/sports", missing));
+        browse.setOnClickListener(v -> launch(base + "discover/" + Uri.encode(url()) + "/tv/sports", missing));
         toggle.setOnClickListener(v -> {
             if (HelperService.state == HelperService.State.READY) stopService(helper);
             else startHelper();
@@ -65,6 +62,11 @@ public final class MainActivity extends Activity {
                 requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
             }
         }
+    }
+
+    // The port can change when the helper starts, so read it on each use.
+    private String url() {
+        return "http://127.0.0.1:" + HelperService.port(this) + "/manifest.json";
     }
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
@@ -84,7 +86,7 @@ public final class MainActivity extends Activity {
     private void copyUrl() {
         ClipboardManager clipboard = getSystemService(ClipboardManager.class);
         if (clipboard != null) {
-            clipboard.setPrimaryClip(ClipData.newPlainText("StreamEast", URL));
+            clipboard.setPrimaryClip(ClipData.newPlainText("StreamEast", url()));
             Toast.makeText(this, "Add-on URL copied", Toast.LENGTH_SHORT).show();
         }
     }
@@ -122,12 +124,14 @@ public final class MainActivity extends Activity {
     private void render() {
         HelperService.State state = HelperService.state;
         status.setText(switch (state) {
-            case READY -> "Ready on this device";
+            case READY -> HelperService.port(this) == HelperService.DEFAULT_PORT ? "Ready on this device"
+                    : "Ready on this device at a new address. Install the URL below in Stremio once.";
             case STARTING -> "Starting helper…";
-            case START_FAILED -> "Couldn’t start the helper on port 7000";
+            case START_FAILED -> "Couldn’t start the helper. Try starting it again.";
             case INTERRUPTED -> "The helper stopped unexpectedly. Start it again to reconnect.";
             case STOPPED -> "Helper stopped";
         });
+        ((TextView) findViewById(R.id.url)).setText(url());
         open.setEnabled(state == HelperService.State.READY);
         browse.setEnabled(open.isEnabled());
         toggle.setEnabled(state != HelperService.State.STARTING);

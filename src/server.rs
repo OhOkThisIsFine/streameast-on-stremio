@@ -797,6 +797,67 @@ impl App {
     }
 }
 
+// Stremio stores the port in the add-on URL. These stay below the ranges that
+// Android, Linux and macOS assign to outgoing connections, so an unrelated app
+// is unlikely to hold the same one at the next start.
+const FALLBACK_PORTS: std::ops::Range<u16> = 17000..17010;
+// tiny_http closes its listener on another thread after a stop.
+const RELEASE_WAIT: Duration = Duration::from_secs(2);
+
+fn bind(port: u16) -> std::io::Result<TcpListener> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+}
+
+/// Keep the preferred port if it frees up shortly. Otherwise try the same
+/// alternatives in the same order every time, then any free port.
+fn bind_preferred(
+    port: u16,
+    alternatives: impl IntoIterator<Item = u16>,
+    wait: Duration,
+) -> Result<TcpListener> {
+    let started = Instant::now();
+    loop {
+        match bind(port) {
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {
+                if started.elapsed() >= wait {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            result => {
+                return result.with_context(|| format!("Could not bind local Stremio port {port}"));
+            }
+        }
+    }
+    alternatives
+        .into_iter()
+        .find_map(|other| bind(other).ok())
+        .map_or_else(|| bind(0), Ok)
+        .with_context(|| format!("Local port {port} is busy and no alternative could be bound"))
+}
+
+#[test]
+fn a_busy_port_uses_the_same_alternative_and_a_released_port_is_kept() {
+    let port = |socket: &TcpListener| socket.local_addr().unwrap().port();
+    let held = bind(0).unwrap();
+    let spare = bind(0).unwrap();
+    let (busy, taken) = (port(&held), port(&spare));
+    let free = port(&bind(0).unwrap());
+    for _ in 0..2 {
+        let socket = bind_preferred(busy, [taken, free], Duration::ZERO).unwrap();
+        assert_eq!(port(&socket), free);
+    }
+    let socket = bind_preferred(busy, [taken], Duration::ZERO).unwrap();
+    assert!(![busy, taken].contains(&port(&socket)));
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        drop(held);
+    });
+    let socket = bind_preferred(busy, [free], RELEASE_WAIT).unwrap();
+    assert_eq!(port(&socket), busy);
+    release.join().unwrap();
+}
+
 #[derive(Clone)]
 pub struct Server {
     listener: Arc<tiny_http::Server>,
@@ -832,15 +893,10 @@ impl Server {
         source: Arc<dyn Source>,
         loader: Arc<dyn Loader>,
     ) -> Result<Self> {
-        let bind = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port));
-        let socket = match bind(port) {
-            Err(e) if allow_fallback && port != 0 && e.kind() == ErrorKind::AddrInUse => bind(0)
-                .with_context(|| {
-                    format!("Local port {port} is busy and no alternative could be bound")
-                })?,
-            result => {
-                result.with_context(|| format!("Could not bind local Stremio port {port}"))?
-            }
+        let socket = if allow_fallback && port != 0 {
+            bind_preferred(port, FALLBACK_PORTS, RELEASE_WAIT)?
+        } else {
+            bind(port).with_context(|| format!("Could not bind local Stremio port {port}"))?
         };
         let port = socket.local_addr()?.port();
         let listener = tiny_http::Server::from_listener(socket, None)

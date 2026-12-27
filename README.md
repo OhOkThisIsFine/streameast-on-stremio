@@ -52,9 +52,11 @@ Requires [Fire OS 6+](https://developer.amazon.com/docs/fire-tv/fire-os-overview
 
 ### Add StreamEast to Stremio on TV
 
-If your Stremio profile already has StreamEast at `http://127.0.0.1:7000/manifest.json`, skip to **Browse games**. A Mac installation using another port won’t work on the TV.
+If your Stremio profile already has StreamEast at the URL shown on the TV, skip to **Browse games**. An installation using another port, such as one from a Mac, won’t work on the TV.
 
-Select **Copy URL & open Addons → Add addon**. Enter `http://127.0.0.1:7000/manifest.json` and choose **Add → Install**. If you see **Failed to fetch**, check that the URL starts with `http://`.
+Select **Copy URL & open Addons → Add addon**. Enter the URL shown in StreamEast, usually `http://127.0.0.1:7000/manifest.json`, and choose **Add → Install**. If you see **Failed to fetch**, check that the URL starts with `http://`.
+
+TVs with AirPlay, including many Sony Bravia models, already use port 7000. StreamEast tries port 17000-17009 instead and keeps it across restarts. Install that URL on the TV itself, even if StreamEast is already on your Stremio account. **Sync Add-ons** only brings over the usual address.
 
 **Only see Sync Add-ons?** Update Stremio if you’re on [1.13.0](https://github.com/Stremio/stremio-bugs/issues/2967#issuecomment-7186613193). For setup on another device, use the [same Stremio account and profile](https://stremio.zendesk.com/hc/en-us/articles/41722785066642-Which-Supporter-features-work-on-my-device) as the TV. Run the helper there too, since `127.0.0.1` points to that device.
 
