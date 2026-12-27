@@ -297,9 +297,10 @@ struct Plan {
     timeout: Duration,
 }
 impl Plan {
-    fn fetch(&self, buffer: &Buffer) -> Result<Clip> {
+    fn fetch(&self, buffer: &Buffer, epoch: u64) -> Result<Clip> {
         let started = Instant::now();
-        let mut result = buffer.fetch(
+        let mut result = buffer.fetch_at(
+            epoch,
             &self.url,
             self.backup.as_ref().map(|(url, t)| (url.as_str(), *t)),
             self.timeout,
@@ -311,7 +312,7 @@ impl Plan {
             if result.is_ok() || left.is_zero() {
                 break;
             }
-            result = buffer.fetch(other, None, left);
+            result = buffer.fetch_at(epoch, other, None, left);
         }
         result
     }
@@ -630,18 +631,7 @@ impl State {
         self.shifts.retain(keep);
     }
 
-    fn remember_startup(&mut self, old: &View, view: &View) {
-        let clips = &old.window.segments;
-        let first = &view.window.segments[0];
-        let Some(end) = clips
-            .iter()
-            .position(|s| same_position(s, first))
-            .or_else(|| adjacent(old.edge(), first).then_some(clips.len()))
-        else {
-            // No common anchor across a gap.
-            self.startup_offsets.clear();
-            return;
-        };
+    fn remember_startup(&mut self, clips: &[Segment], end: usize, view: &View) {
         let elapsed = clips[..end].iter().fold(0, advance);
         for offset in self.startup_offsets.values_mut() {
             *offset = (*offset - elapsed) & timing::MASK;
@@ -663,43 +653,58 @@ impl State {
         }
     }
 
+    fn preserve_timing(&mut self, old: &View, view: &View) {
+        // Time outgoing links before moving the cursor or losing an anchor.
+        let clips = &old.window.segments;
+        let last = clips.iter().rposition(|s| s.name == self.last);
+        let first = &view.window.segments[0];
+        if clips[last.unwrap_or(0)..]
+            .iter()
+            .all(|s| view.links.contains_key(&s.name))
+        {
+            return;
+        }
+        let overlap = clips.iter().position(|s| same_position(s, first));
+        if let Some(end) = self.remember_pts(clips, clips.len(), last) {
+            if adjacent(old.edge(), first) {
+                self.pending_pts.insert(first.name.clone(), end);
+            }
+        } else if self.last.is_empty() {
+            if let Some(start) =
+                overlap.or_else(|| adjacent(old.edge(), first).then_some(clips.len()))
+            {
+                self.remember_startup(clips, start, view);
+            } else {
+                self.startup_offsets.clear();
+            }
+        }
+        // Carry timing, never bytes, between links for the same position.
+        // The last delivery can already have slid out of both windows.
+        if let Some(start) = overlap {
+            for (prior, moved) in clips[start..].iter().zip(&view.window.segments) {
+                if prior.name == moved.name || !same_position(prior, moved) {
+                    continue;
+                }
+                if prior.name == self.last {
+                    self.last.clone_from(&moved.name);
+                    self.used.insert(moved.name.clone());
+                    if let Some(next) = self.next_pts {
+                        self.pending_pts
+                            .insert(moved.name.clone(), rewind(next, moved));
+                    }
+                } else if let Some(&pts) = self.pending_pts.get(&prior.name) {
+                    self.pending_pts.insert(moved.name.clone(), pts);
+                } else if let Some(&offset) = self.startup_offsets.get(&prior.name) {
+                    self.startup_offsets.insert(moved.name.clone(), offset);
+                }
+            }
+        }
+    }
+
     fn publish(&mut self, view: View) -> String {
         let now = Instant::now();
         if let Some(old) = self.view.take() {
-            // A reload can replace an outstanding link even when the cursor
-            // stays put. Time the old tail before moving to any new names.
-            let clips = &old.window.segments;
-            let last = clips.iter().rposition(|s| s.name == self.last);
-            if clips[last.unwrap_or(0)..]
-                .iter()
-                .any(|s| !view.links.contains_key(&s.name))
-            {
-                let first = &view.window.segments[0];
-                if let Some(end) = self.remember_pts(clips, clips.len(), last) {
-                    if adjacent(old.edge(), first) {
-                        self.pending_pts.insert(first.name.clone(), end);
-                    }
-                } else if self.last.is_empty() {
-                    self.remember_startup(&old, &view);
-                }
-            }
-            // A host change can give the last numbered position a separate
-            // link. Carry the cursor and its time without reusing its bytes.
-            if !view.links.contains_key(&self.last)
-                && let Some(last) = last.map(|i| &clips[i])
-                && let Some(moved) = view
-                    .window
-                    .segments
-                    .iter()
-                    .find(|clip| same_position(clip, last))
-            {
-                self.last.clone_from(&moved.name);
-                self.used.insert(moved.name.clone());
-                if let Some(next) = self.next_pts {
-                    self.pending_pts
-                        .insert(moved.name.clone(), rewind(next, moved));
-                }
-            }
+            self.preserve_timing(&old, &view);
             // Keep the last delivery's program date for replay checks across
             // gaps. Only adjacent clips inherit its decoder clock directly.
             self.predecessor = self
@@ -718,7 +723,6 @@ impl State {
         let duration = view.window.duration();
         for item in &view.window.segments {
             self.retired.remove(&item.name);
-            self.startup_offsets.remove(&item.name);
             let span = interval(duration + item.duration);
             let available = self.availability.entry(item.name.clone()).or_default();
             *available = (*available).max(span);
@@ -786,7 +790,9 @@ impl State {
         let index = segments.iter().position(|s| s.name == item.name).unwrap();
         let before = &segments[..index];
         let previous = before.iter().rposition(|s| s.name == self.last);
-        let expected = self.remember_pts(segments, index, previous);
+        let anchored = self.pending_pts.get(&item.name).copied();
+        // A previously advertised time must also match the old link on replay.
+        let expected = anchored.or(self.remember_pts(segments, index, previous));
         let predecessor = self
             .predecessor
             .take()
@@ -801,7 +807,7 @@ impl State {
         // Parallel GETs can cross a cut or encoder reset out of order. next_pts
         // belongs to the first unseen clip, not necessarily the one that arrived.
         let pts = timing::first_video(&clip.bytes);
-        if self.awaiting_cut || (prior.is_none() && expected.is_some()) {
+        if self.awaiting_cut || anchored.is_some() || (prior.is_none() && expected.is_some()) {
             self.shift = expected
                 .zip(pts)
                 .map_or(0, |(expected, raw)| delta(expected, raw));
@@ -1484,7 +1490,7 @@ impl Engine {
             }
         }
         if let Some((item, plan)) = plan
-            && plan.fetch(&self.buffer).is_err()
+            && plan.fetch(&self.buffer, self.buffer.epoch()).is_err()
         {
             // A segment can be advertised before its media is available. Recheck
             // the remaining buffer after the failed read, including a retry budget.
@@ -1538,9 +1544,10 @@ impl Engine {
     }
 
     fn read_segment(self: &Arc<Self>, name: &str, deliver: bool) -> Result<Bytes> {
-        let (i, original, item, plan, edited) = {
+        let (i, original, item, plan, edited, epoch) = {
             let mut s = self.state.lock().unwrap();
             s.prune(&self.buffer);
+            let epoch = self.buffer.epoch();
             let view = s.view.as_ref().context("no playlist")?;
             let edited = s.edits.get(name).cloned();
             let Some(item) = view.window.get(name).cloned() else {
@@ -1550,7 +1557,7 @@ impl Engine {
                         *s.readers.entry(name.to_owned()).or_default() += 1;
                     }
                     drop(s);
-                    let result = edited.map_or_else(|| plan.fetch(&self.buffer), Ok);
+                    let result = edited.map_or_else(|| plan.fetch(&self.buffer, epoch), Ok);
                     if !deliver {
                         return Ok(result?.bytes);
                     }
@@ -1574,10 +1581,10 @@ impl Engine {
             if deliver {
                 *s.readers.entry(name.to_owned()).or_default() += 1;
             }
-            (i, original, item, plan, edited)
+            (i, original, item, plan, edited, epoch)
         };
         let result = edited
-            .map_or_else(|| plan.fetch(&self.buffer), Ok)
+            .map_or_else(|| plan.fetch(&self.buffer, epoch), Ok)
             .or_else(|err| {
                 self.recover_segment(i, &item, &original, plan.timeout, deliver)
                     .ok_or(err)
@@ -1602,24 +1609,22 @@ impl Engine {
                 .take_while(|seg| seg.discontinuity == item.discontinuity)
                 .filter(|seg| s.used.contains(&seg.name))
                 .find_map(|seg| s.shifts.get(&seg.name).copied());
-            let expected = s
-                .pending_pts
-                .get(name)
-                .copied()
-                .or_else(|| Some(span.iter().fold(s.next_pts?, rewind)));
-            // Without a shift from this continuity period, even a small
-            // clock reset needs correction. Zero is a valid measured shift.
+            // A pending time is also used by the old URL on replay. Without
+            // one, correct only a missing shift or a whole-clip reset.
+            let projected = s.next_pts.map(|pts| span.iter().fold(pts, rewind));
+            let anchored = s.pending_pts.remove(name);
+            let expected = anchored.or(projected);
             let offset = if let (Some(expected), Some(raw)) =
                 (expected, timing::first_video(&clip.bytes))
-                && offset
-                    .is_none_or(|shift| delta(expected, raw + shift).abs() >= duration_ticks(&item))
-            {
+                && (anchored.is_some()
+                    || offset.is_none_or(|shift| {
+                        delta(expected, raw + shift).abs() >= duration_ticks(&item)
+                    })) {
                 delta(expected, raw)
             } else {
                 offset.unwrap_or_default()
             };
             let (output, shift) = shifted(&clip.bytes, offset);
-            s.pending_pts.remove(name);
             s.shifts.insert(name.into(), shift);
             s.used.insert(name.into());
             s.counters.delivered += clip.bytes.len() as u64;

@@ -61,11 +61,6 @@ impl Loader for Feeds {
         {
             bail!("clip unavailable on this mirror")
         }
-        if (url.ends_with("/a/101.ts") || url.ends_with("/b/102.ts"))
-            && self.missing_clip.load(Ordering::Relaxed)
-        {
-            bail!("segment advertised before it is ready")
-        }
         if primary && self.fail.load(Ordering::Relaxed) {
             bail!("primary failed")
         }
@@ -96,6 +91,11 @@ impl Loader for Feeds {
             if let Some(f) = self.on_backup_clip.lock().unwrap().take() {
                 f();
             }
+        }
+        if (url.ends_with("/a/101.ts") || url.ends_with("/b/102.ts"))
+            && self.missing_clip.load(Ordering::Relaxed)
+        {
+            bail!("segment advertised before it is ready")
         }
         let n: i64 = url
             .split('?')
@@ -1365,41 +1365,55 @@ fn a_mirror_can_return_to_the_original_playlist_for_future_clips() {
 
 #[test]
 fn a_live_mirror_switch_keeps_usable_original_clip_links() {
-    let (feeds, engine) = playing_with_mirror();
-    feeds.edge.store(102, Ordering::Relaxed);
-    feeds.backup.store(102, Ordering::Relaxed);
-    feeds.missing_clip.store(true, Ordering::Relaxed);
-    let page = engine.playlist().unwrap();
-    let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
-    let newest = names.next().unwrap();
-    let rescued = engine.segment(names.next().unwrap()).unwrap();
-    assert_eq!(timing::first_video(&rescued), Some(101 * TICKS));
-    engine.playlist().unwrap();
-    #[cfg(feature = "desktop")]
-    let engine = Engine::restore(&engine.checkpoint().unwrap(), feeds.clone()).unwrap();
-    let original = engine.segment(newest).unwrap();
-    assert_eq!(timing::first_video(&original), Some(102 * TICKS));
-    feeds.backup.store(118, Ordering::Relaxed);
-    engine.playlist().unwrap();
-    engine.buffer.retain(&[]);
-    assert_eq!(
-        timing::first_video(&engine.segment(newest).unwrap()),
-        Some(102 * TICKS)
-    );
-    let mut s = engine.state.lock().unwrap();
-    let original_url = s.fallback_links[newest][0].clone();
-    s.retired.get_mut(newest).unwrap().1 = Instant::now();
-    s.prune(&engine.buffer);
-    assert!(!s.fallback_links.contains_key(newest));
-    drop(s);
+    for expire_during_read in [false, true] {
+        let (feeds, engine) = playing_with_mirror();
+        feeds.edge.store(102, Ordering::Relaxed);
+        feeds.backup.store(102, Ordering::Relaxed);
+        feeds.missing_clip.store(true, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+        let newest = names.next().unwrap();
+        let rescued = engine.segment(names.next().unwrap()).unwrap();
+        assert_eq!(timing::first_video(&rescued), Some(101 * TICKS));
+        engine.playlist().unwrap();
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), feeds.clone()).unwrap();
+        let original = engine.segment(newest).unwrap();
+        assert_eq!(timing::first_video(&original), Some(102 * TICKS));
+        feeds.backup.store(118, Ordering::Relaxed);
+        engine.playlist().unwrap();
+        engine.buffer.retain(&[]);
+        let original_url = engine.state.lock().unwrap().fallback_links[newest][0].clone();
+        let expire = {
+            let reader = engine.clone();
+            let name = newest.to_owned();
+            move || {
+                let mut s = reader.state.lock().unwrap();
+                s.retired.get_mut(&name).unwrap().1 = Instant::now();
+                s.prune(&reader.buffer);
+                assert!(!s.fallback_links.contains_key(&name));
+            }
+        };
+        let read = || engine.segment(newest).unwrap();
+        let rescued = if expire_during_read {
+            // The failed mirror releases the original download only after expiry.
+            *feeds.on_backup_clip.lock().unwrap() = Some(Box::new(expire));
+            read()
+        } else {
+            let bytes = read();
+            expire();
+            bytes
+        };
+        assert_eq!(timing::first_video(&rescued), Some(102 * TICKS));
 
-    // The original URL rescued the retired clip. Its next use is new footage.
-    feeds.reset_at.store(102, Ordering::Relaxed);
-    let fresh = engine
-        .buffer
-        .fetch(&original_url, None, SOCKET_TIMEOUT)
-        .unwrap();
-    assert_eq!(timing::first_video(&fresh.bytes), Some(0));
+        // The original URL rescued the retired clip. Its next use is new footage.
+        feeds.reset_at.store(102, Ordering::Relaxed);
+        let fresh = engine
+            .buffer
+            .fetch(&original_url, None, SOCKET_TIMEOUT)
+            .unwrap();
+        assert_eq!(timing::first_video(&fresh.bytes), Some(0));
+    }
 }
 
 #[test]
@@ -3589,29 +3603,69 @@ fn check_handoff_order(reverse: bool) {
         assert_eq!(e.status()["seamlessSwitches"], u64::from(!reset));
     }
 }
-#[test]
-fn changed_links_preserve_the_clock_for_the_cursor_and_outstanding_gets() {
-    struct Moved(Mutex<String>);
-    impl Loader for Moved {
-        fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
-            if url.ends_with(".ts") {
-                return Ok(packet(0));
-            }
-            let page = self.0.lock().unwrap();
-            Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n{page}").into_bytes())
+
+struct Relinked(Mutex<String>, i64);
+impl Loader for Relinked {
+    fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+        if url.ends_with(".ts") {
+            // A partial reset is smaller than a full clip.
+            return Ok(packet(if url.ends_with("101.ts") { self.1 } else { 0 }));
         }
+        let page = self.0.lock().unwrap();
+        Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n{page}").into_bytes())
     }
-    // The next URL always moves. The current URL and the first GET can each
-    // be on either side of the reload.
-    for (move_cursor, started) in [(false, true), (true, true), (false, false), (true, false)] {
-        let source = Arc::new(Moved(Mutex::new(
+}
+
+fn relinked_playlist() -> (Arc<Relinked>, Arc<Engine>, String) {
+    let source = Arc::new(Relinked(
+        Mutex::new(
             "#EXT-X-MEDIA-SEQUENCE:99\n#EXTINF:4,\n99.ts\n\
              #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:08Z\n#EXTINF:4,\n100.ts\n\
              #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:12Z\n#EXTINF:4,\n101.ts\n"
                 .into(),
-        )));
-        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
-        let page = engine.playlist().unwrap();
+        ),
+        timing::HZ,
+    ));
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+    let page = engine.playlist().unwrap();
+    (source, engine, page)
+}
+
+#[test]
+fn a_new_link_for_the_last_sequence_preserves_the_decoder_clock() {
+    let source = Arc::new(Relinked(
+        Mutex::new(
+            "#EXT-X-MEDIA-SEQUENCE:98\n#EXTINF:4,\n98.ts\n#EXTINF:4,\n99.ts\n\
+         #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:08Z\n#EXTINF:4,\n100.ts\n"
+                .into(),
+        ),
+        0,
+    ));
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+    let page = engine.playlist().unwrap();
+    let old = page.lines().last().unwrap();
+    let read = |name| timing::first_video(&engine.segment(name).unwrap()).unwrap();
+    assert_eq!(read(old), 0);
+    *source.0.lock().unwrap() =
+        "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\nhttps://cdn.embedse.com/100.ts\n\
+        #EXTINF:4,\n101.ts\n#EXTINF:4,\n102.ts\n"
+            .into();
+    let page = engine.playlist().unwrap();
+    let mut names = page.lines().filter(|s| s.ends_with(".ts"));
+    let moved = names.next().unwrap();
+    assert_ne!(old, moved);
+    assert_eq!(read(names.next().unwrap()), 4 * timing::HZ);
+    assert_eq!(read(moved), 0);
+    assert_eq!(read(old), 0);
+    assert_eq!(read(names.next().unwrap()), 8 * timing::HZ);
+}
+
+#[test]
+fn changed_links_preserve_the_clock_for_the_cursor_and_outstanding_gets() {
+    // The next URL always moves. The current URL and the first GET can each
+    // be on either side of the reload.
+    for (move_cursor, started) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (source, engine, page) = relinked_playlist();
         let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
         let pending = names.next().unwrap();
         let old = names.next().unwrap();
@@ -3642,6 +3696,44 @@ fn changed_links_preserve_the_clock_for_the_cursor_and_outstanding_gets() {
         assert_eq!(read(cursor), 0);
         assert_eq!(read(old), 0);
         assert_eq!(read(names.next().unwrap()), 8 * timing::HZ);
+    }
+}
+
+#[test]
+fn a_moved_window_start_keeps_the_clock_after_the_cursor_slides_out() {
+    fn first(page: &str) -> &str {
+        page.lines().find(|s| s.ends_with(".ts")).unwrap()
+    }
+    for late in [false, true] {
+        let (source, engine, page) = relinked_playlist();
+        let read = |name: &str| timing::first_video(&engine.segment(name).unwrap()).unwrap();
+        let initial = first(&page);
+        if !late {
+            assert_eq!(read(initial), 0);
+        }
+        *source.0.lock().unwrap() = "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
+        #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:12Z\n#EXTINF:4,\n101.ts\n#EXTINF:4,\n102.ts\n"
+            .into();
+        let middle = engine.playlist().unwrap();
+        if late {
+            assert_eq!(read(initial), 0);
+        }
+        let old = middle
+            .lines()
+            .filter(|s| s.ends_with(".ts"))
+            .nth(1)
+            .unwrap();
+        *source.0.lock().unwrap() =
+            "#EXT-X-MEDIA-SEQUENCE:101\n#EXTINF:4,\nhttps://cdn.embedse.com/101.ts\n\
+        #EXTINF:4,\n102.ts\n#EXTINF:4,\n103.ts\n"
+                .into();
+        let page = engine.playlist().unwrap();
+        let new = first(&page);
+        assert_ne!(old, new);
+        let order = if late { [old, new] } else { [new, old] };
+        for name in order {
+            assert_eq!(read(name), 8 * timing::HZ);
+        }
     }
 }
 
