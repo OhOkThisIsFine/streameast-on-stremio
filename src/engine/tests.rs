@@ -894,7 +894,7 @@ fn a_mirror_successor_must_respect_known_program_dates() {
     struct Dated {
         ended: AtomicBool,
         start: &'static str,
-        reset: bool,
+        reset: i8,
     }
     impl Loader for Dated {
         fn resolve(&self, _: &provider::Backup) -> Option<provider::PlaylistUrl> {
@@ -925,23 +925,24 @@ fn a_mirror_successor_must_respect_known_program_dates() {
             } else {
                 (101, self.start, "")
             };
-            let reset = if url == SECONDARY && self.reset {
-                "#EXT-X-DISCONTINUITY\n"
-            } else {
-                ""
+            let reset = match (url, self.reset) {
+                (SECONDARY, 1) => "#EXT-X-DISCONTINUITY\n",
+                (PRIMARY, -1) => "#EXT-X-DISCONTINUITY-SEQUENCE:1\n",
+                _ => "",
             };
             Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{seq}\n\
                 {reset}#EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:{start}Z\n#EXTINF:4,\n{seq}.ts\n{end}").into_bytes())
         }
     }
     for (start, reset, accepted) in [
-        ("00", false, false),
-        ("02", false, false),
-        ("08", false, false),
-        ("04", false, true),
-        ("04.001", false, true),
-        ("", false, true),
-        ("00", true, true),
+        ("00", 0, false),
+        ("02", 0, false),
+        ("08", 0, false),
+        ("04", 0, true),
+        ("04.001", 0, true),
+        ("", 0, true),
+        ("00", 1, true),
+        ("00", -1, false),
     ] {
         for ended in [true, false] {
             let loader = Arc::new(Dated {
@@ -2078,30 +2079,64 @@ impl Sliding {
 
 #[test]
 fn a_slide_retains_the_clock_before_the_first_completed_get() {
-    for slide in [false, true] {
+    // Compare no slide, a slide between GETs and slides before either GET.
+    for (slides, read_before, first_get) in [
+        (0, true, 1),
+        (1, true, 1),
+        (1, false, 1),
+        (1, false, 0),
+        (2, false, 0),
+        (2, false, 1),
+    ] {
         let feeds = Arc::new(Sliding {
             numbered_primary: true,
             reset: true,
             ..Sliding::default()
         });
-        // The encoder restarts at clip 3. Its GET finishes before clip 2.
+        // The encoder restarts at clip 3.
         feeds.a.store(2, Ordering::Relaxed);
         let e = Engine::new(vec![broadcast(PRIMARY, &[])], feeds.clone());
         let page = e.playlist().unwrap();
         let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
-        assert_eq!(timing::first_video(&e.segment(names[1]).unwrap()), Some(0));
-        if slide {
-            feeds.a.store(3, Ordering::Relaxed);
+        if read_before {
+            assert_eq!(timing::first_video(&e.segment(names[1]).unwrap()), Some(0));
+        }
+        for n in 1..=slides {
+            feeds.a.store(2 + n, Ordering::Relaxed);
             e.playlist().unwrap();
             assert!(e.state.lock().unwrap().retired.contains_key(names[0]));
         }
-        let first = e.segment(names[0]).unwrap();
-        assert_eq!(
-            timing::first_video(&first),
-            Some((-4 * timing::HZ) & timing::MASK)
-        );
-        assert_eq!(e.segment(names[0]).unwrap(), first);
-        assert_eq!(e.state.lock().unwrap().last, names[1]);
+        #[cfg(feature = "desktop")]
+        let e = Engine::restore(&e.checkpoint().unwrap(), feeds).unwrap();
+        if first_get == 0 {
+            let first = e.segment(names[0]).unwrap();
+            assert_eq!(timing::first_video(&first), Some(8 * timing::HZ));
+            assert_eq!(
+                timing::first_video(&e.segment(names[1]).unwrap()),
+                Some(12 * timing::HZ)
+            );
+            assert_eq!(e.segment(names[0]).unwrap(), first);
+            assert_eq!(
+                timing::first_video(&e.segment(names[2]).unwrap()),
+                Some(16 * timing::HZ)
+            );
+        } else {
+            assert_eq!(timing::first_video(&e.segment(names[1]).unwrap()), Some(0));
+            let first = e.segment(names[0]).unwrap();
+            assert_eq!(
+                timing::first_video(&first),
+                Some((-4 * timing::HZ) & timing::MASK)
+            );
+            assert_eq!(e.segment(names[0]).unwrap(), first);
+            if slides < 2 {
+                assert_eq!(e.state.lock().unwrap().last, names[1]);
+            }
+            assert_eq!(
+                timing::first_video(&e.segment(names[2]).unwrap()),
+                Some(4 * timing::HZ)
+            );
+        }
+        assert!(e.state.lock().unwrap().startup_offsets.is_empty());
     }
 }
 

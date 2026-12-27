@@ -210,7 +210,10 @@ impl View {
         let reopening = !prev.window.live && self.window.live;
         if let (Some(a), Some(b)) = (prev.edge().sequence, self.edge().sequence) {
             self.stabilize_numbered(prev);
-            if b < a || (b == a && reopening) {
+            if b < a
+                || (b == a && reopening)
+                || self.edge().discontinuity < prev.edge().discontinuity
+            {
                 return false;
             }
             let first = prev.window.segments[0].sequence;

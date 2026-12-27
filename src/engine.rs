@@ -221,7 +221,7 @@ struct State {
     counters: Counters,
     #[cfg_attr(feature = "desktop", serde(skip))]
     retired: HashMap<String, (String, Instant)>,
-    // Only current GETs can acquire new timing while the download is in flight.
+    // A GET can acquire new timing while the download is in flight.
     #[cfg_attr(feature = "desktop", serde(skip))]
     readers: HashMap<String, usize>,
     #[cfg_attr(feature = "desktop", serde(default))]
@@ -231,6 +231,10 @@ struct State {
     // An earlier GET may arrive after a cut, when its playlist is gone.
     #[cfg_attr(feature = "desktop", serde(default))]
     pending_pts: HashMap<String, i64>,
+    // Before the first video timestamp, older URLs have only a position
+    // relative to the beginning of the current playlist.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    startup_offsets: HashMap<String, i64>,
     #[cfg_attr(feature = "desktop", serde(skip))]
     edits: HashMap<String, Clip>,
     #[cfg_attr(feature = "desktop", serde(skip))]
@@ -534,6 +538,7 @@ impl State {
             if !self.readers.contains_key(name) {
                 self.shifts.remove(name);
                 self.pending_pts.remove(name);
+                self.startup_offsets.remove(name);
             }
             self.fallback_links.remove(name);
             self.edits.remove(name);
@@ -548,19 +553,19 @@ impl State {
         end: usize,
         previous: Option<usize>,
     ) -> Option<i64> {
-        let mut pts = self.next_pts?;
-        if previous.is_none() {
-            if let Some(&known) = self.pending_pts.get(&segments[0].name) {
-                pts = known;
-            } else if !self.awaiting_cut
-                && !self
-                    .predecessor
-                    .as_ref()
-                    .is_some_and(|p| adjacent(p, &segments[0]))
+        let mut pts = match (previous, self.pending_pts.get(&segments[0].name)) {
+            (None, Some(&known)) => known,
+            (None, None)
+                if !self.awaiting_cut
+                    && !self
+                        .predecessor
+                        .as_ref()
+                        .is_some_and(|p| adjacent(p, &segments[0])) =>
             {
                 return None;
             }
-        }
+            _ => self.next_pts?,
+        };
         for item in &segments[previous.map_or(0, |i| i + 1)..end] {
             self.pending_pts.insert(item.name.clone(), pts);
             pts = advance(pts, item);
@@ -569,11 +574,41 @@ impl State {
     }
 
     fn clear_live_timing(&mut self) {
+        self.startup_offsets.clear();
         let keep = |name: &String, _: &mut i64| {
             self.retired.contains_key(name) || self.readers.contains_key(name)
         };
         self.pending_pts.retain(keep);
         self.shifts.retain(keep);
+    }
+
+    fn remember_startup(&mut self, old: &View, first: &Segment) {
+        let clips = &old.window.segments;
+        let Some(end) = clips
+            .iter()
+            .position(|s| s.name == first.name)
+            .or_else(|| adjacent(old.edge(), first).then_some(clips.len()))
+        else {
+            // No common anchor across a gap.
+            self.startup_offsets.clear();
+            return;
+        };
+        let elapsed = clips[..end].iter().fold(0, advance);
+        for offset in self.startup_offsets.values_mut() {
+            *offset = (*offset - elapsed) & timing::MASK;
+        }
+        let mut offset = 0;
+        for clip in clips[..end].iter().rev() {
+            offset = rewind(offset, clip);
+            self.startup_offsets.insert(clip.name.clone(), offset);
+        }
+    }
+
+    fn resolve_startup(&mut self, start: i64) {
+        for (name, offset) in self.startup_offsets.drain() {
+            self.pending_pts
+                .insert(name, (start + offset) & timing::MASK);
+        }
     }
 
     fn publish(&mut self, view: View) -> String {
@@ -586,10 +621,12 @@ impl State {
                 let clips = &old.window.segments;
                 let last = clips.iter().rposition(|s| s.name == self.last);
                 let first = &view.window.segments[0];
-                if let Some(end) = self.remember_pts(clips, clips.len(), last)
-                    && adjacent(old.edge(), first)
-                {
-                    self.pending_pts.insert(first.name.clone(), end);
+                if let Some(end) = self.remember_pts(clips, clips.len(), last) {
+                    if adjacent(old.edge(), first) {
+                        self.pending_pts.insert(first.name.clone(), end);
+                    }
+                } else if self.last.is_empty() {
+                    self.remember_startup(&old, first);
                 }
             }
             // Keep the last delivery's program date for replay checks across
@@ -610,6 +647,7 @@ impl State {
         let duration = view.window.duration();
         for item in &view.window.segments {
             self.retired.remove(&item.name);
+            self.startup_offsets.remove(&item.name);
             let span = interval(duration + item.duration);
             let available = self.availability.entry(item.name.clone()).or_default();
             *available = (*available).max(span);
@@ -624,15 +662,28 @@ impl State {
     // the last reader has captured it, even when a download fails.
     fn finish_read(
         &mut self,
-        i: usize,
+        source: Option<usize>,
         name: &str,
+        clip: Option<&Clip>,
     ) -> Option<impl FnOnce(&Bytes) -> Bytes + use<>> {
+        // A retired URL can supply the very first clock without moving the
+        // live cursor. Its position fixes the start of the current page.
+        if let Some(&offset) = self.startup_offsets.get(name)
+            && let Some(raw) = clip.and_then(|c| timing::first_video(&c.bytes))
+            && let Some(view) = &self.view
+        {
+            let start = (raw - offset) & timing::MASK;
+            self.pending_pts
+                .insert(view.window.segments[0].name.clone(), start);
+            self.resolve_startup(start);
+        }
         let listed = self
             .view
             .as_ref()
             .is_some_and(|v| v.links.contains_key(name));
-        let replay = (!listed || self.active != Some(i) || self.used.contains(name))
-            .then(|| self.replay(name));
+        let replay =
+            (source.is_none() || !listed || self.active != source || self.used.contains(name))
+                .then(|| self.replay(name));
         let readers = self.readers.get_mut(name).unwrap();
         *readers -= 1;
         if *readers == 0 {
@@ -640,12 +691,13 @@ impl State {
             if !listed && !self.retired.contains_key(name) {
                 self.shifts.remove(name);
                 self.pending_pts.remove(name);
+                self.startup_offsets.remove(name);
             }
         }
         replay
     }
 
-    // A retired URL already has its final timing. Capture it before pruning.
+    // Capture the final timing before pruning.
     fn replay(&self, name: &str) -> impl FnOnce(&Bytes) -> Bytes + use<> {
         let expected = self.pending_pts.get(name).copied();
         let shift = self.shifts.get(name).copied().unwrap_or_default();
@@ -707,6 +759,7 @@ impl State {
                 start = rewind(start, earlier);
                 self.pending_pts.insert(earlier.name.clone(), start);
             }
+            self.resolve_startup(start);
         }
         self.next_pts = pts.map(|t| advance(t + shift, item));
         self.pending_pts.remove(&item.name);
@@ -1395,17 +1448,21 @@ impl Engine {
             let Some(item) = view.window.get(name).cloned() else {
                 if let Some((url, _)) = s.retired.get(name) {
                     let plan = s.link_plan(name, url, None, SOCKET_TIMEOUT / 2, SOCKET_TIMEOUT);
-                    let replay = s.replay(name);
+                    if deliver {
+                        *s.readers.entry(name.to_owned()).or_default() += 1;
+                    }
                     drop(s);
-                    let clip = match edited {
-                        Some(clip) => clip,
-                        None => plan.fetch(&self.buffer)?,
-                    };
-                    return Ok(if deliver {
-                        replay(&clip.bytes)
-                    } else {
-                        clip.bytes
-                    });
+                    let result = edited.map_or_else(|| plan.fetch(&self.buffer), Ok);
+                    if !deliver {
+                        return Ok(result?.bytes);
+                    }
+                    let replay = self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .finish_read(None, name, result.as_ref().ok())
+                        .unwrap();
+                    return Ok(replay(&result?.bytes));
                 }
                 s.counters.missed += 1;
                 bail!("unknown segment")
@@ -1432,7 +1489,7 @@ impl Engine {
             return Ok(result?.bytes);
         }
         let mut s = self.state.lock().unwrap();
-        let replay = s.finish_read(i, name);
+        let replay = s.finish_read(Some(i), name, result.as_ref().ok());
         let clip = result?;
         if let Some(replay) = replay {
             drop(s);

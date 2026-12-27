@@ -32,7 +32,9 @@ Matching program dates and paths can identify the same clips after their signed 
 
 When the current playlist ends, playback can continue on a live mirror that has newer footage and can serve the next clip. If both playlists provide program dates on the same timeline, the next clip's start must match the previous clip's end. This match lets the helper keep the playback clock through an encoder reset even if the clips have no sequence numbers or overlap. If a matching feed extends beyond the final clips, the helper lets the player finish those clips before switching. The next clip on a different feed must continue the playback clock.
 
-Switching playlists without a cut requires matching content, the expected next segment and a continuous transport clock. Otherwise the helper can retry the current feed while the buffer lasts, or switch broadcasts and adjust MPEG-TS timestamps. The helper uses playlist durations to keep the clock in order when parallel requests finish out of order. Camera angles or commentary can change. Different broadcast delays can still skip or repeat footage.
+Switching playlists without a cut requires matching content, the expected next segment and a continuous transport clock. Otherwise the helper can retry the current feed while the buffer lasts, or switch broadcasts and adjust MPEG-TS timestamps. Camera angles or commentary can change. Different broadcast delays can still skip or repeat footage.
+
+The helper uses clip durations to keep the clock in order when parallel requests finish out of order. If the playlist advances before the first download finishes, the helper remembers where the earlier clips belong until it receives a video timestamp or those links expire.
 
 On desktop, FFmpeg and FFprobe can compare motion and sound. For a confirmed partial H.264/AAC overlap, libx264 re-encodes the first replacement segment and the helper retains the matching AAC packet range. If tools, time or a reliable match are missing, playback uses an ordinary cut.
 
