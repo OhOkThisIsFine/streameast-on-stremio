@@ -1756,6 +1756,61 @@ fn advancing_during_backup_validation_cancels_the_stale_cut() {
 }
 
 #[test]
+fn a_standby_regression_cannot_replay_verified_footage() {
+    for mirror in [false, true] {
+        let (feeds, e) = playing_with_verified_peer(100);
+        if mirror {
+            let mut s = e.state.lock().unwrap();
+            s.peers[1].url = "https://hs.embedse.com/offline/list.m3u8".into();
+            s.peers[1].backups = broadcast(PRIMARY, &[SECONDARY]).backups.into();
+        }
+        feeds.fail.store(true, Ordering::Relaxed);
+        late(&e, 0.0);
+        for seq in [99, 100] {
+            feeds.backup.store(seq, Ordering::Relaxed);
+            assert!(e.playlist().is_err(), "mirror={mirror}, seq={seq}");
+            assert_eq!(e.status()["activeSource"], 1);
+        }
+        feeds.backup.store(101, Ordering::Relaxed);
+        let page = e.playlist().unwrap();
+        assert_eq!(e.status()["seamlessSwitches"], 1);
+        let clip = e.segment(page.lines().last().unwrap()).unwrap();
+        assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+    }
+}
+
+#[test]
+fn a_failed_or_stale_probe_keeps_the_verified_position() {
+    for offline in [true, false] {
+        let (feeds, e) = playing_with_verified_peer(100);
+        feeds.backup.store(99, Ordering::Relaxed);
+        {
+            let mut s = e.state.lock().unwrap();
+            s.probing = false;
+            s.peers[1].checked = None;
+            if offline {
+                s.peers[1].url = "https://hs.embedse.com/offline/list.m3u8".into();
+            }
+        }
+        e.probe(None);
+        let started = Instant::now();
+        while e.state.lock().unwrap().probing {
+            assert!(started.elapsed() < SOCKET_TIMEOUT);
+            thread::yield_now();
+        }
+        let mut s = e.state.lock().unwrap();
+        assert!(s.peers[1].verified(), "offline={offline}");
+        assert!(!s.peers[1].healthy());
+        s.peers[1].url = SECONDARY.into();
+        drop(s);
+        feeds.backup.store(100, Ordering::Relaxed);
+        feeds.fail.store(true, Ordering::Relaxed);
+        late(&e, 0.0);
+        assert!(e.playlist().is_err());
+    }
+}
+
+#[test]
 fn aligned_backup_several_segments_behind_must_catch_up_before_cut() {
     let (feeds, e) = playing();
     let view = {

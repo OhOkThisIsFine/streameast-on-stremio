@@ -317,6 +317,23 @@ fn delta(expected: i64, raw: i64) -> i64 {
 }
 
 impl State {
+    // An outage or an older response makes a standby unsafe for a cached
+    // switch. Keep the last verified position so a retry cannot replay it.
+    fn update_standby(&mut self, i: usize, result: Result<Loaded>) -> bool {
+        let peer = &mut self.peers[i];
+        if let Ok(loaded) = result {
+            self.counters.standby += loaded.bytes;
+            if !peer.regresses(&loaded.view) {
+                peer.update(loaded);
+                return true;
+            }
+            self.counters.rollbacks += 1;
+        }
+        peer.failures += 1;
+        peer.checked = Some(Instant::now());
+        false
+    }
+
     // Late reads add to the byte count without advancing playback. Only a
     // source change or a new current segment invalidates a successor check.
     fn cursor(&self) -> (u64, String) {
@@ -1501,21 +1518,10 @@ impl Engine {
         thread::spawn(move || {
             let result = Loaded::load(this.buffer.loader.as_ref(), &url, i);
             let mut s = this.state.lock().unwrap();
-            if generation != s.generation {
-                s.probing = false;
+            s.probing = false;
+            if generation != s.generation || !s.update_standby(i, result) {
                 return;
             }
-            let Ok(loaded) = result else {
-                let peer = &mut s.peers[i];
-                peer.failures += 1;
-                peer.checked = Some(Instant::now());
-                peer.evidence = None;
-                s.probing = false;
-                return;
-            };
-            s.counters.standby += loaded.bytes;
-            s.peers[i].update(loaded);
-            s.probing = false;
             let Some((main, item, Some(data))) = reference else {
                 return;
             };
@@ -1746,18 +1752,19 @@ impl Engine {
                 };
                 let (fresh, proof, last, awaiting_cut, next_pts, shift, floor, cursor) = {
                     let mut s = self.state.lock().unwrap();
-                    if let Some(result) = result {
-                        let Ok(loaded) = result else {
-                            s.peers[j].failures += 1;
-                            continue;
-                        };
-                        s.counters.standby += loaded.bytes;
-                        s.peers[j].update(loaded);
+                    if let Some(result) = result
+                        && !s.update_standby(j, result)
+                    {
+                        continue;
                     }
                     let last = s.last_played(old).cloned();
                     let mut candidate;
                     let p = if let Some((_, _, loaded)) = &mirror {
                         s.counters.standby += loaded.bytes;
+                        if s.peers[j].regresses(&loaded.view) {
+                            s.counters.rollbacks += 1;
+                            continue;
+                        }
                         candidate = s.peers[j].clone();
                         candidate.update(loaded.clone());
                         &candidate

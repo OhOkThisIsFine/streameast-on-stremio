@@ -18,6 +18,8 @@ The helper ranks feeds by playable buffer and response time. It checks the first
 
 An aligned backup can replace a stalled segment. A failed segment stops triggering a switch once the player receives it or advances past it. When returning to an earlier feed, the helper can use clips that were advertised but never delivered.
 
+If a backup check fails or its playlist goes backwards, the helper remembers the last verified position. A backup or its mirror must offer new footage before it can take over at that position.
+
 The helper can switch immediately to a verified backup. If the cached clip URL fails, the helper can reload the backup playlist for a fresh URL. It checks alternate feeds before their mirrors. If no alternate feed can take over, the helper can try another mirror of the current feed. It checks the next clip, or the first available one if the playlist has moved past the last clip played. A live mirror that falls behind can catch up on a later check.
 
 When switching mirrors, the helper keeps the previous links for matching clips until those clips expire. It can return to a previous playlist for new footage if the mirror stalls or a clip fails. A finished recording or a mirror that has fallen behind can supply a matching clip while the player stays on the live feed.
@@ -41,6 +43,8 @@ Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helpe
 ## Updates
 
 The Windows installer stages a separate worker and private Node runtime for each build. The launcher checks the selected worker’s hash and manifest before sending new lookups to it. If startup fails it can use the previous worker.
+
+Windows setup keeps older launchers until uninstall because copied or pinned shortcuts can still point to them. It cleans up unused worker directories separately.
 
 Since 2.1.0, the worker keeps the same local playback URL and transfers the feed, playlist, clocks and cached segments to a compatible replacement through private process pipes. If playback advances during transfer, it retries with fresh state. The current stream stays with its worker if the transfer fails or a rollback target cannot handle HTTP HEAD requests without advancing playback. The launcher itself updates on the next desktop start.
 
