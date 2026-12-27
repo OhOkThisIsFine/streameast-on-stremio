@@ -178,6 +178,13 @@ impl Peer {
             false,
         )
     }
+    fn comparison_clip(&self, main: &View, clip: &Segment) -> Option<(&Segment, &str)> {
+        let other = self.raw.as_ref()?;
+        let sample = self.matching_clip(main, clip).or_else(|| {
+            alignment::sample_point(&main.window, clip, &other.window, main.held_back)
+        })?;
+        Some((sample, &other.links[&sample.name]))
+    }
     fn headroom(&self) -> f64 {
         self.raw.as_ref().map_or(f64::NEG_INFINITY, |v| {
             v.window.duration() - 3.0 * v.window.target - self.latency
@@ -1691,37 +1698,31 @@ impl Engine {
             if !peer.healthy() {
                 return;
             }
-            let other = peer.raw.as_ref().unwrap();
-            let candidate = peer
-                .evidence
-                .as_ref()
-                .and_then(|proof| {
-                    proof.locate_in(&main.window.segments, &item, &other.window, false)
-                })
-                .or_else(|| {
-                    alignment::sample_point(&main.window, &item, &other.window, main.held_back)
-                });
-            let Some(sample) = candidate.cloned() else {
+            let Some((sample, alternate)) = peer.comparison_clip(&main, &item) else {
                 return;
             };
-            let alternate = other.links[&sample.name].clone();
-            let same = main.links[&item.name] == alternate;
+            let primary = &main.links[&item.name];
+            let same = primary == alternate;
             let credit = (s.counters.delivered / 188 * 4).saturating_sub(s.counters.sampled);
             let expected = if peer.expected != 0 {
                 peer.expected
             } else {
                 (data.len() as f64 * sample.duration / item.duration).round() as u64
             };
-            if !same && credit < expected {
-                return;
-            }
-            if s.peers
-                .iter()
-                .enumerate()
-                .any(|(j, p)| Some(j) != s.active && p.healthy() && p.sampled < peer.sampled)
+            // Only defer a download for a standby that can sample this clip.
+            if !same
+                && (credit < expected
+                    || s.peers.iter().enumerate().any(|(j, p)| {
+                        Some(j) != s.active
+                            && p.sampled < peer.sampled
+                            && p.healthy()
+                            && p.comparison_clip(&main, &item)
+                                .is_some_and(|(_, url)| url != primary)
+                    }))
             {
                 return;
             }
+            let (sample, alternate) = (sample.clone(), alternate.to_owned());
             s.peers[i].sampled = Some(Instant::now());
             s.probing = true;
             s.sample_reserved = if same { 0 } else { credit };

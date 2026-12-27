@@ -1976,6 +1976,58 @@ fn a_standby_regression_cannot_replay_verified_footage() {
     }
 }
 
+fn wait_for_probe(e: &Engine) {
+    let started = Instant::now();
+    while e.state.lock().unwrap().probing {
+        assert!(started.elapsed() < SOCKET_TIMEOUT);
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn only_a_competing_sample_can_delay_a_standby_comparison() {
+    for (short, shared) in [
+        (true, None),
+        (false, Some(1)),
+        (false, Some(2)),
+        (false, None),
+    ] {
+        let (_, e) = playing_with(&[PRIMARY, SECONDARY, "https://hs.embedse.com/c/list.m3u8"]);
+        let (view, item) = {
+            let mut s = e.state.lock().unwrap();
+            s.probing = false;
+            if short {
+                // The other standby has no footage this far behind live.
+                let clips = &mut s.peers[1].raw.as_mut().unwrap().window.segments;
+                clips.drain(..clips.len() - 1);
+            }
+            if shared == Some(1) {
+                s.peers[1].raw = s.view.clone();
+            } else if shared == Some(2) {
+                s.peers[2].url = PRIMARY.into();
+            }
+            s.peers[2].sampled = Some(Instant::now());
+            s.peers[2].checked = None;
+            s.counters.delivered = 188 * (188 / 4);
+            let view = s.view.clone().unwrap();
+            let item = view.window.segments.iter().rev().nth(1).unwrap().clone();
+            (view, item)
+        };
+        e.probe(Some((view, item, Some(packet(99 * TICKS).into()))));
+        wait_for_probe(&e);
+        let s = e.state.lock().unwrap();
+        assert_eq!(
+            s.peers[2].verified(),
+            short || shared.is_some(),
+            "short={short}, shared={shared:?}"
+        );
+        assert_eq!(
+            s.counters.sampled,
+            if short || shared == Some(1) { 188 } else { 0 }
+        );
+    }
+}
+
 #[test]
 fn a_failed_or_stale_probe_keeps_the_verified_position() {
     for offline in [true, false] {
@@ -1990,11 +2042,7 @@ fn a_failed_or_stale_probe_keeps_the_verified_position() {
             }
         }
         e.probe(None);
-        let started = Instant::now();
-        while e.state.lock().unwrap().probing {
-            assert!(started.elapsed() < SOCKET_TIMEOUT);
-            thread::yield_now();
-        }
+        wait_for_probe(&e);
         let mut s = e.state.lock().unwrap();
         assert!(s.peers[1].verified(), "offline={offline}");
         assert!(!s.peers[1].healthy());

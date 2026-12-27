@@ -293,6 +293,15 @@ impl View {
     fn matches_clip(&self, clip: &Segment, prev: &View, old: &Segment) -> bool {
         let before = &prev.links[&old.name];
         let now = &self.links[&clip.name];
+        // A date tag can slide out while the same run of URLs remains.
+        if old.sequence.is_none()
+            && clip.sequence.is_none()
+            && (old.clock.is_none() || clip.clock.is_none())
+        {
+            return before == now
+                && old.duration == clip.duration
+                && old.discontinuity == clip.discontinuity;
+        }
         old.same_timing(clip)
             && (before == now
                 || (old.clock.is_some()
@@ -311,7 +320,7 @@ impl View {
             .window
             .segments
             .iter()
-            .filter(|clip| self.matches_clip(clip, prev, old));
+            .filter(|clip| clip.clock.is_some() && self.matches_clip(clip, prev, old));
         let clip = matches.next()?;
         if matches.next().is_some() {
             return None;
@@ -583,6 +592,36 @@ mod tests {
         slid.stabilize(&refreshed);
         assert_eq!(slid.inferred_base, 1);
         assert_eq!(slid.window.segments[..2], old.window.segments[1..]);
+    }
+
+    #[test]
+    fn a_date_tag_can_enter_or_leave_an_unnumbered_window() {
+        let page = |start, dated| {
+            let mut raw = "#EXTM3U\n".to_owned();
+            if dated {
+                raw += &format!(
+                    "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:{:02}Z\n",
+                    start * 4
+                );
+            }
+            for n in start..start + 3 {
+                raw += &format!("#EXTINF:4,\n{n}.ts\n");
+            }
+            view(&raw)
+        };
+        for dated in [true, false] {
+            let old = page(0, dated);
+            for start in [0, 1] {
+                let mut next = page(start, !dated);
+                assert!(next.stabilize(&old));
+                assert_eq!(next.inferred_base, start as u64);
+                assert_eq!(
+                    next.window.segments[0].name,
+                    old.window.segments[start].name
+                );
+                assert!(next.rescue_clip(&old, &old.edge().name).is_none());
+            }
+        }
     }
 
     #[test]
