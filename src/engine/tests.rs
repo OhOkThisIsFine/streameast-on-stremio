@@ -3690,6 +3690,28 @@ impl Relinked {
         ))
     }
 
+    // Split the GETs around a playlist update, transfer to a new desktop
+    // worker, then replay every link to check the delivered times are fixed.
+    fn check_across_slide<const N: usize>(
+        self: &Arc<Self>,
+        engine: Arc<Engine>,
+        order: [usize; N],
+        slide: usize,
+        mut check: impl FnMut(&Arc<Engine>, usize),
+        reload: impl FnOnce(&Self, &Arc<Engine>),
+    ) -> Arc<Engine> {
+        for &i in &order[..slide] {
+            check(&engine, i);
+        }
+        reload(self, &engine);
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), self.clone()).unwrap();
+        for &i in order[slide..].iter().chain(&order) {
+            check(&engine, i);
+        }
+        engine
+    }
+
     fn replace_middle(&self, engine: &Arc<Engine>, first: u64, last: u64, encoder: &str) -> String {
         let mut page = format!("#EXT-X-MEDIA-SEQUENCE:{first}\n");
         let prefix = format!("{encoder}-");
@@ -3822,7 +3844,7 @@ fn check_startup(order: [usize; 3], slide: usize, first: u64) {
         |engine: &Arc<Engine>, name| timing::first_video(&engine.segment(name).unwrap()).unwrap();
     // Any clock origin works, but the spacing and both links must agree.
     let mut start = None;
-    let mut check = |engine: &Arc<Engine>, i: usize| {
+    let check = |engine: &Arc<Engine>, i: usize| {
         let pts = read(engine, names[i]);
         let origin = pts - i as i64 * 4 * timing::HZ;
         assert_eq!(
@@ -3831,16 +3853,60 @@ fn check_startup(order: [usize; 3], slide: usize, first: u64) {
             "{order:?} slide={slide} first={first} i={i}"
         );
     };
-    for &i in &order[..slide] {
-        check(&engine, i);
-    }
-    source.replace_middle(&engine, first, first + 3, "");
-    #[cfg(feature = "desktop")]
-    let engine = Engine::restore(&engine.checkpoint().unwrap(), source).unwrap();
-    for &i in order[slide..].iter().chain(&order) {
-        check(&engine, i);
-    }
+    let engine = source.check_across_slide(engine, order, slide, check, |source, engine| {
+        source.replace_middle(engine, first, first + 3, "");
+    });
     assert_eq!(read(&engine, &old), start.unwrap() + 4 * timing::HZ);
+}
+
+#[test]
+fn earlier_clips_keep_their_spacing_when_a_replacement_plays_first() {
+    for spacing in [44, 36] {
+        for order in [[2, 0, 1], [2, 1, 0]] {
+            for start in 100..=102 {
+                for slide in 0..=order.len() {
+                    check_startup_predecessors(spacing, order, start, slide);
+                }
+            }
+        }
+    }
+}
+
+fn check_startup_predecessors(spacing: i64, order: [usize; 3], start: u64, slide: usize) {
+    let raw = [100, 100 + spacing, 280].map(|t| t * timing::HZ / 10);
+    let source = Arc::new(Relinked(
+        Mutex::new(
+            "#EXT-X-MEDIA-SEQUENCE:99\n#EXTINF:4,\n99.ts\n#EXTINF:4,\n100.ts\n\
+            #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:18Z\n#EXTINF:4,\n101.ts\n"
+                .into(),
+        ),
+        vec![
+            ("99.ts", raw[0]),
+            ("100.ts", raw[1]),
+            ("cdn.embedse.com/101.ts", raw[2]),
+        ],
+    ));
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+    let original = engine.playlist().unwrap();
+    let page = source.replace_middle(&engine, 99, 102, "");
+    let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+    assert_ne!(original.lines().last().unwrap(), names[2]);
+    // The replacement anchors the window. The first response from the
+    // original encoder then measures the shift for both earlier clips.
+    let first = order[1];
+    let shift = raw[2] - (2 - first) as i64 * 4 * timing::HZ - raw[first];
+    let expected = [raw[0] + shift, raw[1] + shift, raw[2]];
+    let check = |engine: &Arc<Engine>, i: usize| {
+        let clip = engine.segment(names[i]).unwrap();
+        assert_eq!(
+            timing::first_video(&clip),
+            Some(expected[i]),
+            "{order:?} spacing={spacing} slide={slide} start={start} i={i}"
+        );
+    };
+    source.check_across_slide(engine, order, slide, check, |source, engine| {
+        source.replace_middle(engine, start, start + 3, "");
+    });
 }
 
 #[test]
@@ -4203,16 +4269,10 @@ fn check_slide<const N: usize>(
             "{order:?} start={start} slide={slide} i={i} raw={raw:?}"
         );
     };
-    for &i in &order[..slide] {
-        read(&engine, i);
-    }
-    *source.0.lock().unwrap() = playlist(start);
-    engine.playlist().unwrap();
-    #[cfg(feature = "desktop")]
-    let engine = Engine::restore(&engine.checkpoint().unwrap(), source).unwrap();
-    for &i in order[slide..].iter().chain(&order) {
-        read(&engine, i);
-    }
+    source.check_across_slide(engine, order, slide, read, |source, engine| {
+        *source.0.lock().unwrap() = playlist(start);
+        engine.playlist().unwrap();
+    });
 }
 
 #[test]
@@ -4266,15 +4326,9 @@ fn check_replacement(order: [usize; 3], slide: usize, start: u64, encoder: &str,
             "{encoder} {order:?} slide={slide} start={start} replay={replay} i={i}"
         );
     };
-    for &i in &order[..slide] {
-        check(&engine, i);
-    }
-    source.replace_middle(&engine, start, start + 2, encoder);
-    #[cfg(feature = "desktop")]
-    let engine = Engine::restore(&engine.checkpoint().unwrap(), source).unwrap();
-    for &i in order[slide..].iter().chain(&order) {
-        check(&engine, i);
-    }
+    let engine = source.check_across_slide(engine, order, slide, check, |source, engine| {
+        source.replace_middle(engine, start, start + 2, encoder);
+    });
     assert_eq!(read(&engine, old), 4 * timing::HZ);
 }
 

@@ -943,7 +943,6 @@ impl State {
         // encoder only on the far side of the replacement, not before it.
         let mut backward = Span::EMPTY;
         let mut following = next;
-        let mut unmeasured = None;
         for earlier in clips.iter().rev() {
             if earlier.discontinuity != following.discontinuity {
                 if !self.estimates.contains_key(&earlier.name) {
@@ -953,18 +952,19 @@ impl State {
             }
             if self.relinked.contains(&following.name) {
                 shift = self.before_relink.unwrap_or(shift);
-                unmeasured = Some(following.name.as_str());
             }
             // A reset with no discontinuity tag could be on either side
             // of the skipped clip. Keep both measured clocks until its GET.
             backward = backward.through(earlier);
             let original = self.before_relink.or(prior).filter(|&old| old != shift);
+            // A replacement can settle its successors, not the clock
+            // of the earlier clips. They can still measure each other.
             self.estimate(
                 earlier,
                 Some(shift),
                 original,
-                unmeasured,
-                original.is_none() && unmeasured.is_none(),
+                None,
+                original.is_none(),
                 backward,
             );
             following = earlier;
@@ -1003,18 +1003,10 @@ impl State {
         // Each period needs its own positions. Only the one supplying the
         // first response will have a known clock at startup.
         for group in clips[..end].chunk_by(|a, b| a.discontinuity == b.discontinuity) {
-            // Either side of a replacement may supply the first timestamp,
-            // even after both links have left the window.
-            let unmeasured = self.pending_replacement(&group[0], None).or_else(|| {
-                group
-                    .iter()
-                    .find(|c| self.relinked.contains(&c.name))
-                    .map(|c| c.name.clone())
-            });
             self.estimate_period(
                 group.iter().chain(std::iter::once(first)),
                 group[0].discontinuity,
-                unmeasured,
+                self.pending_replacement(&group[0], None),
                 Span::EMPTY,
             );
         }
