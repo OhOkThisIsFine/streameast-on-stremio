@@ -362,23 +362,29 @@ impl View {
             overlap = clips.len().min(old.len());
             skip = clips.len() - overlap;
         }
-        if overlap == 0
-            && let Some(clock) = prev.edge().clock
-        {
-            // When paths or boundaries change, omit earlier periods and
-            // the advertised part of the last one. Clocks may reset at a break.
-            let end = clock + prev.edge().duration;
+        if overlap == 0 {
+            // A discontinuity counter orders periods even without dates.
+            // A wider page can still share the tail of the current period.
             let period = prev.edge().discontinuity;
-            skip = clips
-                .iter()
-                .take_while(|clip| {
-                    clip.discontinuity < period
-                        || (clip.discontinuity == period
+            skip = clips.partition_point(|clip| clip.discontinuity < period);
+            if skip != 0 {
+                overlap = self.overlap(prev, skip);
+            }
+            if overlap == 0
+                && let Some(clock) = prev.edge().clock
+            {
+                // Compare dates within one period. Clocks may reset at a break.
+                let end = clock + prev.edge().duration;
+                skip += clips[skip..]
+                    .iter()
+                    .take_while(|clip| {
+                        clip.discontinuity == period
                             && clip
                                 .clock
-                                .is_some_and(|t| t < end && !Segment::same_clock(t, end)))
-                })
-                .count();
+                                .is_some_and(|t| t < end && !Segment::same_clock(t, end))
+                    })
+                    .count();
+            }
         }
         let len = clips.len() - skip;
         if len == 0 {
@@ -580,6 +586,31 @@ mod tests {
         ] {
             let trailing = view(&format!("#EXTM3U\n{incoming}"));
             assert!(trailing.rescue_clip(&old, &old.edge().name).is_none());
+        }
+    }
+
+    #[test]
+    fn clockless_slides_do_not_reissue_earlier_periods() {
+        let old =
+            view("#EXTM3U\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n#EXTINF:4,\nb.ts\n#EXTINF:4,\nc.ts\n");
+        let earlier =
+            "#EXTM3U\n#EXT-X-DISCONTINUITY-SEQUENCE:0\n#EXTINF:4,\nx.ts\n#EXTINF:4,\ny.ts\n";
+        for end in ["", "#EXT-X-ENDLIST\n"] {
+            assert!(!view(&format!("{earlier}{end}")).stabilize(&old));
+        }
+        for (counter, base) in [(1, 1), (2, 2)] {
+            let mut next = view(&format!(
+                "{earlier}{}#EXTINF:4,\nc.ts\n#EXTINF:4,\nd.ts\n",
+                "#EXT-X-DISCONTINUITY\n".repeat(counter)
+            ));
+            assert!(next.stabilize(&old));
+            assert_eq!(next.inferred_base, base);
+            assert_eq!(next.window.segments.len(), 2);
+            assert_eq!(
+                next.window.segments[0].name == old.edge().name,
+                counter == 1
+            );
+            assert_eq!(timeline::parse(&next.body).unwrap().unwrap(), next.window);
         }
     }
 
