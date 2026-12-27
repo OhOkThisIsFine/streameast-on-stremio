@@ -1971,6 +1971,32 @@ fn unmodified_segments_share_storage_and_retiming_preserves_the_original() {
     assert_eq!(timing::first_video(&data), Some(TICKS));
 }
 
+#[cfg(feature = "desktop")]
+#[test]
+fn a_verified_standby_download_expires_with_the_advertised_clip() {
+    for preferred in [false, true] {
+        let (feeds, engine) = playing_with_verified_peer(101);
+        feeds.edge.store(101, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        let name = page.lines().last().unwrap();
+        engine.buffer.retain(&[]);
+        if preferred {
+            engine.state.lock().unwrap().preferred = Some(1);
+        }
+        feeds.missing_clip.store(true, Ordering::Relaxed);
+        let clip = engine.segment_head(name).unwrap();
+        assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+        assert_eq!(engine.status()["activeSource"], 1);
+        assert!(engine.state.lock().unwrap().fallback_links.is_empty());
+        let engine = if preferred {
+            Engine::restore(&engine.checkpoint().unwrap(), feeds.clone()).unwrap()
+        } else {
+            engine
+        };
+        assert_rescue_expires(&feeds, &engine, name);
+    }
+}
+
 #[test]
 fn a_preferred_standby_does_not_change_the_identity_of_a_live_mirror_clip() {
     struct Signed;

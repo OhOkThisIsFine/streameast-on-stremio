@@ -245,6 +245,10 @@ struct State {
     readers: HashMap<String, usize>,
     #[cfg_attr(feature = "desktop", serde(default))]
     fallback_links: HashMap<String, Vec<String>>,
+    // Cache ownership only. Unlike mirrors, another feed must still match
+    // the current alignment evidence before we can use it again.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    standby_links: HashMap<String, Vec<String>>,
     availability: HashMap<String, Duration>,
     shifts: HashMap<String, i64>,
     // Keep the output time for pending GETs and delivered positions alike.
@@ -476,7 +480,7 @@ impl State {
         }
     }
 
-    fn plan(&self, segment: &Segment, url: &str, target: f64) -> Plan {
+    fn plan(&mut self, segment: &Segment, url: &str, target: f64) -> Plan {
         let current = self.active.expect("published playlist");
         let primary = &self.peers[current];
         let alternate = self
@@ -497,6 +501,7 @@ impl State {
                     .then_with(|| a.1.transfer.total_cmp(&b.1.transfer))
             });
         if let Some((i, p, proof, other)) = alternate {
+            remember_link(&mut self.standby_links, &segment.name, other.clone());
             let favor = self.preferred == Some(i)
                 || primary.failures > 0
                 || (primary.transfer >= segment.duration
@@ -585,10 +590,10 @@ impl State {
                 self.pending_pts.remove(name);
                 self.startup_offsets.remove(name);
             }
-            // A rescue may have cached the bytes under an earlier mirror URL too.
-            if let Some(links) = self.fallback_links.remove(name) {
-                for link in links {
-                    buffer.evict(&link);
+            // Downloads can also be cached under a mirror or standby URL.
+            for links in [&mut self.fallback_links, &mut self.standby_links] {
+                for url in links.remove(name).unwrap_or_default() {
+                    buffer.evict(&url);
                 }
             }
             self.edits.remove(name);
@@ -727,6 +732,9 @@ impl State {
             let available = self.availability.entry(item.name.clone()).or_default();
             *available = (*available).max(span);
         }
+        // A speculative successor may never have been published.
+        self.standby_links
+            .retain(|name, _| view.links.contains_key(name) || self.retired.contains_key(name));
         self.used.retain(|s| view.links.contains_key(s));
         let body = view.player_body();
         self.view = Some(view);
@@ -1574,11 +1582,13 @@ impl Engine {
                 bail!("unknown segment")
             };
             let i = s.active.context("no source")?;
-            let mut plan = s.plan(&item, &view.links[name], view.window.target);
-            if s.peers.len() == 1 || s.peers[i].ended() || !view.window.live || s.last.is_empty() {
+            let original = view.links[name].clone();
+            let live = view.window.live;
+            let target = view.window.target;
+            let mut plan = s.plan(&item, &original, target);
+            if s.peers.len() == 1 || s.peers[i].ended() || !live || s.last.is_empty() {
                 plan.timeout = SOCKET_TIMEOUT;
             }
-            let original = view.links[name].clone();
             if deliver {
                 *s.readers.entry(name.to_owned()).or_default() += 1;
             }
