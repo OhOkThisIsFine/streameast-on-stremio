@@ -565,11 +565,14 @@ impl State {
         self.pending = !self.failed_segments.is_empty();
     }
 
-    fn prune(&mut self) {
-        self.retired.retain(|name, (_, end)| {
+    fn prune(&mut self, buffer: &Buffer) {
+        self.retired.retain(|name, (url, end)| {
             if Instant::now() < *end {
                 return true;
             }
+            // Playlist polls can outlive a media URL's availability. A later
+            // broadcast at this URL needs a fresh job. Readers keep their Arc.
+            buffer.evict(url);
             if !self.readers.contains_key(name) {
                 self.shifts.remove(name);
                 self.pending_pts.remove(name);
@@ -647,9 +650,26 @@ impl State {
     }
 
     fn publish(&mut self, view: View) -> String {
-        self.prune();
         let now = Instant::now();
         if let Some(old) = self.view.take() {
+            // A host change can give the last numbered position a separate
+            // link. Carry the cursor and its time without reusing its bytes.
+            if !view.links.contains_key(&self.last)
+                && let Some(last) = old.window.get(&self.last)
+                && last.sequence.is_some()
+                && let Some(moved) = view
+                    .window
+                    .segments
+                    .iter()
+                    .find(|clip| clip.sequence == last.sequence && clip.compatible_timing(last))
+            {
+                self.last.clone_from(&moved.name);
+                self.used.insert(moved.name.clone());
+                if let Some(next) = self.next_pts {
+                    self.pending_pts
+                        .insert(moved.name.clone(), rewind(next, moved));
+                }
+            }
             // Preserve the clock of outstanding URLs before a slide or
             // handoff removes the anchor needed to calculate it.
             if !view.links.contains_key(&self.last) {
@@ -910,7 +930,7 @@ impl Engine {
     }
     pub fn expire(&self) {
         let mut s = self.state.lock().unwrap();
-        s.prune();
+        s.prune(&self.buffer);
         if let (Some(last), Some(duration)) = (s.last_access, s.session_duration())
             && last.elapsed().as_secs_f64() >= duration
         {
@@ -1297,7 +1317,9 @@ impl Engine {
 
     fn load_playlist(self: &Arc<Self>) -> Result<String> {
         let (current, pending, old) = {
-            let s = self.state.lock().unwrap();
+            let mut s = self.state.lock().unwrap();
+            // Expire old media before probing or prefetching a reused URL.
+            s.prune(&self.buffer);
             (s.active, s.pending, s.view.clone())
         };
         let Some(i) = current else {
@@ -1502,7 +1524,7 @@ impl Engine {
     fn read_segment(self: &Arc<Self>, name: &str, deliver: bool) -> Result<Bytes> {
         let (i, original, item, plan, edited) = {
             let mut s = self.state.lock().unwrap();
-            s.prune();
+            s.prune(&self.buffer);
             let view = s.view.as_ref().context("no playlist")?;
             let edited = s.edits.get(name).cloned();
             let Some(item) = view.window.get(name).cloned() else {

@@ -1286,7 +1286,7 @@ fn consecutive_switches_keep_all_advertised_fallbacks_until_expiry() {
     );
     let mut s = engine.state.lock().unwrap();
     s.retired.get_mut(original).unwrap().1 = Instant::now();
-    s.prune();
+    s.prune(&engine.buffer);
     assert!(!s.fallback_links.contains_key(original));
 }
 
@@ -1388,7 +1388,7 @@ fn a_live_mirror_switch_keeps_usable_original_clip_links() {
     );
     let mut s = engine.state.lock().unwrap();
     s.retired.get_mut(newest).unwrap().1 = Instant::now();
-    s.prune();
+    s.prune(&engine.buffer);
     assert!(!s.fallback_links.contains_key(newest));
 }
 
@@ -1564,6 +1564,55 @@ fn repeated_uris_keep_distinct_clocks_and_retries_across_a_slide() {
 }
 
 #[test]
+fn a_reused_url_after_retirement_cannot_return_a_previous_broadcast() {
+    #[derive(Default)]
+    struct Paused(AtomicU64, AtomicU64);
+    impl Loader for Paused {
+        fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+            let start = self.0.load(Ordering::Relaxed);
+            if url.ends_with(".ts") {
+                let mut data = packet(0);
+                if url.ends_with("/c.ts") {
+                    self.1.fetch_add(1, Ordering::Relaxed);
+                    *data.last_mut().unwrap() = start as u8;
+                }
+                return Ok(data);
+            }
+            let files = match start {
+                0 => "abc",
+                12 => "def",
+                _ => "cgh",
+            };
+            let mut body = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+                #EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:{start:02}Z\n"
+            );
+            for file in files.chars() {
+                body += &format!("#EXTINF:4,\n{file}.ts\n");
+            }
+            Ok(body.into_bytes())
+        }
+    }
+    let source = Arc::new(Paused::default());
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+    let page = engine.playlist().unwrap();
+    let old = page.lines().last().unwrap();
+    assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
+    source.0.store(12, Ordering::Relaxed);
+    engine.playlist().unwrap();
+    assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
+    engine.state.lock().unwrap().retired.get_mut(old).unwrap().1 = Instant::now();
+    source.0.store(36, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let new = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+    assert_ne!(old, new);
+    assert!(engine.segment(old).is_err());
+    assert_eq!(engine.segment(new).unwrap().last(), Some(&36));
+    assert_eq!(engine.segment(new).unwrap().last(), Some(&36));
+    assert_eq!(source.1.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn a_retired_read_keeps_its_clock_through_concurrent_pruning() {
     for (delivered, retired_at_start) in
         [(true, false), (false, false), (false, true), (true, true)]
@@ -1589,7 +1638,7 @@ fn a_retired_read_keeps_its_clock_through_concurrent_pruning() {
             }
             let mut s = engine.state.lock().unwrap();
             s.retired.get_mut(&retired).unwrap().1 = Instant::now();
-            s.prune();
+            s.prune(&engine.buffer);
         }));
         let bytes = e.segment(name).unwrap();
         assert_eq!(
@@ -3530,6 +3579,41 @@ fn check_handoff_order(reverse: bool) {
         assert_eq!(e.status()["seamlessSwitches"], u64::from(!reset));
     }
 }
+#[test]
+fn a_new_link_for_the_last_sequence_preserves_the_decoder_clock() {
+    struct Moved(AtomicBool);
+    impl Loader for Moved {
+        fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+            if url.ends_with(".ts") {
+                return Ok(packet(0));
+            }
+            let page = if self.0.load(Ordering::Relaxed) {
+                "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\nhttps://cdn.embedse.com/100.ts\n\
+                    #EXTINF:4,\n101.ts\n#EXTINF:4,\n102.ts\n"
+            } else {
+                "#EXT-X-MEDIA-SEQUENCE:98\n#EXTINF:4,\n98.ts\n#EXTINF:4,\n99.ts\n\
+                    #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:08Z\n#EXTINF:4,\n100.ts\n"
+            };
+            Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n{page}").into_bytes())
+        }
+    }
+    let source = Arc::new(Moved(false.into()));
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+    let page = engine.playlist().unwrap();
+    let old = page.lines().last().unwrap();
+    let read = |name| timing::first_video(&engine.segment(name).unwrap()).unwrap();
+    assert_eq!(read(old), 0);
+    source.0.store(true, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let mut names = page.lines().filter(|s| s.ends_with(".ts"));
+    let moved = names.next().unwrap();
+    assert_ne!(old, moved);
+    assert_eq!(read(names.next().unwrap()), 4 * timing::HZ);
+    assert_eq!(read(moved), 0);
+    assert_eq!(read(old), 0);
+    assert_eq!(read(names.next().unwrap()), 8 * timing::HZ);
+}
+
 #[test]
 fn same_source_pts_reset_is_corrected_and_repeat_reads_are_stable() {
     let (feeds, e) = playing();

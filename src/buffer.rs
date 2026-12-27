@@ -166,6 +166,9 @@ impl Buffer {
             .unwrap()
             .retain(|url, _| keep.contains(&url.as_str()));
     }
+    pub(crate) fn evict(&self, url: &str) {
+        self.cache.lock().unwrap().remove(url);
+    }
     #[cfg(feature = "desktop")]
     pub(crate) fn completed(&self) -> HashMap<String, Clip> {
         // Preserve primary-to-rescue aliases. No subscriptions, network reads
