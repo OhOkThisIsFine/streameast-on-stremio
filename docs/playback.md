@@ -24,7 +24,7 @@ The helper can switch immediately to a verified backup. If the cached clip URL f
 
 When switching mirrors, the helper keeps the previous links for matching clips until those clips expire. It can return to a previous playlist for new footage if the mirror stalls or a clip fails. A finished recording or a mirror that has fallen behind can supply a matching clip while the player stays on the live feed.
 
-When a playlist omits sequence numbers, repeated uses of the same video URL get separate playback times. The helper matches the overlapping clips in order on each reload. If the playlist repeats exactly and provides no dates, the helper cannot tell a new loop from a stalled feed.
+When a playlist omits sequence numbers, repeated uses of the same video URL get separate playback times. The helper matches the overlapping clips in order and advances the player's sequence as earlier clips leave the playlist. It keeps those local numbers separate from the source numbers used to align backups. If the playlist repeats exactly and provides no dates, the helper cannot tell a new loop from a stalled feed.
 
 When the current playlist ends, playback can continue on a live mirror that has newer footage and can serve the next clip. If both playlists provide program dates on the same timeline, the next clip's start must match the previous clip's end. If a matching feed extends beyond the final clips, the helper lets the player finish those clips before switching. The next clip on a different feed must continue the playback clock.
 
@@ -56,4 +56,4 @@ Once playback and previously advertised segments expire, the helper releases the
 
 In diagnostics, `playback[].engineVersion` identifies the code serving the game. The top-level version belongs to the catalog worker. `updating` indicates a transfer in progress. `liveUpdates` and `rejectedUpdates` count accepted and rejected transfers.
 
-Setup updates compatible Stremio shortcuts in your Start menu, on the desktop and on the taskbar. A custom executable that shares only the launcher name prefix keeps its shortcut during repair and uninstall. If Stremio replaces the managed shortcuts, rerun setup or open **StreamEast for Stremio** from the Start menu. Launching the original executable directly skips the helper.
+Setup updates compatible Stremio shortcuts in your Start menu, on the desktop and on the taskbar. Repair and uninstall preserve custom arguments and links to similarly named programs. When you uninstall, a standard Stremio shortcut pinned after setup can point back to Stremio even if that location had no original shortcut. If Stremio replaces the managed shortcuts, rerun setup or open **StreamEast for Stremio** from the Start menu. Launching the original executable directly skips the helper.

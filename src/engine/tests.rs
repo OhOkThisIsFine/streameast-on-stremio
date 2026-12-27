@@ -1402,13 +1402,22 @@ fn repeated_uris_keep_distinct_clocks_and_retries_across_a_slide() {
     assert_ne!(page[0], page[3]);
     assert_eq!(read(&page[0]), 0);
     source.0.store(true, Ordering::Relaxed);
-    let next = names(e.playlist().unwrap());
+    let slid = e.playlist().unwrap();
+    let playlist = crate::timeline::parse(&slid).unwrap().unwrap();
+    let next = names(slid);
     assert_eq!(next[..3], page[1..]);
+    assert_eq!(playlist.segments[3].sequence, Some(4));
     assert_eq!(read(&next[3]), 16 * timing::HZ);
     assert_eq!(read(&next[4]), 20 * timing::HZ);
     assert_eq!(read(&page[0]), 0);
     assert_eq!(read(&page[3]), 12 * timing::HZ);
     assert_eq!(names(e.playlist().unwrap()), next);
+    #[cfg(feature = "desktop")]
+    let e = Engine::restore(&e.checkpoint().unwrap(), source).unwrap();
+    let reloaded = crate::timeline::parse(&e.playlist().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded, playlist);
 }
 
 #[test]

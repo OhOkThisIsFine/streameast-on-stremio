@@ -307,7 +307,7 @@ end;
 
 procedure UpdateShortcut(Folder, Name: String; Restore: Boolean);
 var
-  Path, Backup, Root, Target: String;
+  Path, Backup, Root, Target, Args, DirectPlayer: String;
   Shell, Link, Original: Variant;
   Managed: Boolean;
 begin
@@ -318,15 +318,33 @@ begin
   Shell := CreateOleObject('WScript.Shell');
   Link := Shell.CreateShortcut(Path);
   Target := Link.TargetPath;
-  Managed := ((CompareText(ExtractFileDir(Target), Root) = 0) and
-              IsLauncher(ExtractFileName(Target))) or
-             (Pos('"' + Root + '\launcher.py" ', String(Link.Arguments)) = 1);
+  Args := Link.Arguments;
+  Managed := (CompareText(ExtractFileDir(Target), Root) = 0) and
+             IsLauncher(ExtractFileName(Target));
+  if Managed then begin
+    // A customized command belongs to the user even when a backup exists.
+    DirectPlayer := RemoveQuotes(Args);
+    if (Args <> '"' + DirectPlayer + '"') or (Pos('"', DirectPlayer) <> 0) or
+       (CompareText(ExtractFileName(DirectPlayer), 'stremio-shell-ng.exe') <> 0) then Exit;
+    // A copy or pin made after setup has no original at this location.
+    if Restore and not FileExists(Backup) then begin
+      if not FileExists(DirectPlayer) then Exit;
+      Link.TargetPath := DirectPlayer;
+      Link.Arguments := '';
+      Link.WorkingDirectory := ExtractFileDir(DirectPlayer);
+      Link.IconLocation := DirectPlayer + ',0';
+      Link.Description := 'Stremio';
+      Link.Save;
+      Exit;
+    end;
+  end else
+    Managed := Pos('"' + Root + '\launcher.py" ', Args) = 1;
   if Restore then begin
     if Managed and FileExists(Backup) and FileCopy(Backup, Path, False) then DeleteFile(Backup);
     Exit;
   end;
   if not Managed then begin
-    if (CompareText(Target, Player) <> 0) or (String(Link.Arguments) <> '') then Exit;
+    if (CompareText(Target, Player) <> 0) or (Args <> '') then Exit;
     if not FileCopy(Path, Backup, False) then Exit;
   end else if FileExists(Backup) then begin
     Original := Shell.CreateShortcut(Backup);

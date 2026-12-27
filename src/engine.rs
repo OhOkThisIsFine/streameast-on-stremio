@@ -613,7 +613,7 @@ impl State {
             *available = (*available).max(span);
         }
         self.used.retain(|s| view.links.contains_key(s));
-        let body = view.body.clone();
+        let body = view.player_body();
         self.view = Some(view);
         body
     }
@@ -1237,7 +1237,7 @@ impl Engine {
                 } else if self.state.lock().unwrap().cursor() != cursor {
                     // A GET moved the cursor during validation. Keep the player
                     // polling until we can check the new successor.
-                    return Ok(previous.body);
+                    return Ok(previous.player_body());
                 } else if let Ok(body) = self.handoff(i, &view, "ended") {
                     return Ok(body);
                 } else {
@@ -1252,7 +1252,7 @@ impl Engine {
                     .unwrap()
                     .defer_error(i, previous.window.target, Duration::ZERO)
                 {
-                    return Ok(previous.body);
+                    return Ok(previous.player_body());
                 }
                 if let Ok(body) = self.handoff(i, &previous, "playlist") {
                     return Ok(body);
@@ -1328,7 +1328,7 @@ impl Engine {
                 // Keep the last good page when the successor isn't playable yet.
                 self.buffer
                     .retain(&[&previous.links[&previous.edge().name]]);
-                return Ok(previous.body);
+                return Ok(previous.player_body());
             }
         }
         let mut s = self.state.lock().unwrap();
@@ -1875,8 +1875,8 @@ impl Engine {
                     seamless = false;
                 }
                 let attempt = || -> Result<(Switch, View, Clip)> {
-                    let mut switch =
-                        Switch::new(Some(&old.window), &fresh.window, start, seamless)?;
+                    let previous = old.player_window();
+                    let mut switch = Switch::new(Some(&previous), &fresh.window, start, seamless)?;
                     let mut local = fresh.rewritten(switch.rewrite(&fresh.body)?)?;
                     let first = &local.links[&local.window.segments[0].name];
                     let clip = self
@@ -1885,7 +1885,7 @@ impl Engine {
                     if seamless
                         && !next_pts.is_some_and(|pts| timing::continues(&clip.bytes, shift, pts))
                     {
-                        switch = Switch::new(Some(&old.window), &fresh.window, start, false)?;
+                        switch = Switch::new(Some(&previous), &fresh.window, start, false)?;
                         local = fresh.rewritten(switch.rewrite(&fresh.body)?)?;
                     }
                     Ok((switch, local, clip))
@@ -1925,7 +1925,7 @@ impl Engine {
                 // A segment could finish while we validated the replacement.
                 // Its successor and decoder timestamp must be planned again.
                 if cursor != s.cursor() || (cause == "segment" && !s.pending) {
-                    return Ok(s.view.as_ref().context("no published view")?.body.clone());
+                    return Ok(s.view.as_ref().context("no published view")?.player_body());
                 }
                 // A later cut can return to clips advertised but never delivered.
                 // Compare raw source sequences, even after a previous splice.

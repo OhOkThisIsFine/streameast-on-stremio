@@ -57,6 +57,7 @@ try {
     New-Item -ItemType File -Path $player -Force | Out-Null
     foreach ($place in 'StartMenu', 'Desktop', 'Taskbar') {
         New-Item -ItemType Directory -Path "$sandbox/$place" | Out-Null
+        if ($place -eq 'Taskbar') { continue }
         $path = Join-Path $sandbox "$place\Stremio.lnk"
         $link = $shell.CreateShortcut($path)
         $link.TargetPath = $player
@@ -123,6 +124,8 @@ try {
             throw "$pass did not create the Start menu entry."
         }
         if ($pass -eq 'Install') {
+            # A user can pin the managed shortcut after setup, without a local original.
+            Copy-Item -LiteralPath "$sandbox/StartMenu/Stremio.lnk" -Destination "$sandbox/Taskbar/Stremio.lnk"
             & "$release/node.exe" --permission --allow-net --disallow-code-generation-from-strings --eval 'void 0'
             if ($LASTEXITCODE) { throw 'The installed Node runtime failed to start.' }
         }
@@ -132,6 +135,10 @@ try {
                 (Get-FixtureHash "$app/$place.original.lnk") -ne $originals[$place]) {
                 throw "$pass failed to configure or back up the $place shortcut."
             }
+        }
+        $pin = $shell.CreateShortcut("$sandbox/Taskbar/Stremio.lnk")
+        if ($pin.TargetPath -ne $launcherPath -or $pin.Arguments -ne ('"' + $player + '"')) {
+            throw "$pass did not follow the new pin."
         }
         Write-Output "$pass passed with all bundled files and three shortcuts."
     }
@@ -173,8 +180,16 @@ try {
     }
     Write-Output 'Failed staging and replacement preserved the working fallback.'
 
-    # A replacement can share the launcher's directory, prefix and length without a digest.
     $desktop = Join-Path $sandbox 'Desktop\Stremio.lnk'
+    # A user can change a managed link while its original backup still exists.
+    $link = $shell.CreateShortcut($desktop)
+    $link.Arguments = '"' + $player + '" --custom'
+    $link.Save()
+    $customized = Get-FixtureHash $desktop
+    Invoke-FixtureSetup $setup
+    if ((Get-FixtureHash $desktop) -ne $customized) { throw 'Repair replaced custom arguments.' }
+
+    # A replacement can share the launcher's directory, prefix and length without a digest.
     $custom = Join-Path $app ('streameast-launcher-' + ('z' * 64) + '.exe')
     New-Item -ItemType File -Path $custom | Out-Null
     $link = $shell.CreateShortcut($desktop)
@@ -205,7 +220,8 @@ try {
     if ((Get-FixtureHash $desktop) -ne $originals.Desktop) { throw 'Uninstall replaced a user shortcut.' }
     foreach ($place in 'Taskbar', 'StartMenu') {
         $restored = $shell.CreateShortcut("$sandbox/$place/Stremio.lnk")
-        if ($restored.TargetPath -ne $moved -or $restored.Arguments -or $restored.Description -ne "Original $place") {
+        $description = if ($place -eq 'Taskbar') { 'Stremio' } else { "Original $place" }
+        if ($restored.TargetPath -ne $moved -or $restored.Arguments -or $restored.Description -ne $description) {
             throw "Unexpected $place shortcut after uninstall."
         }
     }

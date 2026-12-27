@@ -7,6 +7,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     time::{Duration, Instant},
 };
@@ -20,6 +21,9 @@ pub(crate) struct View {
     pub body: String,
     pub links: HashMap<String, String>,
     pub window: Window,
+    // Keep inferred HLS numbers out of upstream matching and alignment.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    inferred_base: u64,
     pub held_back: f64,
 }
 #[derive(Clone)]
@@ -52,6 +56,7 @@ impl Loaded {
                         body,
                         links,
                         window,
+                        inferred_base: 0,
                         held_back: 0.0,
                     },
                     bytes,
@@ -71,6 +76,29 @@ impl Loaded {
     }
 }
 impl View {
+    pub fn player_body(&self) -> String {
+        let mut body = self.body.clone();
+        if self.edge().sequence.is_none() {
+            body.insert_str(
+                "#EXTM3U\n".len(),
+                &format!("#EXT-X-MEDIA-SEQUENCE:{}\n", self.inferred_base),
+            );
+        }
+        body
+    }
+
+    // A cut continues the sequence already seen by the player.
+    pub fn player_window(&self) -> Cow<'_, Window> {
+        if self.edge().sequence.is_some() {
+            return Cow::Borrowed(&self.window);
+        }
+        let mut window = self.window.clone();
+        for (i, clip) in window.segments.iter_mut().enumerate() {
+            clip.sequence = Some(self.inferred_base + i as u64);
+        }
+        Cow::Owned(window)
+    }
+
     pub fn edge(&self) -> &Segment {
         self.window.segments.last().expect("validated media")
     }
@@ -210,6 +238,7 @@ impl View {
             })
             .unwrap_or(0);
         let overlap = &old[old.len() - count..];
+        self.inferred_base = prev.inferred_base + (old.len() - count) as u64;
         if let Some(first) = overlap.first() {
             if first.name == clips[0].name {
                 return;
@@ -251,6 +280,7 @@ impl View {
         let mut result = Self {
             body,
             window,
+            inferred_base: self.inferred_base,
             links: self.links.clone(),
             held_back: 0.0,
         };
@@ -294,6 +324,7 @@ mod tests {
             body,
             links,
             window,
+            inferred_base: 0,
             held_back: 0.0,
         }
     }
@@ -328,6 +359,19 @@ mod tests {
         let mut reload = dated(12);
         reload.stabilize(&next);
         assert_eq!(next.body, reload.body);
+        let published = reload.player_window();
+        assert_eq!(
+            *published,
+            timeline::parse(&reload.player_body()).unwrap().unwrap()
+        );
+        assert_eq!(published.segments[0].sequence, Some(2));
+        let backup = view("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:98\n#EXTINF:4,\nb.ts\n");
+        let mut cut = Switch::new(Some(&published), &backup.window, None, false).unwrap();
+        let page = cut.rewrite(&backup.body).unwrap();
+        assert_eq!(
+            timeline::parse(&page).unwrap().unwrap().segments[0].sequence,
+            Some(4)
+        );
     }
 
     #[test]
