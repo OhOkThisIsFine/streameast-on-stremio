@@ -3726,6 +3726,8 @@ fn numbered_playlist(last_pts: i64) -> (Arc<Relinked>, Arc<Engine>, String) {
             ("original-103.ts", 12 * timing::HZ),
             ("rounded-102.ts", 8 * timing::HZ + timing::HZ / 25),
             ("rounded-103.ts", 12 * timing::HZ + timing::HZ / 25),
+            ("offset-102.ts", 54 * timing::HZ / 10),
+            ("offset-103.ts", 94 * timing::HZ / 10),
             ("continued-102.ts", 5 * timing::HZ),
             ("continued-103.ts", 9 * timing::HZ),
         ],
@@ -3990,6 +3992,25 @@ fn a_late_response_on_the_previous_clock_does_not_close_the_next_estimate() {
 }
 
 #[test]
+fn an_unmarked_reset_uses_the_rounding_span_of_the_matching_clock() {
+    // The new encoder restarts at 101. Its first response fixes the shift;
+    // the other clips keep their measured spacing in either direction.
+    for spacing in [44, 36] {
+        let raw = [0, 0, spacing, 2 * spacing].map(|t| t * timing::HZ / 10);
+        for [a, b, c] in THREE_GET_ORDERS {
+            let order = [0, a + 1, b + 1, c + 1];
+            let shift = order[1] as i64 * 4 * timing::HZ - raw[order[1]];
+            let expected = [0, shift, raw[2] + shift, raw[3] + shift];
+            for start in 101..=104 {
+                for slide in 1..=order.len() {
+                    check_slide(raw, expected, "4", order, start, slide);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn skipping_a_short_clip_does_not_hide_its_reset() {
     let raw = [0, 4 * timing::HZ, 4 * timing::HZ];
     check_spacing(raw, "0.2", |order| {
@@ -4071,7 +4092,7 @@ fn a_replacement_can_return_to_the_original_stream_or_continue() {
     for order in THREE_GET_ORDERS {
         for slide in 0..=order.len() {
             for start in 101..=104 {
-                for encoder in ["original", "continued", "rounded"] {
+                for encoder in ["original", "continued", "rounded", "offset"] {
                     for replay in [false, true] {
                         check_replacement(order, slide, start, encoder, replay);
                     }
@@ -4103,6 +4124,9 @@ fn check_replacement(order: [usize; 3], slide: usize, start: u64, encoder: &str,
         // The original encoder can resume one frame after the rounded EXTINF.
         let spacing = if encoder == "rounded" && i > 0 {
             timing::HZ / 25
+        } else if encoder == "offset" && i > 0 && order[0] == 0 {
+            // Only if 101 arrived first can the player use its correction.
+            4 * timing::HZ / 10
         } else {
             0
         };

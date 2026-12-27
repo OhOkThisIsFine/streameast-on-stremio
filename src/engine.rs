@@ -337,28 +337,31 @@ impl Span {
         expected: i64,
         raw: i64,
         current: i64,
-        alternate: Option<i64>,
+        alternate: Option<(i64, Self)>,
     ) -> Option<i64> {
-        let error = |shift| delta(expected, raw + shift).abs();
-        let shift = alternate
-            .filter(|&s| error(s) < error(current))
-            .unwrap_or(current);
-        let difference = error(shift);
-        (difference <= self.rounding && difference < self.shortest).then_some(shift)
+        std::iter::once((current, self))
+            .chain(alternate)
+            .filter_map(|(shift, span)| {
+                let error = delta(expected, raw + shift).abs();
+                (error <= span.rounding && error < span.shortest).then_some((error, shift))
+            })
+            .min_by_key(|&(error, _)| error)
+            .map(|(_, shift)| shift)
     }
 }
 
-#[derive(Clone, Copy)]
 #[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 struct Estimate {
     #[cfg_attr(feature = "desktop", serde(default))]
     period: u64,
     // After a cut the position is known before this period's first GET.
     shift: Option<i64>,
+    // An unmarked reset can put this clip on either clock. Each shift
+    // has its own rounding allowance from the response that measured it.
+    original: Option<(i64, Span)>,
+    // A replacement can supply its correction on replay, after a slide.
     #[cfg_attr(feature = "desktop", serde(default))]
-    original: Option<i64>,
-    #[cfg_attr(feature = "desktop", serde(default))]
-    unmeasured_relink: bool,
+    pending_replacement: Option<String>,
     // A slide can remove this clip before its next neighbour is measured.
     #[cfg_attr(feature = "desktop", serde(default))]
     waiting: bool,
@@ -367,6 +370,10 @@ struct Estimate {
 }
 
 impl Estimate {
+    fn replace_shift(&mut self, shift: i64) {
+        self.original = self.shift.replace(shift).map(|s| (s, self.span));
+    }
+
     // Positions are relative to the response that established this clock.
     fn measure_spans(mut clips: Vec<(i64, &mut Self)>, mut backward: Span) {
         clips.sort_unstable_by_key(|&(pos, _)| pos);
@@ -754,7 +761,7 @@ impl State {
         item: &Segment,
         shift: Option<i64>,
         original: Option<i64>,
-        unmeasured_relink: bool,
+        pending_replacement: Option<&str>,
         waiting: bool,
         span: Span,
     ) {
@@ -764,8 +771,8 @@ impl State {
                 Estimate {
                     period: item.discontinuity,
                     shift,
-                    original,
-                    unmeasured_relink,
+                    original: original.map(|s| (s, span)),
+                    pending_replacement: pending_replacement.map(str::to_owned),
                     waiting,
                     duration: duration_ticks(item),
                     span,
@@ -781,7 +788,7 @@ impl State {
             self.estimates
                 .get(&first.name)
                 .filter(|e| e.period == first.discontinuity)
-                .and_then(|e| e.original)
+                .and_then(|e| e.original.map(|(shift, _)| shift))
         })
     }
 
@@ -801,7 +808,7 @@ impl State {
         &mut self,
         clips: impl Iterator<Item = &'a Segment>,
         period: u64,
-        mut unmeasured: bool,
+        mut unmeasured: Option<String>,
         mut span: Span,
     ) {
         let mut clips = clips.peekable();
@@ -813,10 +820,12 @@ impl State {
             .map_or(Some(self.shift), |e| e.shift);
         for item in clips {
             if item.discontinuity == period {
-                unmeasured |= self.relinked.contains(&item.name);
-                self.estimate(item, shift, alternate, unmeasured, true, span);
+                if self.relinked.contains(&item.name) {
+                    unmeasured = Some(item.name.clone());
+                }
+                self.estimate(item, shift, alternate, unmeasured.as_deref(), true, span);
             } else if !self.estimates.contains_key(&item.name) {
-                self.estimate(item, None, None, false, true, span);
+                self.estimate(item, None, None, None, true, span);
             }
             span = span.through(item);
         }
@@ -833,15 +842,11 @@ impl State {
             }
             e.waiting = false;
             let Some((time, shift)) = clock else { continue };
-            if e.shift.is_none() {
-                // The first measurement sets the origin for this period's
-                // rounding errors, even for clips outside the live window.
-                e.shift = Some(shift);
+            if e.shift != Some(shift) && e.original.is_none() {
+                e.replace_shift(shift);
                 if let Some(&start) = self.pending_pts.get(name) {
                     clips.push((delta(start, time), e));
                 }
-            } else if e.original.is_none() {
-                e.original = Some(shift);
             }
         }
         Estimate::measure_spans(clips, Span::EMPTY);
@@ -859,17 +864,17 @@ impl State {
         // encoder only on the far side of the replacement, not before it.
         let mut backward = Span::EMPTY;
         let mut following = next;
-        let mut unmeasured = false;
+        let mut unmeasured = None;
         for earlier in clips.iter().rev() {
             if earlier.discontinuity != following.discontinuity {
                 if !self.estimates.contains_key(&earlier.name) {
-                    self.estimate(earlier, None, None, false, true, Span::EMPTY);
+                    self.estimate(earlier, None, None, None, true, Span::EMPTY);
                 }
                 continue;
             }
             if self.relinked.contains(&following.name) {
                 shift = self.before_relink.unwrap_or(shift);
-                unmeasured = true;
+                unmeasured = Some(following.name.as_str());
             }
             // A reset with no discontinuity tag could be on either side
             // of the skipped clip. Keep both measured clocks until its GET.
@@ -892,7 +897,13 @@ impl State {
                 .take_while(|s| s.discontinuity == next.discontinuity)
             {
                 if let Some(e) = self.estimates.get_mut(&item.name) {
-                    e.span = forward;
+                    if let Some((original, span)) = &mut e.original
+                        && Some(*original) != e.shift
+                    {
+                        *span = forward;
+                    } else {
+                        e.span = forward;
+                    }
                 }
                 forward = forward.through(item);
             }
@@ -911,8 +922,12 @@ impl State {
         for group in clips[..end].chunk_by(|a, b| a.discontinuity == b.discontinuity) {
             // Either side of a replacement may supply the first timestamp,
             // even after both links have left the window.
-            let unmeasured = self.unmeasured_relink(&group[0], None)
-                || group.iter().any(|c| self.relinked.contains(&c.name));
+            let unmeasured = self.pending_replacement(&group[0], None).or_else(|| {
+                group
+                    .iter()
+                    .find(|c| self.relinked.contains(&c.name))
+                    .map(|c| c.name.clone())
+            });
             self.estimate_period(
                 group.iter().chain(std::iter::once(first)),
                 group[0].discontinuity,
@@ -958,13 +973,14 @@ impl State {
 
     // A replacement's own timestamp cannot tell us which encoder supplies
     // its successor, even when this is the first response at startup.
-    fn unmeasured_relink(&self, first: &Segment, last: Option<usize>) -> bool {
-        self.relinked.contains(&self.last)
-            || last.is_none()
-                && self
-                    .estimates
-                    .get(&first.name)
-                    .is_some_and(|e| e.unmeasured_relink)
+    fn pending_replacement(&self, first: &Segment, last: Option<usize>) -> Option<String> {
+        if self.relinked.contains(&self.last) {
+            return Some(self.last.clone());
+        }
+        self.estimates
+            .get(&first.name)
+            .filter(|_| last.is_none())
+            .and_then(|e| e.pending_replacement.clone())
     }
 
     fn preserve_timing(&mut self, old: &View, view: &View) {
@@ -995,7 +1011,7 @@ impl State {
                     self.estimate_period(
                         remaining.iter().chain(successor),
                         period,
-                        self.unmeasured_relink(&clips[0], last),
+                        self.pending_replacement(&clips[0], last),
                         self.span_to(next, prior),
                     );
                 }
@@ -1111,6 +1127,24 @@ impl State {
             let shift = self.replay_shift(name, None, pts);
             if pts.is_some() && self.estimates.contains_key(name) {
                 self.record_timing(name, pts, shift);
+            } else if pts.is_some()
+                && self.pending_pts.contains_key(name)
+                && !self.shifts.contains_key(name)
+            {
+                // The replacement may be the current cursor or already retired.
+                // Share its shift without advancing playback or moving the clip.
+                if self.last == name && self.relinked.contains(name) {
+                    self.before_relink.get_or_insert(self.shift);
+                    self.shift = shift;
+                }
+                for e in self
+                    .estimates
+                    .values_mut()
+                    .filter(|e| e.waiting && e.pending_replacement.as_deref() == Some(name))
+                {
+                    e.replace_shift(shift);
+                }
+                self.shifts.insert(name.into(), shift);
             }
             shift
         });
@@ -1133,7 +1167,7 @@ impl State {
     // spacing within the precision of a rounded playlist duration.
     fn replay_shift(&self, name: &str, projected: Option<i64>, pts: Option<i64>) -> i64 {
         let expected = self.pending_pts.get(name).copied().or(projected);
-        let estimate = self.estimates.get(name).copied();
+        let estimate = self.estimates.get(name);
         match (expected.zip(pts), estimate) {
             (Some((expected, raw)), estimate) => estimate
                 .and_then(|e| e.span.matching_shift(expected, raw, e.shift?, e.original))
@@ -1148,11 +1182,11 @@ impl State {
             let time = (raw + shift) & timing::MASK;
             self.pending_pts.insert(name.into(), time);
             // A delayed GET can be the first measurement in a skipped period.
-            // Merely confirming the previous shift is not a second clock.
-            if let Some(&e) = self.estimates.get(name)
+            // Confirming the previous shift only settles the choice if
+            // this is the first unchanged clip after a replacement.
+            if let Some(e) = self.estimates.get(name)
                 && e.waiting
-                && !e.unmeasured_relink
-                && Some(shift) != e.shift
+                && (e.pending_replacement.is_some() || Some(shift) != e.shift)
             {
                 self.complete_estimates(e.period, Some((time, shift)));
             }
@@ -1189,8 +1223,9 @@ impl State {
         let pts = timing::first_video(&clip.bytes);
         let first = &segments[0];
         let skipped = &before[first_unseen..];
-        let unmeasured = self.unmeasured_relink(first, previous);
-        let crosses_relink = unmeasured || skipped.iter().any(|s| self.relinked.contains(&s.name));
+        let unmeasured = self.pending_replacement(first, previous);
+        let crosses_relink =
+            unmeasured.is_some() || skipped.iter().any(|s| self.relinked.contains(&s.name));
         // Only the replacement itself must agree exactly with the old URL.
         // If its successor arrived first, its clock may still be continuous.
         let reference = prior.or_else(|| {
@@ -1221,7 +1256,7 @@ impl State {
             // Never compare the new period with a pre-cut replacement.
             self.before_relink = None;
         } else if crosses_relink || exact.is_some() {
-            self.before_relink.get_or_insert(self.shift);
+            self.before_relink = self.alternate_shift(first).or(Some(self.shift));
         }
         if self.awaiting_cut || exact.is_some() || reference.is_none() && expected.is_some() {
             self.shift = expected
@@ -1235,7 +1270,12 @@ impl State {
             };
             let distance = skipped.iter().fold(span, Span::through);
             if !cut
-                && let Some(shift) = distance.matching_shift(expected, raw, self.shift, alternate)
+                && let Some(shift) = distance.matching_shift(
+                    expected,
+                    raw,
+                    self.shift,
+                    alternate.map(|s| (s, distance)),
+                )
             {
                 self.shift = shift;
             } else {
