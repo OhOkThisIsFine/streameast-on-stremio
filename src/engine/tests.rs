@@ -2920,7 +2920,7 @@ fn unnumbered_switches_require_new_footage_before_returning() {
 
 #[test]
 fn losing_the_delivery_anchor_does_not_permit_old_dated_footage() {
-    struct Dated(AtomicBool);
+    struct Dated(AtomicBool, bool);
     impl Loader for Dated {
         fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
             if url.ends_with(".ts") {
@@ -2931,15 +2931,20 @@ fn losing_the_delivery_anchor_does_not_permit_old_dated_footage() {
                 SECONDARY => (101, "04"),
                 _ => (100, "00"),
             };
+            let date = if url == SECONDARY && !self.1 {
+                String::new()
+            } else {
+                format!("#EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:{time}Z\n")
+            };
             Ok(format!(
                 "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{seq}\n\
-                #EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:{time}Z\n#EXTINF:4,\n{seq}.ts\n"
+                {date}#EXTINF:4,\n{seq}.ts\n"
             )
             .into_bytes())
         }
     }
-    for switch in [true, false] {
-        let loader = Arc::new(Dated(false.into()));
+    for (switch, dated) in [(true, true), (true, false), (false, true)] {
+        let loader = Arc::new(Dated(false.into(), dated));
         let e = Engine::new(vec![broadcast(PRIMARY, &[])], loader.clone());
         let first = e.playlist().unwrap();
         e.segment(first.lines().last().unwrap()).unwrap();
@@ -2961,7 +2966,7 @@ fn losing_the_delivery_anchor_does_not_permit_old_dated_footage() {
         add("https://hs.embedse.com/old/list.m3u8");
         assert!(
             e.handoff(usize::from(switch), &view(), "playlist").is_err(),
-            "switch={switch}"
+            "switch={switch}, dated={dated}"
         );
     }
 }
@@ -3182,6 +3187,27 @@ impl provider::PlaylistReader for BadEnd {
         )
         .into_bytes())
     }
+}
+
+#[test]
+fn a_changed_link_does_not_advance_a_frozen_sequence() {
+    let feeds = test_feeds();
+    let mut peer = Peer::new(broadcast(PRIMARY, &[]));
+    let mut source: provider::PlaylistUrl = PRIMARY.into();
+    source.reader = Some(Arc::new(BadEnd(
+        100,
+        "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n#EXTINF:4,\na.ts",
+    )));
+    assert!(peer.update(Loaded::load(feeds.as_ref(), &source, 0).unwrap()));
+    let first = peer.raw.as_ref().unwrap().edge().name.clone();
+    let advanced = peer.advanced;
+    source.reader = Some(Arc::new(BadEnd(
+        100,
+        "#EXTINF:4,\nhttps://cdn.embedse.com/a.ts",
+    )));
+    assert!(peer.update(Loaded::load(feeds.as_ref(), &source, 0).unwrap()));
+    assert_ne!(peer.raw.as_ref().unwrap().edge().name, first);
+    assert_eq!(peer.advanced, advanced);
 }
 
 #[test]

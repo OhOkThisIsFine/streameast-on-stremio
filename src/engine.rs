@@ -152,7 +152,7 @@ impl Peer {
         if self
             .raw
             .as_ref()
-            .is_none_or(|old| old.edge().name != loaded.view.edge().name)
+            .is_none_or(|old| old.edge_number() != loaded.view.edge_number())
         {
             self.advanced = Some(now);
             self.failures = 0;
@@ -609,7 +609,6 @@ impl State {
     }
 
     fn clear_live_timing(&mut self) {
-        self.delivered_until = None;
         self.startup_offsets.clear();
         let keep = |name: &String, _: &mut i64| {
             self.retired.contains_key(name) || self.readers.contains_key(name)
@@ -919,6 +918,7 @@ impl Engine {
             s.predecessor = None;
             s.last_media = None;
             s.last_access = None;
+            s.delivered_until = None;
             s.used.clear();
             s.clear_live_timing();
             s.clear_failures();
@@ -2154,6 +2154,8 @@ impl Engine {
                 self.buffer
                     .retain(&[&local.links[&local.window.segments[0].name]]);
                 let body = s.publish(local);
+                // Keep the last delivered time across switches until a new
+                // clip actually reaches the player.
                 s.clear_live_timing();
                 s.last.clear();
                 s.predecessor = None;

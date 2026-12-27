@@ -30,6 +30,10 @@ pub(crate) struct View {
     // A lower bound for replay checks only. It cannot align two broadcasts.
     #[cfg_attr(feature = "desktop", serde(default))]
     earliest_end: Option<f64>,
+    // Dates for identifying unnumbered clips when the tag drops out.
+    // They do not authorize a rescue or alignment with another feed.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    previous_dates: HashMap<String, f64>,
     pub held_back: f64,
 }
 
@@ -71,6 +75,7 @@ impl Loaded {
                         inferred_base: 0,
                         upstream_base: None,
                         earliest_end: None,
+                        previous_dates: HashMap::new(),
                         held_back: 0.0,
                     },
                     bytes,
@@ -147,6 +152,8 @@ impl View {
     }
     fn filter_links(&mut self) {
         self.links.retain(|k, _| self.window.get(k).is_some());
+        self.previous_dates
+            .retain(|k, _| self.links.contains_key(k));
     }
     pub fn startup(mut self) -> Self {
         // mpv starts three segments from live. Keep at least three target durations
@@ -388,17 +395,18 @@ impl View {
                 current = false;
                 continue;
             }
-            if old.name != s.name
-                && !same_reload_clip(s, &self.links[&s.name], old, &prev.links[&old.name])
-            {
+            let same = old.name == s.name
+                || same_reload_clip(s, &self.links[&s.name], old, &prev.links[&old.name]);
+            // The sequence retains its observed time even if a changed
+            // media path prevents reuse of the player's existing link.
+            s.clock = s.clock.or(old.clock);
+            if !same {
                 // A rebased overlap needs proven identity before reusing all its names.
                 if prev.upstream_base.is_some() {
                     return false;
                 }
                 continue;
             }
-            // Losing the tag does not erase a known time for this sequence.
-            s.clock = s.clock.or(old.clock);
             if old.name == s.name || prev.upstream_base.is_some() {
                 continue;
             }
@@ -410,13 +418,19 @@ impl View {
         current
     }
 
+    fn observed(&self, clip: &Segment) -> Option<f64> {
+        clip.clock
+            .or_else(|| self.previous_dates.get(&clip.name).copied())
+    }
+
     fn matches_clip(&self, clip: &Segment, prev: &View, old: &Segment) -> bool {
         let before = &prev.links[&old.name];
         let now = &self.links[&clip.name];
-        if old.clock.is_none() || clip.clock.is_none() {
+        let Some((a, b)) = self.observed(clip).zip(prev.observed(old)) else {
             return same_reload_clip(clip, now, old, before);
-        }
-        old.same_timing(clip)
+        };
+        Segment::same_clock(a, b)
+            && old.compatible_timing(clip)
             && (before == now
                 || url::Url::parse(before)
                     .ok()
@@ -505,7 +519,7 @@ impl View {
                 overlap = self.overlap(prev, skip);
             }
             if overlap == 0
-                && let Some(clock) = prev.edge().clock
+                && let Some(clock) = prev.observed(prev.edge())
             {
                 // Compare dates within one period. Clocks may reset at a break.
                 let end = clock + prev.edge().duration;
@@ -568,6 +582,14 @@ impl View {
         }
         let count = placement.overlap;
         let overlap = &old[old.len() - count..];
+        self.previous_dates.clear();
+        for (old, new) in overlap.iter().zip(&self.window.segments) {
+            if new.clock.is_none()
+                && let Some(date) = prev.observed(old)
+            {
+                self.previous_dates.insert(old.name.clone(), date);
+            }
+        }
         if placement.skip > 0 || self.edge().sequence.is_some() {
             self.use_local_numbers(placement.base);
         } else {
@@ -628,6 +650,7 @@ impl View {
             inferred_base: self.inferred_base,
             upstream_base: None,
             earliest_end: self.earliest_end,
+            previous_dates: self.previous_dates.clone(),
             links: self.links.clone(),
             held_back: 0.0,
         };
@@ -697,6 +720,7 @@ mod tests {
             inferred_base: 0,
             upstream_base: None,
             earliest_end: None,
+            previous_dates: HashMap::new(),
             held_back: 0.0,
         }
     }
@@ -872,6 +896,34 @@ mod tests {
         assert_eq!(reset.inferred_base, 3);
         assert_eq!(reset.edge().clock, Some(0.0));
         assert_eq!(reset.edge().discontinuity, 1);
+    }
+
+    #[test]
+    fn a_returning_date_distinguishes_new_footage_on_an_unnumbered_loop() {
+        let clips = "#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n";
+        let dated = |second| {
+            view(&format!(
+                "#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:{second:02}Z\n{clips}"
+            ))
+        };
+        let old = dated(0);
+        let mut prev = old.clone();
+        for _ in 0..2 {
+            let mut missing = view(&format!("#EXTM3U\n{clips}"));
+            assert!(missing.reload(&prev));
+            assert!(missing.rescue_clip(&old, &old.edge().name).is_none());
+            prev = missing;
+        }
+        for start in [0, 8] {
+            let mut next = dated(start);
+            assert!(next.reload(&prev));
+            assert_eq!(next.inferred_base, start / 4);
+            assert!(
+                next.links
+                    .keys()
+                    .all(|name| old.links.contains_key(name) == (start == 0))
+            );
+        }
     }
 
     #[test]
@@ -1105,6 +1157,24 @@ mod tests {
                 .rewritten(trimmed.rewrite(&next.body).unwrap())
                 .unwrap();
             assert_eq!(local.window.segments[0].clock, Some(5.0));
+        }
+    }
+
+    #[test]
+    fn a_host_change_cannot_erase_the_time_of_a_numbered_clip() {
+        let header = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:100\n";
+        let old = view(&format!(
+            "{header}#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n#EXTINF:4,\na.ts\n"
+        ));
+        let media = "#EXTINF:4,\nhttps://cdn.embedse.com/a.ts\n";
+        let mut missing = view(&format!("{header}{media}"));
+        assert!(missing.reload(&old));
+        assert_ne!(missing.edge().name, old.edge().name);
+        for second in [0, 8] {
+            let mut next = view(&format!(
+                "{header}#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:0{second}Z\n{media}#EXT-X-ENDLIST\n"
+            ));
+            assert_eq!(next.reload(&missing), second == 0);
         }
     }
 
