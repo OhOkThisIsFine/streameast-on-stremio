@@ -345,6 +345,11 @@ fn delta(expected: i64, raw: i64) -> i64 {
     ((expected - raw + half) & timing::MASK) - half
 }
 
+// A new host can give the same numbered position a different local link.
+fn same_position(a: &Segment, b: &Segment) -> bool {
+    a.name == b.name || a.sequence.is_some() && a.sequence == b.sequence && a.compatible_timing(b)
+}
+
 impl State {
     // An outage or an older response makes a standby unsafe for a cached
     // switch. Keep the last verified position so a retry cannot replay it.
@@ -578,7 +583,12 @@ impl State {
                 self.pending_pts.remove(name);
                 self.startup_offsets.remove(name);
             }
-            self.fallback_links.remove(name);
+            // A rescue may have cached the bytes under an earlier mirror URL too.
+            if let Some(links) = self.fallback_links.remove(name) {
+                for link in links {
+                    buffer.evict(&link);
+                }
+            }
             self.edits.remove(name);
             false
         });
@@ -620,11 +630,12 @@ impl State {
         self.shifts.retain(keep);
     }
 
-    fn remember_startup(&mut self, old: &View, first: &Segment) {
+    fn remember_startup(&mut self, old: &View, view: &View) {
         let clips = &old.window.segments;
+        let first = &view.window.segments[0];
         let Some(end) = clips
             .iter()
-            .position(|s| s.name == first.name)
+            .position(|s| same_position(s, first))
             .or_else(|| adjacent(old.edge(), first).then_some(clips.len()))
         else {
             // No common anchor across a gap.
@@ -635,10 +646,13 @@ impl State {
         for offset in self.startup_offsets.values_mut() {
             *offset = (*offset - elapsed) & timing::MASK;
         }
-        let mut offset = 0;
-        for clip in clips[..end].iter().rev() {
-            offset = rewind(offset, clip);
-            self.startup_offsets.insert(clip.name.clone(), offset);
+        // Replaced links can fall on either side of the new window start.
+        let mut offset = -elapsed & timing::MASK;
+        for clip in clips {
+            if !view.links.contains_key(&clip.name) {
+                self.startup_offsets.insert(clip.name.clone(), offset);
+            }
+            offset = advance(offset, clip);
         }
     }
 
@@ -652,36 +666,38 @@ impl State {
     fn publish(&mut self, view: View) -> String {
         let now = Instant::now();
         if let Some(old) = self.view.take() {
-            // A host change can give the last numbered position a separate
-            // link. Carry the cursor and its time without reusing its bytes.
-            if !view.links.contains_key(&self.last)
-                && let Some(last) = old.window.get(&self.last)
-                && last.sequence.is_some()
-                && let Some(moved) = view
-                    .window
-                    .segments
-                    .iter()
-                    .find(|clip| clip.sequence == last.sequence && clip.compatible_timing(last))
+            // A reload can replace an outstanding link even when the cursor
+            // stays put. Time the old tail before moving to any new names.
+            let clips = &old.window.segments;
+            let last = clips.iter().rposition(|s| s.name == self.last);
+            if clips[last.unwrap_or(0)..]
+                .iter()
+                .any(|s| !view.links.contains_key(&s.name))
             {
-                self.last.clone_from(&moved.name);
-                self.used.insert(moved.name.clone());
-                if let Some(next) = self.next_pts {
-                    self.pending_pts
-                        .insert(moved.name.clone(), rewind(next, moved));
-                }
-            }
-            // Preserve the clock of outstanding URLs before a slide or
-            // handoff removes the anchor needed to calculate it.
-            if !view.links.contains_key(&self.last) {
-                let clips = &old.window.segments;
-                let last = clips.iter().rposition(|s| s.name == self.last);
                 let first = &view.window.segments[0];
                 if let Some(end) = self.remember_pts(clips, clips.len(), last) {
                     if adjacent(old.edge(), first) {
                         self.pending_pts.insert(first.name.clone(), end);
                     }
                 } else if self.last.is_empty() {
-                    self.remember_startup(&old, first);
+                    self.remember_startup(&old, &view);
+                }
+            }
+            // A host change can give the last numbered position a separate
+            // link. Carry the cursor and its time without reusing its bytes.
+            if !view.links.contains_key(&self.last)
+                && let Some(last) = last.map(|i| &clips[i])
+                && let Some(moved) = view
+                    .window
+                    .segments
+                    .iter()
+                    .find(|clip| same_position(clip, last))
+            {
+                self.last.clone_from(&moved.name);
+                self.used.insert(moved.name.clone());
+                if let Some(next) = self.next_pts {
+                    self.pending_pts
+                        .insert(moved.name.clone(), rewind(next, moved));
                 }
             }
             // Keep the last delivery's program date for replay checks across

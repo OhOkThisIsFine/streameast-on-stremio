@@ -40,7 +40,7 @@ When the current playlist ends, playback can continue on a live mirror that has 
 
 Switching playlists without a cut requires matching content, the expected next segment and a continuous transport clock. The next clip can have a different duration from the one that just finished. A replacement for an existing clip must match its duration. Otherwise the helper can retry the current feed while the buffer lasts, or switch broadcasts and adjust MPEG-TS timestamps. Camera angles or commentary can change. Different broadcast delays can still skip or repeat footage.
 
-The helper uses clip durations to keep the clock in order when parallel requests finish out of order. If the playlist advances before the first download finishes, the helper remembers where the earlier clips belong until it receives a video timestamp or those links expire.
+The helper uses clip durations to keep the clock in order when parallel requests finish out of order. If a reload replaces a link, requests for the old and new links keep the same playback time. If the playlist advances before the first download finishes, the helper remembers where the earlier clips belong until it receives a video timestamp or those links expire.
 
 On desktop, FFmpeg and FFprobe can compare motion and sound. For a confirmed partial H.264/AAC overlap, libx264 re-encodes the first replacement segment and the helper retains the matching AAC packet range. If tools, time or a reliable match are missing, playback uses an ordinary cut.
 
@@ -64,7 +64,7 @@ Since 2.1.0, the worker keeps the same local playback URL and transfers the feed
 
 The helper waits for active playlist and media reads to finish before expiring playback. Each successful playlist response keeps the session available for another playlist window, even if the stream has stalled. If the player and the source have different windows, the longer one sets the session lifetime.
 
-A clip that expires during a download keeps its timestamp correction for that request. New requests for the expired clip fail. The helper discards the cached download when the old link expires, so a later broadcast can reuse the upstream URL.
+A clip that expires during a download keeps its timestamp correction for that request. New requests for the expired clip fail. When the local link expires, the helper discards cached downloads for both the current and earlier mirror URLs so a later broadcast can reuse them.
 
 Once playback and previously advertised segments expire, the helper releases the sources and any replacement playback process. On all platforms, reopening the same playlist URL then starts a fresh source lookup and playback clock.
 

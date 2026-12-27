@@ -1387,9 +1387,19 @@ fn a_live_mirror_switch_keeps_usable_original_clip_links() {
         Some(102 * TICKS)
     );
     let mut s = engine.state.lock().unwrap();
+    let original_url = s.fallback_links[newest][0].clone();
     s.retired.get_mut(newest).unwrap().1 = Instant::now();
     s.prune(&engine.buffer);
     assert!(!s.fallback_links.contains_key(newest));
+    drop(s);
+
+    // The original URL rescued the retired clip. Its next use is new footage.
+    feeds.reset_at.store(102, Ordering::Relaxed);
+    let fresh = engine
+        .buffer
+        .fetch(&original_url, None, SOCKET_TIMEOUT)
+        .unwrap();
+    assert_eq!(timing::first_video(&fresh.bytes), Some(0));
 }
 
 #[test]
@@ -3580,38 +3590,59 @@ fn check_handoff_order(reverse: bool) {
     }
 }
 #[test]
-fn a_new_link_for_the_last_sequence_preserves_the_decoder_clock() {
-    struct Moved(AtomicBool);
+fn changed_links_preserve_the_clock_for_the_cursor_and_outstanding_gets() {
+    struct Moved(Mutex<String>);
     impl Loader for Moved {
         fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
             if url.ends_with(".ts") {
                 return Ok(packet(0));
             }
-            let page = if self.0.load(Ordering::Relaxed) {
-                "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\nhttps://cdn.embedse.com/100.ts\n\
-                    #EXTINF:4,\n101.ts\n#EXTINF:4,\n102.ts\n"
-            } else {
-                "#EXT-X-MEDIA-SEQUENCE:98\n#EXTINF:4,\n98.ts\n#EXTINF:4,\n99.ts\n\
-                    #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:08Z\n#EXTINF:4,\n100.ts\n"
-            };
+            let page = self.0.lock().unwrap();
             Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n{page}").into_bytes())
         }
     }
-    let source = Arc::new(Moved(false.into()));
-    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
-    let page = engine.playlist().unwrap();
-    let old = page.lines().last().unwrap();
-    let read = |name| timing::first_video(&engine.segment(name).unwrap()).unwrap();
-    assert_eq!(read(old), 0);
-    source.0.store(true, Ordering::Relaxed);
-    let page = engine.playlist().unwrap();
-    let mut names = page.lines().filter(|s| s.ends_with(".ts"));
-    let moved = names.next().unwrap();
-    assert_ne!(old, moved);
-    assert_eq!(read(names.next().unwrap()), 4 * timing::HZ);
-    assert_eq!(read(moved), 0);
-    assert_eq!(read(old), 0);
-    assert_eq!(read(names.next().unwrap()), 8 * timing::HZ);
+    // The next URL always moves. The current URL and the first GET can each
+    // be on either side of the reload.
+    for (move_cursor, started) in [(false, true), (true, true), (false, false), (true, false)] {
+        let source = Arc::new(Moved(Mutex::new(
+            "#EXT-X-MEDIA-SEQUENCE:99\n#EXTINF:4,\n99.ts\n\
+             #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:08Z\n#EXTINF:4,\n100.ts\n\
+             #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:12Z\n#EXTINF:4,\n101.ts\n"
+                .into(),
+        )));
+        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+        let page = engine.playlist().unwrap();
+        let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+        let pending = names.next().unwrap();
+        let old = names.next().unwrap();
+        let read = |name| timing::first_video(&engine.segment(name).unwrap()).unwrap();
+        if started {
+            assert_eq!(read(old), 0);
+        }
+        let host = if move_cursor {
+            "https://cdn.embedse.com/"
+        } else {
+            ""
+        };
+        *source.0.lock().unwrap() = format!(
+            "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n{host}100.ts\n\
+             #EXTINF:4,\nhttps://cdn.embedse.com/101.ts\n#EXTINF:4,\n102.ts\n"
+        );
+        let page = engine.playlist().unwrap();
+        let mut names = page.lines().filter(|s| s.ends_with(".ts"));
+        let cursor = names.next().unwrap();
+        let next = names.next().unwrap();
+        assert_eq!(old != cursor, move_cursor);
+        assert_ne!(pending, next);
+        if !started {
+            assert_eq!(read(old), 0);
+        }
+        assert_eq!(read(pending), 4 * timing::HZ);
+        assert_eq!(read(next), 4 * timing::HZ);
+        assert_eq!(read(cursor), 0);
+        assert_eq!(read(old), 0);
+        assert_eq!(read(names.next().unwrap()), 8 * timing::HZ);
+    }
 }
 
 #[test]
