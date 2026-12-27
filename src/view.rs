@@ -272,14 +272,10 @@ impl View {
                 continue;
             };
             current &= s.sequence == old.sequence && s.discontinuity == old.discontinuity;
-            if old.name == s.name || !s.same_timing(old) {
+            if old.name == s.name {
                 continue;
             }
-            // Older checkpoints hashed the original EXTINF spelling. Without
-            // a date, require the same media path even if its signature rotated.
-            if s.clock.is_none()
-                && self.links[&s.name].split('?').next() != prev.links[&old.name].split('?').next()
-            {
+            if !same_reload_clip(s, &self.links[&s.name], old, &prev.links[&old.name]) {
                 continue;
             }
             self.body = self.body.replace(&s.name, &old.name);
@@ -293,22 +289,15 @@ impl View {
     fn matches_clip(&self, clip: &Segment, prev: &View, old: &Segment) -> bool {
         let before = &prev.links[&old.name];
         let now = &self.links[&clip.name];
-        // A date tag can slide out while the same run of URLs remains.
-        if old.sequence.is_none()
-            && clip.sequence.is_none()
-            && (old.clock.is_none() || clip.clock.is_none())
-        {
-            return before == now
-                && old.duration == clip.duration
-                && old.discontinuity == clip.discontinuity;
+        if old.clock.is_none() || clip.clock.is_none() {
+            return same_reload_clip(clip, now, old, before);
         }
         old.same_timing(clip)
             && (before == now
-                || (old.clock.is_some()
-                    && url::Url::parse(before)
-                        .ok()
-                        .zip(url::Url::parse(now).ok())
-                        .is_some_and(|(a, b)| a.path() == b.path())))
+                || url::Url::parse(before)
+                    .ok()
+                    .zip(url::Url::parse(now).ok())
+                    .is_some_and(|(a, b)| a.path() == b.path()))
     }
 
     // A trailing playlist can prove one clip without proving a new edge.
@@ -516,6 +505,19 @@ impl View {
         }
         Ok(result)
     }
+}
+
+fn same_reload_clip(clip: &Segment, url: &str, old: &Segment, before: &str) -> bool {
+    if clip.clock.is_some() && old.clock.is_some() {
+        return clip.same_timing(old);
+    }
+    // A date tag can slide out. Only a stable sequence number lets us
+    // ignore a changed signature without matching program dates.
+    clip.sequence == old.sequence
+        && clip.duration == old.duration
+        && clip.discontinuity == old.discontinuity
+        && (url == before
+            || clip.sequence.is_some() && url.split('?').next() == before.split('?').next())
 }
 
 pub(crate) fn adjacent(last: &Segment, next: &Segment) -> bool {
@@ -780,6 +782,35 @@ mod tests {
         assert_eq!(next.window, old.window);
         assert!(next.links[&old.edge().name].ends_with("a.ts?sig=new"));
         assert!(switch.rewrite(&next.body).is_ok());
+    }
+
+    #[test]
+    fn a_numbered_cut_survives_a_date_tag_change_on_the_same_media_path() {
+        let page = |first, dated, path, duration| {
+            let prefix = if first { "#EXTINF:4,\n100.ts\n" } else { "" };
+            let date = if dated {
+                "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:04Z\n"
+            } else {
+                ""
+            };
+            let suffix = if first { "" } else { "#EXTINF:4,\n102.ts\n" };
+            let n = if first { 100 } else { 101 };
+            view(&format!(
+                "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{n}\n{prefix}{date}#EXTINF:{duration},\n{path}.ts?sig={n}\n{suffix}"
+            ))
+        };
+        for dated in [true, false] {
+            let old = page(true, dated, "101", 4);
+            let mut cut = Switch::new(None, &old.window, Some(old.edge()), true).unwrap();
+            for (path, duration) in [("other", 4), ("101", 3)] {
+                let mut changed = page(false, !dated, path, duration);
+                assert!(!changed.stabilize(&old) || cut.rewrite(&changed.body).is_err());
+            }
+            let mut next = page(false, !dated, "101", 4);
+            assert!(next.stabilize(&old));
+            assert!(cut.rewrite(&next.body).is_ok());
+            assert!(next.links[&old.edge().name].ends_with("/101.ts?sig=101"));
+        }
     }
 
     #[test]
