@@ -1,6 +1,9 @@
 //! Exercise Stremio's wire format via a private ephemeral listener and in-memory feeds.
 #![cfg(feature = "desktop")]
 
+#[path = "support/background.rs"]
+mod background;
+
 use anyhow::{Result, bail};
 use reqwest::{
     Method,
@@ -818,9 +821,9 @@ fn native_hls_keeps_playing_across_catalog_changes() {
 fn worker_command() -> Command {
     if cfg!(target_os = "android") {
         // build-android.ps1 copies the worker next to the suite on the device.
-        Command::new(std::env::current_exe().unwrap().with_extension("worker"))
+        background::command(std::env::current_exe().unwrap().with_extension("worker"))
     } else {
-        Command::new(env!("CARGO_BIN_EXE_streameast"))
+        background::command(env!("CARGO_BIN_EXE_streameast"))
     }
 }
 

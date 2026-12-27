@@ -21,7 +21,11 @@ function desktop(library, stalled = false) {
   return spawnSync(process.execPath, [
     "--permission", "--allow-net", "--disallow-code-generation-from-strings",
     "--input-type=commonjs", "--eval", script,
-  ], { input: JSON.stringify({ library, config: { master }, timeoutMs }), encoding: "utf8" });
+  ], {
+    windowsHide: true,
+    input: JSON.stringify({ library, config: { master }, timeoutMs }),
+    encoding: "utf8",
+  });
 }
 
 test("the desktop player returns a successful callback immediately", () => {

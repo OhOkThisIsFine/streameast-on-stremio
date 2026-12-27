@@ -7,6 +7,8 @@ use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -228,6 +230,8 @@ fn check(root: &Path, after: &mut Version) -> Result<bool> {
     #[cfg(windows)]
     {
         let result = std::process::Command::new(&path)
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
             .current_dir(root)
             .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"])
             .arg(format!("/EXPECTEDWORKER={worker}"))
@@ -317,7 +321,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn only_newer_stable_signed_packages_for_the_target_are_accepted() {
+        // The test runs in the GUI-subsystem launcher without a parent console.
         let output = std::process::Command::new("pwsh")
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
             .args(["-NoProfile", "-File", "tests/updates.ps1"])
             .output()
             .unwrap();

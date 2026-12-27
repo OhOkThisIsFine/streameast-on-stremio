@@ -9,6 +9,7 @@ async function check(version, arch) {
   assert.equal(process.arch, arch);
   assert.equal(process.version, 'v26.15.0');
   const worker = spawn(join(dirname(process.execPath), 'streameast'), ['--port', '0', '--parent-pipe'], {
+    windowsHide: true,
     env: { ...process.env, PATH: '' },
     stdio: ['pipe', 'pipe', 'inherit']
   });
