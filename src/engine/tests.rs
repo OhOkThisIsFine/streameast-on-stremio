@@ -3912,48 +3912,92 @@ fn a_discontinuity_ends_the_previous_replacement_clock() {
 #[test]
 fn unchanged_clips_keep_their_measured_spacing_in_either_order() {
     // One frame beyond the rounded duration at 25 fps, not a clock reset.
-    let second = 4 * timing::HZ + timing::HZ / 25;
-    // Advance by either one or two positions before, between or after GETs.
-    for (order, start) in THREE_GET_ORDERS
-        .into_iter()
-        .flat_map(|order| [(order, 101), (order, 102)])
-    {
-        for slide in 0..=order.len() {
-            let source = Arc::new(Relinked(
-                Mutex::new(
-                    "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n#EXTINF:4,\n101.ts\n\
-                     #EXTINF:4,\noriginal-102.ts\n"
-                        .into(),
-                ),
-                vec![("101.ts", second), ("original-102.ts", 8 * timing::HZ)],
-            ));
-            let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
-            let page = engine.playlist().unwrap();
-            let links: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
-            let read = |engine: &Arc<Engine>, i: usize| {
-                let clip = engine.segment(links[i]).unwrap();
-                assert_eq!(
-                    timing::first_video(&clip),
-                    Some([0, second, 8 * timing::HZ][i]),
-                    "{order:?} start={start} slide={slide} i={i}"
-                );
-            };
-            for &i in &order[..slide] {
-                read(&engine, i);
-            }
-            let playlist = if start == 101 {
-                "#EXT-X-MEDIA-SEQUENCE:101\n#EXTINF:4,\n101.ts\n#EXTINF:4,\noriginal-102.ts\n#EXTINF:4,\n103.ts\n"
-            } else {
-                "#EXT-X-MEDIA-SEQUENCE:102\n#EXTINF:4,\noriginal-102.ts\n#EXTINF:4,\n103.ts\n#EXTINF:4,\n104.ts\n"
-            };
-            *source.0.lock().unwrap() = playlist.into();
-            engine.playlist().unwrap();
-            #[cfg(feature = "desktop")]
-            let engine = Engine::restore(&engine.checkpoint().unwrap(), source).unwrap();
-            for &i in order[slide..].iter().chain(&order) {
-                read(&engine, i);
+    let raw = [0, 4 * timing::HZ + timing::HZ / 25, 8 * timing::HZ];
+    check_spacing(raw, "4", |_| raw);
+}
+
+#[test]
+fn rounding_can_accumulate_over_skipped_clips() {
+    // Both 4.4 s and 4.3 s round to 4. Their sum need not round to 8.
+    let raw = [0, 44, 87].map(|t| t * timing::HZ / 10);
+    check_spacing(raw, "4", |_| raw);
+}
+
+#[test]
+fn skipping_a_short_clip_does_not_hide_its_reset() {
+    let raw = [0, 4 * timing::HZ, 4 * timing::HZ];
+    check_spacing(raw, "0.2", |order| {
+        let origin = if order[0] == 2 { -2 } else { 0 };
+        [0, 40, 42].map(|t| (origin + t) * timing::HZ / 10)
+    });
+}
+
+#[test]
+fn a_retired_startup_anchor_leaves_room_for_the_next_clock() {
+    let raw = [0, 4, 40].map(|t| t * timing::HZ / 10);
+    check_spacing(raw, "4", |order| {
+        // The first GET from the new encoder fixes its shift. The other
+        // clip keeps its observed 3.6 s spacing, whichever arrives first.
+        let ticks = match order {
+            [0, 2, 1] => [0, 44, 80],
+            [0, 1, 2] => [0, 40, 76],
+            [1, ..] => [-36, 4, 40],
+            _ => [-40, 4, 40],
+        };
+        ticks.map(|t| t * timing::HZ / 10)
+    });
+}
+
+fn check_spacing(raw: [i64; 3], middle: &str, expected: impl Fn([usize; 3]) -> [i64; 3]) {
+    for order in THREE_GET_ORDERS {
+        for start in 101..=103 {
+            for slide in 0..=order.len() {
+                check_slide(raw, expected(order), middle, order, start, slide);
             }
         }
+    }
+}
+
+fn check_slide(
+    raw: [i64; 3],
+    expected: [i64; 3],
+    middle: &str,
+    order: [usize; 3],
+    start: usize,
+    slide: usize,
+) {
+    let playlist = |first| {
+        let mut page = format!("#EXT-X-MEDIA-SEQUENCE:{first}\n");
+        for n in first..first + 3 {
+            let duration = if n == 101 { middle } else { "4" };
+            page.push_str(&format!("#EXTINF:{duration},\n{n}.ts\n"));
+        }
+        page
+    };
+    let source = Arc::new(Relinked(
+        Mutex::new(playlist(100)),
+        vec![("100.ts", raw[0]), ("101.ts", raw[1]), ("102.ts", raw[2])],
+    ));
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+    let page = engine.playlist().unwrap();
+    let links: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+    let read = |engine: &Arc<Engine>, i: usize| {
+        let clip = engine.segment(links[i]).unwrap();
+        assert_eq!(
+            timing::first_video(&clip),
+            Some(expected[i] & timing::MASK),
+            "{order:?} start={start} slide={slide} i={i} raw={raw:?}"
+        );
+    };
+    for &i in &order[..slide] {
+        read(&engine, i);
+    }
+    *source.0.lock().unwrap() = playlist(start);
+    engine.playlist().unwrap();
+    #[cfg(feature = "desktop")]
+    let engine = Engine::restore(&engine.checkpoint().unwrap(), source).unwrap();
+    for &i in order[slide..].iter().chain(&order) {
+        read(&engine, i);
     }
 }
 
