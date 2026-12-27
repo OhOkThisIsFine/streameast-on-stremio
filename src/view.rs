@@ -197,13 +197,20 @@ impl View {
         }
         self
     }
+    fn edge_end(&self) -> Option<f64> {
+        let edge = self.edge();
+        edge.clock
+            .map(|start| start + edge.duration)
+            .or(self.earliest_end)
+    }
+
     // Work back from the live edge only within the same encoder period.
     pub(crate) fn delivered_until(&self, index: usize) -> Option<f64> {
         let clip = &self.window.segments[index];
         if let Some(start) = clip.clock {
             return Some(start + clip.duration);
         }
-        let end = self.earliest_end?;
+        let end = self.edge_end()?;
         (clip.discontinuity == self.edge().discontinuity).then(|| {
             end - self.window.segments[index + 1..]
                 .iter()
@@ -337,7 +344,7 @@ impl View {
     fn advance_clock(&mut self, prev: &View, skip: usize, overlap: usize) -> bool {
         let last = prev.edge();
         let mut period = last.discontinuity;
-        let mut end = last.clock.map(|t| t + last.duration).or(prev.earliest_end);
+        let mut end = prev.edge_end();
         let (shared, tail) = self.window.segments[skip..].split_at(overlap);
         if let Some(clip) = shared.last()
             && let Some(start) = clip.clock
@@ -500,11 +507,12 @@ impl View {
         // ending only if its entire dated tail matches the existing timeline.
         if overlap == 0
             && !self.window.live
-            && clips
-                .iter()
-                .rev()
-                .zip(old.iter().rev())
-                .all(|(a, b)| a.clock.is_some() && a.same_timing(b))
+            && clips.iter().rev().zip(old.iter().rev()).all(|(a, b)| {
+                a.compatible_timing(b)
+                    && a.clock
+                        .zip(prev.observed(b))
+                        .is_some_and(|(x, y)| Segment::same_clock(x, y))
+            })
         {
             overlap = clips.len().min(old.len());
             skip = clips.len() - overlap;
@@ -518,10 +526,10 @@ impl View {
                 overlap = self.overlap(prev, skip);
             }
             if overlap == 0
-                && let Some(clock) = prev.observed(prev.edge())
+                && let Some(end) = prev.edge_end()
             {
-                // Compare dates within one period. Clocks may reset at a break.
-                let end = clock + prev.edge().duration;
+                // A lower bound can exclude history within this period, but
+                // only observed dates can prove the matching ending above.
                 skip += clips[skip..]
                     .iter()
                     .take_while(|clip| {
@@ -863,6 +871,47 @@ mod tests {
         assert_eq!(next.links.len(), 4);
         let mut stale = page(99, 102);
         assert!(!stale.stabilize(&next));
+    }
+
+    #[test]
+    fn renamed_recordings_after_an_undated_slide_keep_the_final_clip() {
+        let old = view(
+            "#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n\
+            #EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n#EXTINF:4,\nc.ts\n",
+        );
+        let mut missing = view("#EXTM3U\n#EXTINF:4,\nb.ts\n#EXTINF:4,\nc.ts\n#EXTINF:4,\nd.ts\n");
+        assert!(missing.reload(&old));
+        for end in ["", "#EXT-X-ENDLIST\n"] {
+            let mut next = view(&format!(
+                "#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:08Z\n\
+                #EXTINF:4,\nnew/c.ts\n#EXTINF:4,\nnew/d.ts\n#EXTINF:4,\nnew/e.ts\n{end}"
+            ));
+            assert!(next.reload(&missing));
+            assert_eq!(next.window.live, end.is_empty());
+            assert_eq!(next.inferred_base, 4);
+            assert_eq!(next.links.len(), 1);
+            assert_eq!(next.edge().clock, Some(16.0));
+        }
+    }
+
+    #[test]
+    fn a_renamed_ending_can_match_dates_seen_before_a_tag_disappeared() {
+        let clips = "#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n";
+        let date = "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n";
+        let old = view(&format!("#EXTM3U\n{date}{clips}"));
+        let mut missing = view(&format!("#EXTM3U\n{clips}"));
+        assert!(missing.reload(&old));
+        for duration in [3, 4] {
+            let mut final_page = view(&format!(
+                "#EXTM3U\n{date}#EXTINF:4,\nnew/a.ts\n\
+                #EXTINF:{duration},\nnew/b.ts\n#EXT-X-ENDLIST\n"
+            ));
+            assert_eq!(final_page.reload(&missing), duration == 4);
+            if duration == 4 {
+                assert_eq!(final_page.edge().name, old.edge().name);
+                assert!(final_page.player_body().contains("#EXT-X-ENDLIST"));
+            }
+        }
     }
 
     #[test]
