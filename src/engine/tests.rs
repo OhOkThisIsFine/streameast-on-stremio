@@ -214,6 +214,24 @@ fn late_segment_cannot_rewind_or_interrupt_newer_playback() {
     assert!(!engine.state.lock().unwrap().pending);
 }
 
+// After expiry the mirror can reuse the same address for another broadcast.
+fn assert_rescue_expires(feeds: &Feeds, engine: &Arc<Engine>, name: &str) {
+    feeds.edge.store(
+        102 + feeds.primary_count.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
+    engine.playlist().unwrap();
+    {
+        let mut s = engine.state.lock().unwrap();
+        s.retired.get_mut(name).unwrap().1 = Instant::now();
+        s.prune(&engine.buffer);
+    }
+    feeds.reset_at.store(101, Ordering::Relaxed);
+    let url = SECONDARY.replace("list.m3u8", "101.ts");
+    let fresh = engine.buffer.fetch(&url, None, SOCKET_TIMEOUT).unwrap();
+    assert_eq!(timing::first_video(&fresh.bytes), Some(0));
+}
+
 #[test]
 fn a_late_request_cannot_move_playback_to_a_mirror() {
     for (in_flight, other_feed) in [(false, false), (true, false), (false, true)] {
@@ -247,6 +265,7 @@ fn a_late_request_cannot_move_playback_to_a_mirror() {
             timing::first_video(&engine.segment(&newest).unwrap()),
             Some(102 * TICKS)
         );
+        assert_rescue_expires(&feeds, &engine, older);
     }
 }
 
@@ -1293,27 +1312,33 @@ fn consecutive_switches_keep_all_advertised_fallbacks_until_expiry() {
 #[test]
 #[cfg(feature = "desktop")]
 fn segment_head_can_check_a_mirror_without_starting_a_switch() {
-    let (feeds, engine) = playing_with_mirror();
-    feeds.edge.store(102, Ordering::Relaxed);
-    feeds.backup.store(102, Ordering::Relaxed);
-    feeds.missing_clip.store(true, Ordering::Relaxed);
-    let page = engine.playlist().unwrap();
-    let next = page
-        .lines()
-        .rev()
-        .filter(|s| s.ends_with(".ts"))
-        .nth(1)
-        .unwrap();
-    let cursor = engine.state.lock().unwrap().cursor();
-    let head = engine.segment_head(next).unwrap();
-    {
-        let s = engine.state.lock().unwrap();
-        assert_eq!(s.cursor(), cursor);
-        assert!(!s.pending);
-        assert_eq!(s.peers[0].url, PRIMARY);
-        assert_eq!(s.peers[0].backups.len(), 1);
+    for expire in [false, true] {
+        let (feeds, engine) = playing_with_mirror();
+        feeds.edge.store(102, Ordering::Relaxed);
+        feeds.backup.store(102, Ordering::Relaxed);
+        feeds.missing_clip.store(true, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        let next = page
+            .lines()
+            .rev()
+            .filter(|s| s.ends_with(".ts"))
+            .nth(1)
+            .unwrap();
+        let cursor = engine.state.lock().unwrap().cursor();
+        let head = engine.segment_head(next).unwrap();
+        {
+            let s = engine.state.lock().unwrap();
+            assert_eq!(s.cursor(), cursor);
+            assert!(!s.pending);
+            assert_eq!(s.peers[0].url, PRIMARY);
+            assert_eq!(s.peers[0].backups.len(), 1);
+        }
+        if expire {
+            assert_rescue_expires(&feeds, &engine, next);
+        } else {
+            assert_eq!(head.len(), engine.segment(next).unwrap().len());
+        }
     }
-    assert_eq!(head.len(), engine.segment(next).unwrap().len());
 }
 
 #[test]
@@ -3735,6 +3760,31 @@ fn a_moved_window_start_keeps_the_clock_after_the_cursor_slides_out() {
             assert_eq!(read(name), 8 * timing::HZ);
         }
     }
+}
+
+#[test]
+fn renamed_clips_keep_their_delivered_time_after_sliding_out() {
+    let (source, engine, page) = relinked_playlist();
+    let read = |name: &str| timing::first_video(&engine.segment(name).unwrap()).unwrap();
+    let mut links = page.lines().filter(|s| s.ends_with(".ts"));
+    assert_eq!(read(links.next().unwrap()), 0);
+    let old = links.next().unwrap();
+    assert_eq!(read(old), 4 * timing::HZ);
+    read(links.next().unwrap());
+    *source.0.lock().unwrap() =
+        "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\nhttps://cdn.embedse.com/100.ts\n\
+        #EXTINF:4,\nhttps://cdn.embedse.com/101.ts\n#EXTINF:4,\n102.ts\n"
+            .into();
+    let page = engine.playlist().unwrap();
+    let moved = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+    assert_ne!(old, moved);
+    *source.0.lock().unwrap() =
+        "#EXT-X-MEDIA-SEQUENCE:101\n#EXTINF:4,\nhttps://cdn.embedse.com/101.ts\n\
+        #EXTINF:4,\n102.ts\n#EXTINF:4,\n103.ts\n"
+            .into();
+    engine.playlist().unwrap();
+    assert_eq!(read(old), 4 * timing::HZ);
+    assert_eq!(read(moved), 4 * timing::HZ);
 }
 
 #[test]

@@ -247,7 +247,8 @@ struct State {
     fallback_links: HashMap<String, Vec<String>>,
     availability: HashMap<String, Duration>,
     shifts: HashMap<String, i64>,
-    // An earlier GET may arrive after a cut, when its playlist is gone.
+    // Keep the output time for pending GETs and delivered positions alike.
+    // A replacement link can have a different raw timestamp and need a new shift.
     #[cfg_attr(feature = "desktop", serde(default))]
     pending_pts: HashMap<String, i64>,
     // Before the first video timestamp, older URLs have only a position
@@ -658,24 +659,23 @@ impl State {
         let clips = &old.window.segments;
         let last = clips.iter().rposition(|s| s.name == self.last);
         let first = &view.window.segments[0];
+        let overlap = clips.iter().position(|s| same_position(s, first));
         if clips[last.unwrap_or(0)..]
             .iter()
-            .all(|s| view.links.contains_key(&s.name))
+            .any(|s| !view.links.contains_key(&s.name))
         {
-            return;
-        }
-        let overlap = clips.iter().position(|s| same_position(s, first));
-        if let Some(end) = self.remember_pts(clips, clips.len(), last) {
-            if adjacent(old.edge(), first) {
-                self.pending_pts.insert(first.name.clone(), end);
-            }
-        } else if self.last.is_empty() {
-            if let Some(start) =
-                overlap.or_else(|| adjacent(old.edge(), first).then_some(clips.len()))
-            {
-                self.remember_startup(clips, start, view);
-            } else {
-                self.startup_offsets.clear();
+            if let Some(end) = self.remember_pts(clips, clips.len(), last) {
+                if adjacent(old.edge(), first) {
+                    self.pending_pts.insert(first.name.clone(), end);
+                }
+            } else if self.last.is_empty() {
+                if let Some(start) =
+                    overlap.or_else(|| adjacent(old.edge(), first).then_some(clips.len()))
+                {
+                    self.remember_startup(clips, start, view);
+                } else {
+                    self.startup_offsets.clear();
+                }
             }
         }
         // Carry timing, never bytes, between links for the same position.
@@ -784,6 +784,14 @@ impl State {
         }
     }
 
+    fn record_timing(&mut self, name: &str, pts: Option<i64>, shift: i64) {
+        if let Some(raw) = pts {
+            self.pending_pts
+                .insert(name.into(), (raw + shift) & timing::MASK);
+        }
+        self.shifts.insert(name.into(), shift);
+    }
+
     fn deliver(&mut self, item: &Segment, view: &View, clip: &Clip) -> Bytes {
         let now = Instant::now();
         let segments = &view.window.segments;
@@ -839,8 +847,7 @@ impl State {
             self.resolve_startup(start);
         }
         self.next_pts = pts.map(|t| advance(t + shift, item));
-        self.pending_pts.remove(&item.name);
-        self.shifts.insert(item.name.clone(), shift);
+        self.record_timing(&item.name, pts, shift);
         if let Some(last) = self.last_delivery
             && (self.awaiting_cut || !self.last.is_empty())
         {
@@ -1276,11 +1283,8 @@ impl Engine {
             };
             // If the request cannot change playback, another mirror could
             // only repeat a successful download.
-            if check {
-                return Some((replacement, result));
-            }
             selected = Some((backup, url, loaded, splice, replacement, result, current));
-            if current {
+            if check || current {
                 break;
             }
             if missing.is_some() {
@@ -1292,18 +1296,15 @@ impl Engine {
         }
         let (backup, url, loaded, splice, replacement, result, current) = selected?;
         let mut s = self.state.lock().unwrap();
-        let stale = obsolete(&s);
-        if stale || (missing.is_some() && (!current || s.peers[i].ended())) {
-            // A clip rescue must not end a live feed, roll it back, or
-            // replace a known ending before its continuation is validated.
+        if check || obsolete(&s) || (missing.is_some() && (!current || s.peers[i].ended())) {
+            // A late GET or HEAD cannot switch the live feed. Its mirror
+            // download still belongs to this clip and must expire with it.
             let item = missing?;
-            if !stale {
-                remember_link(
-                    &mut s.fallback_links,
-                    &item.name,
-                    replacement.links[&item.name].clone(),
-                );
-            }
+            remember_link(
+                &mut s.fallback_links,
+                &item.name,
+                replacement.links[&item.name].clone(),
+            );
             return Some((replacement, result));
         }
         if let MirrorRequest::Continuation(end) = request
@@ -1612,10 +1613,10 @@ impl Engine {
             // A pending time is also used by the old URL on replay. Without
             // one, correct only a missing shift or a whole-clip reset.
             let projected = s.next_pts.map(|pts| span.iter().fold(pts, rewind));
-            let anchored = s.pending_pts.remove(name);
+            let anchored = s.pending_pts.get(name).copied();
             let expected = anchored.or(projected);
-            let offset = if let (Some(expected), Some(raw)) =
-                (expected, timing::first_video(&clip.bytes))
+            let pts = timing::first_video(&clip.bytes);
+            let offset = if let (Some(expected), Some(raw)) = (expected, pts)
                 && (anchored.is_some()
                     || offset.is_none_or(|shift| {
                         delta(expected, raw + shift).abs() >= duration_ticks(&item)
@@ -1625,7 +1626,7 @@ impl Engine {
                 offset.unwrap_or_default()
             };
             let (output, shift) = shifted(&clip.bytes, offset);
-            s.shifts.insert(name.into(), shift);
+            s.record_timing(name, pts, shift);
             s.used.insert(name.into());
             s.counters.delivered += clip.bytes.len() as u64;
             return Ok(output);

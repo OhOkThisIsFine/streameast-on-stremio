@@ -64,7 +64,7 @@ Since 2.1.0, the worker keeps the same local playback URL and transfers the feed
 
 The helper waits for active playlist and media reads to finish before expiring playback. Each successful playlist response keeps the session available for another playlist window, even if the stream has stalled. If the player and the source have different windows, the longer one sets the session lifetime.
 
-A clip that expires during a download keeps its timestamp correction for that request. New requests for the expired clip fail. Expiry drops downloads from the current and earlier mirrors. A late retry can finish but cannot refill the cache with old footage.
+A clip that expires during a download keeps its timestamp correction for that request. New requests for the expired clip fail. Expiry drops downloads from all mirrors, including those used only for a late request or a length check. A late retry can finish but cannot refill the cache with old footage.
 
 Once playback and previously advertised segments expire, the helper releases the sources and any replacement playback process. On all platforms, reopening the same playlist URL then starts a fresh source lookup and playback clock.
 
