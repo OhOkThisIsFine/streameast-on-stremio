@@ -4011,6 +4011,64 @@ fn an_unmarked_reset_uses_the_rounding_span_of_the_matching_clock() {
 }
 
 #[test]
+fn a_reset_cannot_change_timing_past_a_measured_neighbor() {
+    // The correction at 103 must not move 101 across the clock already
+    // measured at 102, even if a slide has since retired both clips.
+    for sign in [1, -1] {
+        let raw = [0, 40 + 4 * sign, 80 + 4 * sign, 120 + 10 * sign].map(|n| n * timing::HZ / 10);
+        let expected = [0, raw[1], raw[2], raw[2] + 4 * timing::HZ];
+        for start in 101..=104 {
+            for slide in 1..=4 {
+                check_slide(raw, expected, "4", [0, 2, 3, 1], start, slide);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_slide_after_handoff_keeps_the_new_encoder_spacing() {
+    let playlist = |i| format!("#EXT-X-MEDIA-SEQUENCE:{i}\n#EXTINF:4,\n{i}.ts\n");
+    for (spacing, order) in [44, 36]
+        .into_iter()
+        .flat_map(|s| THREE_GET_ORDERS.map(|o| (s, o)))
+    {
+        let raw = [100, 100 + spacing, 100 + 2 * spacing].map(|n| n * timing::HZ / 10);
+        let source = Relinked::with_times(playlist(99), raw);
+        let e = Engine::new(
+            vec![broadcast(PRIMARY, &[]), broadcast(SECONDARY, &[])],
+            source.clone(),
+        );
+        let page = e.playlist().unwrap();
+        e.segment(page.lines().last().unwrap()).unwrap();
+        let old = e.state.lock().unwrap().view.clone().unwrap();
+        *source.0.lock().unwrap() = playlist(100);
+        let cut = e.handoff(0, &old, "playlist").unwrap();
+        let mut names = vec![cut.lines().last().unwrap().to_owned()];
+        for i in 101..=102 {
+            *source.0.lock().unwrap() = playlist(i);
+            let page = e.playlist().unwrap();
+            names.push(page.lines().last().unwrap().to_owned());
+        }
+        assert!(e.state.lock().unwrap().awaiting_cut);
+        let shift = (1 + order[0] as i64) * 4 * timing::HZ - raw[order[0]];
+        #[cfg(feature = "desktop")]
+        let mut e = e;
+        for i in order.into_iter().chain(order) {
+            let data = e.segment(&names[i]).unwrap();
+            assert_eq!(
+                timing::first_video(&data),
+                Some(raw[i] + shift),
+                "{order:?} i={i} spacing={spacing}"
+            );
+            #[cfg(feature = "desktop")]
+            {
+                e = Engine::restore(&e.checkpoint().unwrap(), source.clone()).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn skipping_a_short_clip_does_not_hide_its_reset() {
     let raw = [0, 4 * timing::HZ, 4 * timing::HZ];
     check_spacing(raw, "0.2", |order| {
