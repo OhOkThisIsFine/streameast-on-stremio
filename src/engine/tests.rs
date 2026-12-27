@@ -2840,28 +2840,60 @@ fn an_ended_feed_can_continue_on_an_exact_verified_successor() {
     check_continuation_after_end(&feeds, &e);
 }
 
+struct BadEnd(u64, &'static str);
+
+impl provider::PlaylistReader for BadEnd {
+    fn read(&self, _: &str, _: bool) -> Result<Vec<u8>> {
+        Ok(format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:{}\n{}\n#EXT-X-ENDLIST\n",
+            self.0, self.1
+        )
+        .into_bytes())
+    }
+}
+
+#[test]
+fn a_retimed_numbered_clip_cannot_end_primary_playback() {
+    let (feeds, engine) = playing_with(&[PRIMARY]);
+    engine.state.lock().unwrap().peers[0].url.reader =
+        Some(Arc::new(BadEnd(100, "#EXTINF:3,\n100.ts")));
+    assert!(!engine.playlist().unwrap().contains("#EXT-X-ENDLIST"));
+    assert_eq!(engine.status()["playlistRegressions"], 1);
+    engine.state.lock().unwrap().peers[0].url.reader = None;
+    assert!(!engine.playlist().unwrap().contains("#EXT-X-ENDLIST"));
+    feeds.edge.store(101, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let clip = engine.segment(page.lines().last().unwrap()).unwrap();
+    assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+}
+
 #[test]
 fn rejected_end_marker_cannot_block_the_corrected_live_playlist() {
-    struct BadEnd;
-    impl provider::PlaylistReader for BadEnd {
-        fn read(&self, _: &str, _: bool) -> Result<Vec<u8>> {
-            // The replacement changed the duration of the clip just played.
-            Ok(b"#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:101\n#EXTINF:3,\n101.ts\n#EXTINF:4.004,\n102.ts\n#EXT-X-ENDLIST\n".to_vec())
-        }
-    }
     let (feeds, e) = playing_with_verified_peer(101);
     check_continuation_after_end(&feeds, &e);
     feeds.fail.store(true, Ordering::Relaxed);
     feeds.backup.store(102, Ordering::Relaxed);
-    e.state.lock().unwrap().peers[1].url.reader = Some(Arc::new(BadEnd));
     late(&e, 0.0);
+    // A changed duration invalidates the reload before any rewrite.
+    e.state.lock().unwrap().peers[1].url.reader = Some(Arc::new(BadEnd(
+        101,
+        "#EXTINF:3,\n101.ts\n#EXTINF:4.004,\n102.ts",
+    )));
+    assert!(!e.playlist().unwrap().contains("#EXT-X-ENDLIST"));
+    assert_eq!(e.status()["playlistRegressions"], 1);
+    assert_eq!(e.status()["playlistRewriteFailures"], 0);
+    // A reused number with a different title and path fails the splice check.
+    e.state.lock().unwrap().peers[1].url.reader = Some(Arc::new(BadEnd(
+        101,
+        "#EXTINF:4.004,other\nother.ts\n#EXTINF:4.004,\n102.ts",
+    )));
     assert!(e.playlist().is_err());
     assert_eq!(e.status()["playlistRewriteFailures"], 1);
     e.state.lock().unwrap().peers[1].url.reader = None;
     let page = e.playlist().unwrap();
     let clip = e.segment(page.lines().last().unwrap()).unwrap();
     assert_eq!(timing::first_video(&clip), Some(102 * TICKS));
-    assert_eq!(e.status()["playlistRegressions"], 0);
+    assert_eq!(e.status()["playlistRegressions"], 1);
 }
 
 #[test]

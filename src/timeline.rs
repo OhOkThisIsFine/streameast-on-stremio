@@ -32,16 +32,22 @@ impl Segment {
             || (start > expected && self.sequence.zip(last.sequence).is_some_and(|(n, prev)| n.saturating_sub(prev) > 1))
     }
 
-    pub(crate) fn same_timing(&self, other: &Self) -> bool {
+    // A reload can omit a date. It cannot contradict an observed clock.
+    pub(crate) fn compatible_timing(&self, other: &Self) -> bool {
         (self.sequence == other.sequence
-            || (self.clock.is_some() && (self.sequence.is_none() || other.sequence.is_none())))
+            || (self.clock.is_some()
+                && other.clock.is_some()
+                && (self.sequence.is_none() || other.sequence.is_none())))
             && self.duration == other.duration
             && self.discontinuity == other.discontinuity
-            && match (self.clock, other.clock) {
-                (Some(a), Some(b)) => Self::same_clock(a, b),
-                (None, None) => true,
-                _ => false,
-            }
+            && self
+                .clock
+                .zip(other.clock)
+                .is_none_or(|(a, b)| Self::same_clock(a, b))
+    }
+
+    pub(crate) fn same_timing(&self, other: &Self) -> bool {
+        self.clock.is_some() == other.clock.is_some() && self.compatible_timing(other)
     }
 
     // Explicit program dates and clocks calculated by adding segment

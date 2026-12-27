@@ -279,7 +279,7 @@ impl View {
                 current &= s.discontinuity >= prev.edge().discontinuity;
                 continue;
             };
-            current &= s.sequence == old.sequence && s.discontinuity == old.discontinuity;
+            current &= s.compatible_timing(old);
             if old.name == s.name {
                 continue;
             }
@@ -516,15 +516,11 @@ impl View {
 }
 
 fn same_reload_clip(clip: &Segment, url: &str, old: &Segment, before: &str) -> bool {
-    if clip.clock.is_some() && old.clock.is_some() {
-        return clip.same_timing(old);
-    }
     // A date tag can slide out. Only a stable sequence number lets us
     // ignore a changed signature without matching program dates.
-    clip.sequence == old.sequence
-        && clip.duration == old.duration
-        && clip.discontinuity == old.discontinuity
-        && (url == before
+    clip.compatible_timing(old)
+        && (clip.clock.is_some() && old.clock.is_some()
+            || url == before
             || clip.sequence.is_some() && url.split('?').next() == before.split('?').next())
 }
 
@@ -793,6 +789,21 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_inferred_date_invalidates_a_numbered_overlap() {
+        let old = view(
+            "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:99\n\
+            #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n#EXTINF:4,\n99.ts\n#EXTINF:4,\n100.ts\n",
+        );
+        let mut changed = view(
+            "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
+            #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:09Z\n#EXTINF:4,\n101.ts\n",
+        );
+        assert_eq!(old.edge().name, changed.window.segments[0].name);
+        assert_eq!(changed.window.segments[0].clock, Some(5.0));
+        assert!(!changed.stabilize(&old));
+    }
+
+    #[test]
     fn a_numbered_cut_survives_a_date_tag_change_on_the_same_media_path() {
         let page = |first, dated, path, duration| {
             let prefix = if first { "#EXTINF:4,\n100.ts\n" } else { "" };
@@ -810,7 +821,7 @@ mod tests {
         for dated in [true, false] {
             let old = page(true, dated, "101", 4);
             let mut cut = Switch::new(None, &old.window, Some(old.edge()), true).unwrap();
-            for (path, duration) in [("other", 4), ("101", 3)] {
+            for (path, duration) in [("other", 4), ("101", 3), ("https://cdn.embedse.com/101", 4)] {
                 let mut changed = page(false, !dated, path, duration);
                 assert!(!changed.stabilize(&old) || cut.rewrite(&changed.body).is_err());
             }
