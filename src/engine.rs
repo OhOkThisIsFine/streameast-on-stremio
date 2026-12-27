@@ -260,6 +260,9 @@ struct State {
     last_media: Option<Bytes>,
     used: HashSet<String>,
     last: String,
+    // A lower bound can veto a replay, never prove a seamless substitution.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    delivered_until: Option<f64>,
     #[cfg_attr(feature = "desktop", serde(default))]
     predecessor: Option<Segment>,
     #[cfg_attr(feature = "desktop", serde(with = "checkpoint::clock"))]
@@ -611,6 +614,7 @@ impl State {
     }
 
     fn clear_live_timing(&mut self) {
+        self.delivered_until = None;
         self.startup_offsets.clear();
         let keep = |name: &String, _: &mut i64| {
             self.retired.contains_key(name) || self.readers.contains_key(name)
@@ -822,6 +826,7 @@ impl State {
         self.last_delivery = Some(now);
         self.last_access = Some(now);
         self.last.clone_from(&item.name);
+        self.delivered_until = view.delivered_until(index);
         // A second feed may arrive after this delivery. Share the cached bytes.
         if view.window.live {
             self.last_media = Some(clip.bytes.clone());
@@ -1946,7 +1951,7 @@ impl Engine {
                 let Some(result) = ready.remove(&j) else {
                     continue;
                 };
-                let (raw, proof, last, awaiting_cut, next_pts, shift, floor, cursor) = {
+                let (raw, proof, last, bound, awaiting_cut, next_pts, shift, floor, cursor) = {
                     let mut s = self.state.lock().unwrap();
                     if let Some(result) = result
                         && !s.update_standby(j, result)
@@ -1989,6 +1994,7 @@ impl Engine {
                         fresh.clone(),
                         p.evidence.clone(),
                         last,
+                        s.delivered_until,
                         s.awaiting_cut,
                         s.next_pts,
                         s.shift,
@@ -2025,7 +2031,7 @@ impl Engine {
                     // The next unseen action starts at the end of the last delivery.
                     // Count withheld clips as well as the visible tail.
                     let unseen = old.unseen_after(last.as_ref().map_or("", |s| &s.name));
-                    start = cut_position(&after, proof.as_ref(), &fresh.window, unseen);
+                    start = cut_position(&after, proof.as_ref(), &fresh.window, unseen, bound);
                     if start.is_none() {
                         // Passing None to Switch::new would start from an older
                         // part of the window, concealing a replay behind new PTS.
@@ -2188,6 +2194,7 @@ fn cut_position<'a>(
     proof: Option<&Evidence>,
     window: &'a Window,
     unseen: f64,
+    delivered_until: Option<f64>,
 ) -> Option<&'a Segment> {
     let projected = proof
         .filter(|e| {
@@ -2234,7 +2241,7 @@ fn cut_position<'a>(
     // the initial buffering rule again here would replay already delivered action.
     // Use the same millisecond precision as the program-date comparison above.
     let mut offered = 0.0;
-    window
+    let candidate = window
         .segments
         .iter()
         .rev()
@@ -2242,5 +2249,16 @@ fn cut_position<'a>(
             offered += s.duration;
             ((offered - unseen) * 1000.0).round() >= 0.0
         })
-        .or_else(|| window.segments.first())
+        .or_else(|| window.segments.first())?;
+    // An estimate based on distance from live cannot override a known replay.
+    if let Some(bound) = delivered_until
+        && candidate.clock.is_some()
+        && !candidate.ends_after(bound)
+    {
+        return window
+            .segments
+            .iter()
+            .find(|s| s.sequence > candidate.sequence && s.ends_after(bound));
+    }
+    Some(candidate)
 }

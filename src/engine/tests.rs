@@ -2653,29 +2653,42 @@ fn a_mirror_can_continue_across_a_later_stream_break() {
 
 #[test]
 fn a_rewritten_overlap_keeps_its_date_for_a_second_switch() {
-    let feeds = Arc::new(Sliding {
-        numbered_primary: true,
-        numbered_backup: true,
-        backup_loses_dates_at: Some(2),
-        b: 1.into(),
-        ..Sliding::default()
-    });
-    let engine = feeds.with_backup();
-    let switch = |from| {
-        let old = engine.state.lock().unwrap().view.clone().unwrap();
-        engine.handoff(from, &old, "playlist")
-    };
-    let page = switch(0).unwrap();
-    let name = page.lines().last().unwrap();
-    engine.segment(name).unwrap();
-    feeds.b.store(2, Ordering::Relaxed);
-    engine.playlist().unwrap();
-    feeds.a.store(1, Ordering::Relaxed);
-    assert!(switch(1).is_err());
-    feeds.a.store(2, Ordering::Relaxed);
-    let page = switch(1).unwrap();
-    let name = page.lines().find(|l| l.ends_with(".ts")).unwrap();
-    assert!(engine.state.lock().unwrap().view.as_ref().unwrap().links[name].ends_with("/4.ts"));
+    for (numbered_backup, play_new) in [(true, true), (false, false), (true, false), (false, true)]
+    {
+        let feeds = Arc::new(Sliding {
+            numbered_primary: true,
+            numbered_backup,
+            backup_loses_dates_at: Some(2),
+            b: 1.into(),
+            ..Sliding::default()
+        });
+        let engine = feeds.with_backup();
+        let switch = |from| {
+            let old = engine.state.lock().unwrap().view.clone().unwrap();
+            engine.handoff(from, &old, "playlist")
+        };
+        let page = switch(0).unwrap();
+        let name = page.lines().last().unwrap();
+        engine.segment(name).unwrap();
+        feeds.b.store(2, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        if play_new {
+            engine.segment(page.lines().last().unwrap()).unwrap();
+        }
+        let start = if play_new { 2 } else { 1 };
+        feeds.a.store(start, Ordering::Relaxed);
+        assert!(
+            switch(1).is_err(),
+            "numbered={numbered_backup} play_new={play_new}"
+        );
+        feeds.a.store(start + 1, Ordering::Relaxed);
+        let page = switch(1).unwrap();
+        let name = page.lines().find(|l| l.ends_with(".ts")).unwrap();
+        assert!(
+            engine.state.lock().unwrap().view.as_ref().unwrap().links[name]
+                .ends_with(&format!("/{}.ts", start + 3))
+        );
+    }
 }
 
 #[test]
@@ -2973,7 +2986,7 @@ fn dated_window_rejects_replay_and_uses_first_available_after_a_gap() {
         for (window, first) in [(&alternate, 0), (&partial, 1), (&gap, 0)] {
             let expected = index.map(|i: u64| i.max(first));
             assert_eq!(
-                cut_position(&next, None, window, 0.0).and_then(|s| s.sequence),
+                cut_position(&next, None, window, 0.0, None).and_then(|s| s.sequence),
                 expected,
                 "clock={clock}"
             );
@@ -3055,7 +3068,11 @@ fn clockless_cut_matches_time_across_unequal_segment_lengths() {
     let end = other.segments.len();
     other.segments[end - 1].duration = DURATION / 4.0;
     other.segments[end - 2].duration = DURATION * 3.0 / 4.0;
-    let position = |unseen| cut_position(&next, None, &other, unseen).unwrap().sequence;
+    let position = |unseen| {
+        cut_position(&next, None, &other, unseen, None)
+            .unwrap()
+            .sequence
+    };
     assert_eq!(position(0.0), Some(100));
     assert_eq!(position(DURATION / 2.0), Some(99));
     assert_eq!(position(DURATION), Some(99));

@@ -162,7 +162,12 @@ impl View {
             && available < reserve
             && visible - segments.last().unwrap().duration >= reserve
         {
-            let hidden = segments.pop().unwrap().duration;
+            let dropped = segments.pop().unwrap();
+            let hidden = dropped.duration;
+            self.earliest_end = self
+                .earliest_end
+                .filter(|_| dropped.discontinuity == segments.last().unwrap().discontinuity)
+                .map(|end| end - hidden);
             self.held_back += hidden;
             visible -= hidden;
             available += segments[segments.len() - 3].duration;
@@ -185,6 +190,21 @@ impl View {
         }
         self
     }
+    // Work back from the live edge only within the same encoder period.
+    pub(crate) fn delivered_until(&self, index: usize) -> Option<f64> {
+        let clip = &self.window.segments[index];
+        if let Some(start) = clip.clock {
+            return Some(start + clip.duration);
+        }
+        let end = self.earliest_end?;
+        (clip.discontinuity == self.edge().discontinuity).then(|| {
+            end - self.window.segments[index + 1..]
+                .iter()
+                .map(|s| s.duration)
+                .sum::<f64>()
+        })
+    }
+
     pub(crate) fn unseen_after(&self, name: &str) -> f64 {
         self.held_back
             + self
@@ -594,7 +614,7 @@ impl View {
             window,
             inferred_base: self.inferred_base,
             upstream_base: None,
-            earliest_end: None,
+            earliest_end: self.earliest_end,
             links: self.links.clone(),
             held_back: 0.0,
         };
