@@ -3974,41 +3974,62 @@ fn a_new_link_for_the_last_sequence_preserves_the_decoder_clock() {
 
 #[test]
 fn a_discontinuity_survives_multiple_slides_before_the_next_read() {
-    for order in [[1, 0], [0, 1]] {
-        let source = Arc::new(Relinked(
-            Mutex::new(
-                "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
-                #EXT-X-DISCONTINUITY\n#EXTINF:4,\n101.ts\n#EXTINF:4,\n102.ts\n"
-                    .into(),
-            ),
-            vec![("101.ts", timing::HZ), ("102.ts", 5 * timing::HZ)],
-        ));
-        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
-        let page = engine.playlist().unwrap();
-        let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
-        assert_eq!(
-            timing::first_video(&engine.segment(names[0]).unwrap()),
-            Some(0)
-        );
-        for start in [101, 102] {
-            let mut body =
-                format!("#EXT-X-MEDIA-SEQUENCE:{start}\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n");
-            for n in start..start + 3 {
-                body.push_str(&format!("#EXTINF:4,\n{n}.ts\n"));
+    for cut in [1, 2] {
+        for order in THREE_GET_ORDERS {
+            for first in 0..=order.len() {
+                for second in first..=order.len() {
+                    check_discontinuity(cut, order, [first, second]);
+                }
             }
-            *source.0.lock().unwrap() = body;
-            engine.playlist().unwrap();
         }
-        #[cfg(feature = "desktop")]
-        let engine = Engine::restore(&engine.checkpoint().unwrap(), source).unwrap();
-        for i in order {
-            let clip = engine.segment(names[i + 1]).unwrap();
-            assert_eq!(
-                timing::first_video(&clip),
-                Some([4, 8][i] * timing::HZ),
-                "{order:?} i={i}"
-            );
+    }
+}
+
+fn check_discontinuity(cut: usize, order: [usize; 3], slides: [usize; 2]) {
+    // The second period's raw clock overlaps the first by three seconds.
+    let raw = |i| (4 * i as i64 - if i >= cut { 3 } else { 0 }) * timing::HZ;
+    let source = Arc::new(Relinked(
+        Mutex::new(String::new()),
+        vec![("101.ts", raw(1)), ("102.ts", raw(2))],
+    ));
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+    #[cfg(feature = "desktop")]
+    let mut engine = engine;
+    let playlist = |engine: &Arc<Engine>, start: usize| {
+        let period = usize::from(start >= cut);
+        let mut body = format!(
+            "#EXT-X-MEDIA-SEQUENCE:{}\n#EXT-X-DISCONTINUITY-SEQUENCE:{period}\n",
+            100 + start
+        );
+        for i in start..start + 3 {
+            if i == cut && i > start {
+                body.push_str("#EXT-X-DISCONTINUITY\n");
+            }
+            body.push_str(&format!("#EXTINF:4,\n{}.ts\n", 100 + i));
         }
+        *source.0.lock().unwrap() = body;
+        engine.playlist().unwrap()
+    };
+    let page = playlist(&engine, 0);
+    let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+    let origin = raw(order[0]) - order[0] as i64 * 4 * timing::HZ;
+    for (read, &i) in order.iter().chain(&order).enumerate() {
+        for (slide, after) in slides.into_iter().enumerate() {
+            if read == after {
+                playlist(&engine, slide + 1);
+                #[cfg(feature = "desktop")]
+                {
+                    engine =
+                        Engine::restore(&engine.checkpoint().unwrap(), source.clone()).unwrap();
+                }
+            }
+        }
+        let clip = engine.segment(names[i]).unwrap();
+        assert_eq!(
+            timing::first_video(&clip),
+            Some((origin + i as i64 * 4 * timing::HZ) & timing::MASK),
+            "cut={cut} {order:?} slides={slides:?} i={i} read={read}"
+        );
     }
 }
 

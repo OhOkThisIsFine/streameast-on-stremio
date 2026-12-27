@@ -302,6 +302,8 @@ struct State {
 #[derive(Clone, Copy)]
 #[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 struct Estimate {
+    #[cfg_attr(feature = "desktop", serde(default))]
+    period: u64,
     shift: i64,
     #[cfg_attr(feature = "desktop", serde(default))]
     original: Option<i64>,
@@ -695,6 +697,7 @@ impl State {
             self.estimates.insert(
                 item.name.clone(),
                 Estimate {
+                    period: item.discontinuity,
                     shift,
                     original: self.before_relink,
                     unmeasured_relink,
@@ -765,7 +768,15 @@ impl State {
         }
     }
 
-    fn resolve_startup(&mut self, start: i64) {
+    fn resolve_startup(&mut self, start: i64, period: Option<u64>) {
+        // Estimates made before any GET completes are only valid in the
+        // period that supplied the first clock. Across a cut, use the
+        // projected time until a response measures the new shift.
+        let first = self.view.as_ref().map(|v| &v.window.segments[0].name);
+        self.estimates.retain(|name, e| {
+            Some(e.period) == period
+                || (Some(name) != first && !self.startup_offsets.contains_key(name))
+        });
         for (name, offset) in self.startup_offsets.drain() {
             self.pending_pts
                 .insert(name, (start + offset) & timing::MASK);
@@ -798,8 +809,13 @@ impl State {
                 if successor.is_some() {
                     self.pending_pts.insert(first.name.clone(), end);
                 }
-                if !self.awaiting_cut {
-                    let period = self.last_played(old).unwrap_or(&clips[0]).discontinuity;
+                let period = self
+                    .last_played(old)
+                    .map(|clip| clip.discontinuity)
+                    .or_else(|| self.estimates.get(&clips[0].name).map(|e| e.period));
+                if !self.awaiting_cut
+                    && let Some(period) = period
+                {
                     let remaining = &clips[last.map_or(0, |i| i + 1)..];
                     self.estimate_period(
                         remaining.iter().chain(successor),
@@ -897,7 +913,8 @@ impl State {
             let start = (raw - offset) & timing::MASK;
             self.pending_pts
                 .insert(view.window.segments[0].name.clone(), start);
-            self.resolve_startup(start);
+            let period = self.estimates.get(name).map(|e| e.period);
+            self.resolve_startup(start, period);
         }
         let listed = self
             .view
@@ -1002,6 +1019,7 @@ impl State {
                 .map_or(0, |(expected, raw)| delta(expected, raw));
         } else if let (Some(prior), Some(expected), Some(raw)) = (reference, expected, pts) {
             let estimate = Estimate {
+                period: prior.discontinuity,
                 shift: self.shift,
                 original: self.before_relink,
                 unmeasured_relink: crosses_relink,
@@ -1010,7 +1028,7 @@ impl State {
             if !crosses_relink {
                 self.before_relink = None;
             }
-            if prior.discontinuity == item.discontinuity
+            if estimate.period == item.discontinuity
                 && let Some(shift) = estimate.matching_shift(expected, raw)
             {
                 self.shift = shift;
@@ -1036,7 +1054,7 @@ impl State {
                 start = rewind(start, earlier);
                 self.pending_pts.insert(earlier.name.clone(), start);
             }
-            self.resolve_startup(start);
+            self.resolve_startup(start, Some(item.discontinuity));
         }
         // Capture the following clock while the skipped clips are still in
         // the playlist. Never borrow a correction across a cut or a new link.
