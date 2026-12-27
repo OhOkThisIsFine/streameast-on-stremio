@@ -806,14 +806,17 @@ impl State {
         })
     }
 
-    fn span_to(&self, first: &Segment, prior: Option<&Segment>) -> Span {
-        match prior {
-            Some(previous) => Span::EMPTY.through(previous),
-            _ => self
-                .estimates
-                .get(&first.name)
-                .map_or(Span::EMPTY, |e| e.span),
+    // Measure from the adjacent delivery, even if this position already
+    // had an estimate before its predecessor switched encoders. Only use
+    // the saved clock and its distance when the cursor has slid out.
+    fn clock_at(&self, first: &Segment, prior: Option<&Segment>) -> (Option<i64>, Span) {
+        if prior.is_none()
+            && let Some(e) = self.estimates.get(&first.name)
+        {
+            return (e.shift, e.span);
         }
+        let span = prior.map_or(Span::EMPTY, |item| Span::EMPTY.through(item));
+        ((!self.awaiting_cut).then_some(self.shift), span)
     }
 
     // A cut separates clocks, not pending requests. Keep the positions in
@@ -823,15 +826,11 @@ impl State {
         clips: impl Iterator<Item = &'a Segment>,
         period: u64,
         mut unmeasured: Option<String>,
-        mut span: Span,
+        (shift, mut span): (Option<i64>, Span),
     ) {
         let mut clips = clips.peekable();
         let Some(first) = clips.peek() else { return };
         let alternate = self.alternate_shift(first);
-        let shift = self
-            .estimates
-            .get(&first.name)
-            .map_or((!self.awaiting_cut).then_some(self.shift), |e| e.shift);
         for item in clips {
             if item.discontinuity == period {
                 if self.relinked.contains(&item.name) {
@@ -1071,7 +1070,7 @@ impl State {
                 group.iter().chain(std::iter::once(first)),
                 group[0].discontinuity,
                 self.pending_replacement(&group[0], None),
-                Span::EMPTY,
+                (None, Span::EMPTY),
             );
         }
         // Replaced links can fall on either side of the new window start.
@@ -1155,7 +1154,7 @@ impl State {
                     remaining.iter().chain(successor),
                     period,
                     self.pending_replacement(&clips[0], last),
-                    self.span_to(next, prior),
+                    self.clock_at(next, prior),
                 );
             } else if self.last.is_empty() {
                 if let Some(start) =
@@ -1446,25 +1445,22 @@ impl State {
         let reference = prior.or_else(|| {
             (crosses_relink || self.estimates.contains_key(&first.name)).then_some(first)
         });
-        // Before startup a provisional estimate has no measured origin.
-        let span = expected.map_or(Span::EMPTY, |_| {
-            self.span_to(&segments[first_unseen], prior)
-        });
+        let clock = self.clock_at(&segments[first_unseen], prior);
+        let (measured, span) = clock;
         if expected.is_some()
             && let Some(anchor) = reference
             && anchor.discontinuity != item.discontinuity
         {
-            self.estimate_period(skipped.iter(), anchor.discontinuity, unmeasured, span);
+            self.estimate_period(skipped.iter(), anchor.discontinuity, unmeasured, clock);
         }
         // A retired GET may have established the clock on the far side of a
         // discontinuity without advancing the live cursor.
-        let pending = self.estimates.get(&first.name).filter(|_| prior.is_none());
-        if let Some(shift) = pending.and_then(|e| e.shift) {
+        if let Some(shift) = measured {
             self.shift = shift;
         }
         // A retired GET after a broadcast switch can measure the new
         // encoder without taking the live cursor out of handoff mode.
-        let unmeasured = pending.map_or(self.awaiting_cut, |e| e.shift.is_none());
+        let unmeasured = measured.is_none();
         let cut = unmeasured || reference.is_some_and(|p| p.discontinuity != item.discontinuity);
         let earlier_shift = reference.filter(|_| !cut).map(|_| self.shift);
         if cut {

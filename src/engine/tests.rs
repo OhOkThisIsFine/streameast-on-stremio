@@ -4628,7 +4628,9 @@ fn a_replacement_can_return_to_the_original_stream_or_continue() {
                     "shorter",
                 ] {
                     for replay in [false, true] {
-                        check_replacement(order, slide, start, encoder, replay);
+                        for listed in [false, true] {
+                            check_replacement(order, slide, start, encoder, replay, listed);
+                        }
                     }
                 }
             }
@@ -4636,8 +4638,24 @@ fn a_replacement_can_return_to_the_original_stream_or_continue() {
     }
 }
 
-fn check_replacement(order: [usize; 3], slide: usize, start: u64, encoder: &str, replay: bool) {
-    let (source, engine, page) = numbered_playlist(4 * timing::HZ);
+fn check_replacement(
+    order: [usize; 3],
+    slide: usize,
+    start: u64,
+    encoder: &str,
+    replay: bool,
+    listed: bool,
+) {
+    let (source, engine, mut page) = numbered_playlist(4 * timing::HZ);
+    // The successor can already have an estimate on the original clock.
+    if listed {
+        source
+            .0
+            .lock()
+            .unwrap()
+            .push_str(&format!("#EXTINF:4,\n{encoder}-102.ts\n"));
+        page = engine.playlist().unwrap();
+    }
     let read = |engine: &Arc<Engine>, name: &str| {
         timing::first_video(&engine.segment(name).unwrap()).unwrap()
     };
@@ -4654,6 +4672,9 @@ fn check_replacement(order: [usize; 3], slide: usize, start: u64, encoder: &str,
         .skip(1)
         .collect();
     assert_ne!(old, names[0]);
+    if listed {
+        assert_eq!(original.next(), Some(names[1]));
+    }
     let check = |engine: &Arc<Engine>, i: usize| {
         // The first measured clip anchors the continued encoder. Without
         // 101, a response for 103 must also time 102 backwards.
@@ -4669,7 +4690,7 @@ fn check_replacement(order: [usize; 3], slide: usize, start: u64, encoder: &str,
         assert_eq!(
             read(engine, names[i]),
             (i as i64 + 1) * 4 * timing::HZ + spacing,
-            "{encoder} {order:?} slide={slide} start={start} replay={replay} i={i}"
+            "{encoder} {order:?} slide={slide} start={start} replay={replay} listed={listed} i={i}"
         );
     };
     let engine = source.check_across_slide(engine, order, slide, check, |source, engine| {
