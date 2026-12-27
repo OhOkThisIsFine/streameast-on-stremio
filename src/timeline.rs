@@ -15,7 +15,7 @@ pub struct Segment {
 
 impl Segment {
     // The position of date tags can change with observed 1ms rounding.
-    fn same_clock(a: f64, b: f64) -> bool {
+    pub(crate) fn same_clock(a: f64, b: f64) -> bool {
         ((a * 1000.0).round() - (b * 1000.0).round()).abs() <= 1.0
     }
 

@@ -85,6 +85,20 @@ impl Peer {
 
     fn regresses(&self, next: &View) -> bool {
         self.raw.as_ref().is_some_and(|old| {
+            if old.edge().sequence.is_none() && next.edge().sequence.is_none() {
+                let reopening = !old.window.live && next.window.live;
+                if let Some((before, now)) = old.edge().clock.zip(next.edge().clock)
+                    && old.edge().discontinuity == next.edge().discontinuity
+                {
+                    return if Segment::same_clock(before, now) {
+                        reopening
+                    } else {
+                        now < before
+                    };
+                }
+                // Without dates a live page must retain the ending and extend it.
+                return reopening && !(1..next.window.segments.len()).contains(&next.overlap(old));
+            }
             next.edge().sequence < old.edge().sequence
                 || (!old.window.live
                     && next.window.live
@@ -362,7 +376,8 @@ impl State {
 
     fn local_view(&mut self, raw: View) -> Result<View> {
         if let Some(switch) = &mut self.splice {
-            raw.rewritten(switch.rewrite(&raw.body)?)
+            let view = raw.for_switch();
+            view.rewritten(switch.rewrite(&view.body)?)
         } else if self.last.is_empty() {
             Ok(raw.startup())
         } else {
@@ -856,7 +871,7 @@ impl Engine {
             "playlistReadFailures":c.refresh.failed,"playlistRewriteFailures":c.refresh.rewrite,
             "stalledPlaylists":c.stalls,"deferredSwitches":c.deferred,"timestampCorrections":c.resets,
             "estimatedBufferSeconds":s.runway(),
-            "lastSequence":s.view.as_ref().and_then(|v|v.edge().sequence),"playlistAgeSeconds":s.active.map(|i|s.peers[i].age()),
+            "lastSequence":s.view.as_ref().map(View::edge_number),"playlistAgeSeconds":s.active.map(|i|s.peers[i].age()),
             "alternatives":alternatives})
     }
     pub fn expires_in(&self) -> Option<Duration> {
@@ -999,9 +1014,15 @@ impl Engine {
                         .iter()
                         .find(|clip| clip.sequence > last.sequence)?;
                     (ending.is_none() || adjacent(last, first)).then_some(first)?
-                } else {
-                    (ending.is_none() && view.window.contains_segment(last)).then_some(())?;
+                } else if view.window.contains_segment(last) {
                     view.window.following(&last.name)?
+                } else {
+                    // A dated slide can remove the anchor but retain its exact successor.
+                    let first = &view.window.segments[0];
+                    (last.clock.is_some()
+                        && first.clock.is_some()
+                        && last.discontinuity == first.discontinuity)
+                        .then_some(first)?
                 };
                 next.can_follow(last).then_some(next)?
             } else if s.last.is_empty() && !s.awaiting_cut {
@@ -1075,7 +1096,7 @@ impl Engine {
             drop(s);
             let mut current = loaded.view.window.live && !behind;
             let replacement = if let Some(switch) = &mut splice {
-                let view = &loaded.view;
+                let view = loaded.view.for_switch();
                 let body = match switch.rewrite(&view.body) {
                     Err(_) if missing.is_some() => {
                         current = false;
@@ -1782,7 +1803,7 @@ impl Engine {
                 let Some(result) = ready.remove(&j) else {
                     continue;
                 };
-                let (fresh, proof, last, awaiting_cut, next_pts, shift, floor, cursor) = {
+                let (raw, proof, last, awaiting_cut, next_pts, shift, floor, cursor) = {
                     let mut s = self.state.lock().unwrap();
                     if let Some(result) = result
                         && !s.update_standby(j, result)
@@ -1816,7 +1837,7 @@ impl Engine {
                         });
                     if ended
                         || p.age() >= 1.5 * fresh.window.target
-                        || p.departed.is_some_and(|n| fresh.edge().sequence <= Some(n))
+                        || p.departed.is_some_and(|n| fresh.edge_number() <= n)
                     {
                         s.counters.repeats += 1;
                         continue;
@@ -1832,6 +1853,7 @@ impl Engine {
                         s.cursor(),
                     )
                 };
+                let fresh = raw.for_switch();
                 let after = next_clip(last.as_ref(), awaiting_cut);
                 let mut start = proof
                     .as_ref()
@@ -1874,9 +1896,10 @@ impl Engine {
                     start = fresh.window.segments.iter().find(|s| s.sequence > Some(n));
                     seamless = false;
                 }
+                let previous = old.for_switch();
                 let attempt = || -> Result<(Switch, View, Clip)> {
-                    let previous = old.player_window();
-                    let mut switch = Switch::new(Some(&previous), &fresh.window, start, seamless)?;
+                    let mut switch =
+                        Switch::new(Some(&previous.window), &fresh.window, start, seamless)?;
                     let mut local = fresh.rewritten(switch.rewrite(&fresh.body)?)?;
                     let first = &local.links[&local.window.segments[0].name];
                     let clip = self
@@ -1885,7 +1908,7 @@ impl Engine {
                     if seamless
                         && !next_pts.is_some_and(|pts| timing::continues(&clip.bytes, shift, pts))
                     {
-                        switch = Switch::new(Some(&previous), &fresh.window, start, false)?;
+                        switch = Switch::new(Some(&previous.window), &fresh.window, start, false)?;
                         local = fresh.rewritten(switch.rewrite(&fresh.body)?)?;
                     }
                     Ok((switch, local, clip))
@@ -1929,15 +1952,19 @@ impl Engine {
                 }
                 // A later cut can return to clips advertised but never delivered.
                 // Compare raw source sequences, even after a previous splice.
-                s.peers[from].departed = match last.as_ref().and_then(|item| item.sequence) {
+                let delivered = last.as_ref().and_then(|item| {
+                    item.sequence
+                        .or_else(|| previous.window.get(&item.name)?.sequence)
+                });
+                s.peers[from].departed = match delivered {
                     Some(n) => s
                         .splice
                         .as_ref()
                         .map_or(Some(n), |cut| cut.source_sequence(n)),
-                    None => s.peers[from].raw.as_ref().and_then(|v| v.edge().sequence),
+                    None => s.peers[from].raw.as_ref().map(View::edge_number),
                 };
                 if let Some((backup, url, mut loaded)) = mirror.take() {
-                    loaded.view = fresh;
+                    loaded.view = raw;
                     s.peers[j].switch_to(backup, url, loaded);
                 }
                 s.peers[j].departed = None;

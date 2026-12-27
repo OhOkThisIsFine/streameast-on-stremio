@@ -79,24 +79,35 @@ impl View {
     pub fn player_body(&self) -> String {
         let mut body = self.body.clone();
         if self.edge().sequence.is_none() {
-            body.insert_str(
-                "#EXTM3U\n".len(),
-                &format!("#EXT-X-MEDIA-SEQUENCE:{}\n", self.inferred_base),
-            );
+            self.number_body(&mut body);
         }
         body
     }
 
-    // A cut continues the sequence already seen by the player.
-    pub fn player_window(&self) -> Cow<'_, Window> {
+    fn number_body(&self, body: &mut String) {
+        body.insert_str(
+            "#EXTM3U\n".len(),
+            &format!("#EXT-X-MEDIA-SEQUENCE:{}\n", self.inferred_base),
+        );
+    }
+
+    // A cut uses the same numbers for window selection and playlist rewriting.
+    pub fn for_switch(&self) -> Cow<'_, Self> {
         if self.edge().sequence.is_some() {
-            return Cow::Borrowed(&self.window);
+            return Cow::Borrowed(self);
         }
-        let mut window = self.window.clone();
-        for (i, clip) in window.segments.iter_mut().enumerate() {
+        let mut view = self.clone();
+        self.number_body(&mut view.body);
+        for (i, clip) in view.window.segments.iter_mut().enumerate() {
             clip.sequence = Some(self.inferred_base + i as u64);
         }
-        Cow::Owned(window)
+        Cow::Owned(view)
+    }
+
+    pub fn edge_number(&self) -> u64 {
+        self.edge()
+            .sequence
+            .unwrap_or_else(|| self.inferred_base + (self.window.segments.len() - 1) as u64)
     }
 
     pub fn edge(&self) -> &Segment {
@@ -219,28 +230,42 @@ impl View {
         }
     }
 
+    pub fn overlap(&self, prev: &View) -> usize {
+        let old = &prev.window.segments;
+        let clips = &self.window.segments;
+        // Match the longest surviving suffix in order. An individual URL may
+        // occur more than once, including at both ends of a sliding window.
+        (1..=old.len().min(clips.len()))
+            .rev()
+            .find(|&n| {
+                old[old.len() - n..].iter().zip(&clips[..n]).all(|(a, b)| {
+                    let before = &prev.links[&a.name];
+                    let now = &self.links[&b.name];
+                    a.same_timing(b)
+                        && (before == now
+                            || (a.clock.is_some()
+                                && before.split('?').next() == now.split('?').next()))
+                })
+            })
+            .unwrap_or(0)
+    }
+
     fn stabilize_unnumbered(&mut self, prev: &View) {
         let old = &prev.window.segments;
-        let clips = &mut self.window.segments;
         // Older checkpoints can have one local name for multiple positions.
         if prev.edge().sequence.is_some() || prev.links.len() != old.len() {
             return;
         }
-        // Match the longest surviving suffix in order. An individual URL may
-        // occur more than once, including at both ends of a sliding window.
-        let count = (1..=old.len().min(clips.len()))
-            .rev()
-            .find(|&n| {
-                old[old.len() - n..]
-                    .iter()
-                    .zip(&clips[..n])
-                    .all(|(a, b)| a.same_timing(b) && prev.links[&a.name] == self.links[&b.name])
-            })
-            .unwrap_or(0);
+        let count = self.overlap(prev);
+        let clips = &mut self.window.segments;
         let overlap = &old[old.len() - count..];
         self.inferred_base = prev.inferred_base + (old.len() - count) as u64;
-        if let Some(first) = overlap.first() {
-            if first.name == clips[0].name {
+        if count != 0 {
+            if overlap
+                .iter()
+                .zip(clips.iter())
+                .all(|(a, b)| a.name == b.name)
+            {
                 return;
             }
         } else if !prev
@@ -345,6 +370,28 @@ mod tests {
     }
 
     #[test]
+    fn unnumbered_signed_links_keep_positions_across_a_partial_rotation() {
+        let page = |start, token| {
+            view(&format!(
+                "#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:{:02}Z\n\
+             #EXTINF:4,\n{start}.ts\n#EXTINF:4,\n{}.ts?sig={token}\n#EXTINF:4,\n{}.ts?sig={token}\n",
+                start * 4,
+                start + 1,
+                start + 2
+            ))
+        };
+        let old = page(0, "a");
+        let mut refreshed = page(0, "b");
+        refreshed.stabilize(&old);
+        assert_eq!(refreshed.player_body(), old.player_body());
+        assert!(refreshed.links[&old.edge().name].ends_with("sig=b"));
+        let mut slid = page(1, "c");
+        slid.stabilize(&refreshed);
+        assert_eq!(slid.inferred_base, 1);
+        assert_eq!(slid.window.segments[..2], old.window.segments[1..]);
+    }
+
+    #[test]
     fn unnumbered_loops_with_a_new_program_date_are_new_footage() {
         let dated = |second| {
             view(&format!(
@@ -359,14 +406,14 @@ mod tests {
         let mut reload = dated(12);
         reload.stabilize(&next);
         assert_eq!(next.body, reload.body);
-        let published = reload.player_window();
+        let published = reload.for_switch();
         assert_eq!(
-            *published,
+            published.window,
             timeline::parse(&reload.player_body()).unwrap().unwrap()
         );
-        assert_eq!(published.segments[0].sequence, Some(2));
+        assert_eq!(published.window.segments[0].sequence, Some(2));
         let backup = view("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:98\n#EXTINF:4,\nb.ts\n");
-        let mut cut = Switch::new(Some(&published), &backup.window, None, false).unwrap();
+        let mut cut = Switch::new(Some(&published.window), &backup.window, None, false).unwrap();
         let page = cut.rewrite(&backup.body).unwrap();
         assert_eq!(
             timeline::parse(&page).unwrap().unwrap().segments[0].sequence,

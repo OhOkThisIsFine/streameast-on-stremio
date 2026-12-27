@@ -1909,6 +1909,180 @@ fn aligned_backup_several_segments_behind_must_catch_up_before_cut() {
     assert!(e.state.lock().unwrap().view.as_ref().unwrap().links[name].ends_with("/103.ts"));
 }
 
+#[derive(Default)]
+struct Sliding {
+    a: AtomicU64,
+    b: AtomicU64,
+    numbered_primary: bool,
+    clockless: bool,
+    ended: AtomicBool,
+    fail: AtomicBool,
+}
+
+impl Loader for Sliding {
+    fn resolve(&self, backup: &provider::Backup) -> Option<provider::PlaylistUrl> {
+        Some(backup.name.clone().into())
+    }
+    fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+        if url.ends_with(".ts") {
+            let n: i64 = url
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .trim_end_matches(".ts")
+                .parse()?;
+            return Ok(packet(n * 4 * timing::HZ));
+        }
+        let main = url == PRIMARY;
+        if main && self.fail.load(Ordering::Relaxed) {
+            bail!("offline")
+        }
+        let start = if main { &self.a } else { &self.b }.load(Ordering::Relaxed);
+        let mut page = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:4\n");
+        if main && self.numbered_primary {
+            page += &format!("#EXT-X-MEDIA-SEQUENCE:{}\n", 100 + start);
+        }
+        if !self.clockless {
+            page += &format!(
+                "#EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:{:02}Z\n",
+                start * 4
+            );
+        }
+        for n in start..start + 3 {
+            page += &format!("#EXTINF:4,\nhttps://hs.embedse.com/shared/{n}.ts\n");
+        }
+        if main && self.ended.load(Ordering::Relaxed) {
+            page += "#EXT-X-ENDLIST\n";
+        }
+        Ok(page.into_bytes())
+    }
+}
+
+impl Sliding {
+    fn playing(self: &Arc<Self>) -> Arc<Engine> {
+        let e = Engine::new(vec![broadcast(PRIMARY, &[])], self.clone());
+        let page = e.playlist().unwrap();
+        e.state.lock().unwrap().probing = true;
+        e.segment(page.lines().last().unwrap()).unwrap();
+        e
+    }
+
+    fn with_backup(self: &Arc<Self>) -> Arc<Engine> {
+        let e = self.playing();
+        e.state
+            .lock()
+            .unwrap()
+            .peers
+            .push(Peer::new(broadcast(SECONDARY, &[])));
+        e
+    }
+}
+
+#[test]
+fn dated_unnumbered_backup_can_take_over_and_reload() {
+    let feeds = Arc::new(Sliding {
+        numbered_primary: true,
+        ..Sliding::default()
+    });
+    let e = feeds.with_backup();
+    feeds.fail.store(true, Ordering::Relaxed);
+    late(&e, 0.0);
+    for n in 1..=3 {
+        feeds.b.store(n, Ordering::Relaxed);
+        let page = e.playlist().unwrap();
+        let window = crate::timeline::parse(&page).unwrap().unwrap();
+        let edge = window.segments.last().unwrap();
+        assert_eq!(edge.sequence, Some(102 + n));
+        assert_eq!(
+            timing::first_video(&e.segment(&edge.name).unwrap()),
+            Some((n as i64 + 2) * 4 * timing::HZ)
+        );
+    }
+}
+
+#[test]
+fn a_verified_unnumbered_feed_continues_after_the_final_unread_clip() {
+    let feeds = Arc::new(Sliding {
+        numbered_primary: true,
+        ..Sliding::default()
+    });
+    let e = feeds.with_backup();
+    let backup = Loaded::load(feeds.as_ref(), &SECONDARY.into(), 1).unwrap();
+    {
+        let mut s = e.state.lock().unwrap();
+        let data = packet(8 * timing::HZ);
+        let proof = alignment::identify(
+            s.view.as_ref().unwrap().edge(),
+            &data,
+            backup.view.edge(),
+            &data,
+        );
+        s.peers[1].update(backup);
+        s.peers[1].evidence = Some(proof);
+    }
+    feeds.a.store(1, Ordering::Relaxed);
+    feeds.b.store(2, Ordering::Relaxed);
+    feeds.ended.store(true, Ordering::Relaxed);
+    for n in [3, 4] {
+        let page = e.playlist().unwrap();
+        assert!(!page.contains("#EXT-X-ENDLIST"));
+        let bytes = e.segment(page.lines().last().unwrap()).unwrap();
+        assert_eq!(timing::first_video(&bytes), Some(n * 4 * timing::HZ));
+    }
+    assert_eq!(e.status()["seamlessSwitches"], 1);
+}
+
+#[test]
+fn unnumbered_mirror_must_advance_past_the_ending() {
+    for start in [0, 1, 3, 4] {
+        let feeds = Arc::new(Sliding::default());
+        let e = feeds.playing();
+        e.state.lock().unwrap().peers[0].backups = broadcast(PRIMARY, &[SECONDARY]).backups.into();
+        feeds.ended.store(true, Ordering::Relaxed);
+        feeds.b.store(start, Ordering::Relaxed);
+        let page = e.playlist().unwrap();
+        assert_eq!(
+            page.contains("#EXT-X-ENDLIST"),
+            !matches!(start, 1 | 3),
+            "start={start}"
+        );
+    }
+}
+
+#[test]
+fn older_unnumbered_windows_do_not_create_new_footage() {
+    let feeds = Arc::new(Sliding::default());
+    feeds.a.store(1, Ordering::Relaxed);
+    let e = feeds.playing();
+    let old = e.playlist().unwrap();
+    feeds.a.store(0, Ordering::Relaxed);
+    assert_eq!(e.playlist().unwrap(), old);
+}
+
+#[test]
+fn unnumbered_switches_require_new_footage_before_returning() {
+    let feeds = Arc::new(Sliding {
+        clockless: true,
+        ..Sliding::default()
+    });
+    let e = feeds.with_backup();
+    let switch = |i| {
+        let old = e.state.lock().unwrap().view.clone().unwrap();
+        e.handoff(i, &old, "playlist")
+    };
+    for (turn, (i, edge)) in [(0, &feeds.b), (1, &feeds.a), (0, &feeds.b)]
+        .into_iter()
+        .enumerate()
+    {
+        if turn != 0 {
+            assert!(switch(i).is_err());
+        }
+        edge.fetch_add(1, Ordering::Relaxed);
+        let page = switch(i).unwrap();
+        e.segment(page.lines().last().unwrap()).unwrap();
+    }
+}
+
 #[test]
 fn losing_the_delivery_anchor_does_not_permit_old_dated_footage() {
     struct Dated(AtomicBool);
