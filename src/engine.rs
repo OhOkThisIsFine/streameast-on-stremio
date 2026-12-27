@@ -831,15 +831,17 @@ impl State {
         }
     }
 
-    // An already served neighbour supplies the clock on its side of a
-    // pending GET. Do not propagate a correction beyond it in either direction.
-    fn measured_neighbors(&self, origin: i64) -> (i64, i64) {
+    // Served timestamps and the time shared by two links for the same
+    // clip are fixed, even if both links have already left the playlist.
+    fn fixed_neighbors(&self, origin: i64) -> (i64, i64) {
         let (mut lower, mut upper) = (i64::MIN, i64::MAX);
-        for pts in self
-            .shifts
-            .keys()
-            .filter_map(|name| self.pending_pts.get(name))
-        {
+        for (name, pts) in &self.pending_pts {
+            let fixed = self.shifts.contains_key(name)
+                || self.relinked.contains(name)
+                || self.retired.contains_key(name) && !self.estimates.contains_key(name);
+            if !fixed {
+                continue;
+            }
             let offset = delta(*pts, origin);
             if offset < 0 {
                 lower = lower.max(offset);
@@ -848,6 +850,17 @@ impl State {
             }
         }
         (lower, upper)
+    }
+
+    // Rounding on one side cannot move a short clip onto or beyond a
+    // fixed neighbour on the other, regardless of which GET arrived first.
+    fn preserves_order(&self, expected: i64, time: i64) -> bool {
+        let offset = delta(time, expected);
+        if offset == 0 {
+            return true;
+        }
+        let (lower, upper) = self.fixed_neighbors(expected);
+        lower < offset && offset < upper
     }
 
     // The first response on either side of a slide can reveal an unmarked
@@ -874,7 +887,8 @@ impl State {
             return;
         };
         let origin = self.pending_pts.get(anchor).copied().unwrap_or(time);
-        let (lower, upper) = self.measured_neighbors(origin);
+        let (lower, upper) = self.fixed_neighbors(origin);
+        let correction = delta(time, origin);
         // A retired successor settles the replacement just like a live GET.
         // Earlier positions still need the clock from before the replacement.
         let settled = self
@@ -925,7 +939,9 @@ impl State {
             // Once a delayed clip measures the old clock more precisely,
             // count the remaining durations from it, not the older origin.
             let forward = offset >= 0 && e.shift == Some(shift);
-            if forward {
+            // A valid correction at this clip can still push a later
+            // estimate past an already fixed successor.
+            if forward && offset + correction < upper {
                 *start = (time + offset) & timing::MASK;
             }
             if new_clock || forward {
@@ -1274,13 +1290,7 @@ impl State {
         match (expected.zip(pts), estimate) {
             (Some((expected, raw)), estimate) => estimate
                 .and_then(|e| e.span.matching_shift(expected, raw, e.shift?, e.original))
-                .filter(|&shift| {
-                    // A rounded duration on one side must not move a short
-                    // clip onto or past a measured neighbour on the other.
-                    let offset = delta(raw + shift, expected);
-                    let (lower, upper) = self.measured_neighbors(expected);
-                    lower < offset && offset < upper
-                })
+                .filter(|&shift| self.preserves_order(expected, raw + shift))
                 .unwrap_or_else(|| delta(expected, raw)),
             (None, Some(e)) => e.shift.unwrap_or_default(),
             (None, None) => self.shifts.get(name).copied().unwrap_or_default(),
@@ -1391,6 +1401,7 @@ impl State {
                     self.shift,
                     alternate.map(|s| (s, distance)),
                 )
+                && self.preserves_order(expected, raw + shift)
             {
                 self.shift = shift;
             } else {

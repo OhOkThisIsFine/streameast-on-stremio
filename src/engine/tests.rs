@@ -4125,7 +4125,7 @@ fn a_late_response_on_the_previous_clock_does_not_close_the_next_estimate() {
         let expected = expected.map(|n| n * timing::HZ / 10);
         for start in 101..=104 {
             for slide in 1..=order.len() {
-                check_slide(raw, expected, "4", order, start, slide);
+                check_slide(raw, expected, ["4"; _], order, start, slide);
             }
         }
     }
@@ -4143,7 +4143,7 @@ fn an_unmarked_reset_uses_the_rounding_span_of_the_matching_clock() {
             let expected = [0, shift, raw[2] + shift, raw[3] + shift];
             for start in 101..=104 {
                 for slide in 1..=order.len() {
-                    check_slide(raw, expected, "4", order, start, slide);
+                    check_slide(raw, expected, ["4"; _], order, start, slide);
                 }
             }
         }
@@ -4159,7 +4159,7 @@ fn a_reset_cannot_change_timing_past_a_measured_neighbor() {
         let expected = [0, raw[1], raw[2], raw[2] + 4 * timing::HZ];
         for start in 101..=104 {
             for slide in 1..=4 {
-                check_slide(raw, expected, "4", [0, 2, 3, 1], start, slide);
+                check_slide(raw, expected, ["4"; _], [0, 2, 3, 1], start, slide);
             }
         }
     }
@@ -4232,6 +4232,80 @@ fn a_short_clip_cannot_start_after_its_measured_successor() {
 }
 
 #[test]
+fn a_short_clip_cannot_cross_a_fixed_replacement() {
+    for order in [[1, 2], [2, 1]] {
+        for start in 100..=103 {
+            for slide in 0..=order.len() {
+                check_short_replacement(order, start, slide);
+            }
+        }
+    }
+}
+
+fn check_short_replacement(order: [usize; 2], start: usize, slide: usize) {
+    let source = Relinked::with_times(
+        "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n#EXTINF:0.2,\n101.ts\n\
+         #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:16Z\n#EXTINF:4,\n102.ts\n"
+            .into(),
+        [0, 44, 46].map(|n| n * timing::HZ / 10),
+    );
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+    let original = engine.playlist().unwrap();
+    let old = original.lines().last().unwrap();
+    let read = |engine: &Arc<Engine>, name: &str| {
+        timing::first_video(&engine.segment(name).unwrap()).unwrap()
+    };
+    let first = original.lines().find(|s| s.ends_with(".ts")).unwrap();
+    assert_eq!(read(&engine, first), 0);
+    let publish = |source: &Relinked, engine: &Arc<Engine>, start| {
+        let mut page = format!("#EXT-X-MEDIA-SEQUENCE:{start}\n");
+        for n in start..start + 4 {
+            let duration = if n == 101 { "0.2" } else { "4" };
+            let host = if n == 102 {
+                "https://cdn.embedse.com/"
+            } else {
+                ""
+            };
+            page.push_str(&format!("#EXTINF:{duration},\n{host}{n}.ts\n"));
+        }
+        *source.0.lock().unwrap() = page;
+        engine.playlist().unwrap()
+    };
+    let page = publish(&source, &engine, 100);
+    let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+    assert_ne!(old, names[2]);
+    let check = |engine: &Arc<Engine>, i: usize| {
+        assert_eq!(
+            read(engine, names[i]),
+            [0, 40, 42][i] * timing::HZ / 10,
+            "{order:?} start={start} slide={slide} i={i}"
+        );
+    };
+    let engine = source.check_across_slide(engine, order, slide, check, |source, engine| {
+        publish(source, engine, start);
+    });
+    assert_eq!(read(&engine, old), 42 * timing::HZ / 10);
+}
+
+#[test]
+fn a_late_correction_cannot_push_a_pending_clip_past_its_successor() {
+    let raw = [0, 44, 84, 82].map(|n| n * timing::HZ / 10);
+    let expected = [0, 44, 80, 82].map(|n| n * timing::HZ / 10);
+    for start in 101..=104 {
+        for slide in 0..=4 {
+            check_slide(
+                raw,
+                expected,
+                ["4", "4", "0.2", "4"],
+                [0, 3, 1, 2],
+                start,
+                slide,
+            );
+        }
+    }
+}
+
+#[test]
 fn a_retired_startup_anchor_leaves_room_for_the_next_clock() {
     let raw = [0, 4, 40].map(|t| t * timing::HZ / 10);
     check_spacing(raw, "4", |order| {
@@ -4256,7 +4330,7 @@ fn a_startup_reset_can_be_measured_backwards() {
             let expected = [raw[0] + shift, raw[1] + shift, raw[2]];
             for start in 101..=103 {
                 for slide in 0..=order.len() {
-                    check_slide(raw, expected, "4", order, start, slide);
+                    check_slide(raw, expected, ["4"; _], order, start, slide);
                 }
             }
         }
@@ -4267,7 +4341,14 @@ fn check_spacing(raw: [i64; 3], middle: &str, expected: impl Fn([usize; 3]) -> [
     for order in THREE_GET_ORDERS {
         for start in 101..=103 {
             for slide in 0..=order.len() {
-                check_slide(raw, expected(order), middle, order, start, slide);
+                check_slide(
+                    raw,
+                    expected(order),
+                    ["4", middle, "4"],
+                    order,
+                    start,
+                    slide,
+                );
             }
         }
     }
@@ -4276,7 +4357,7 @@ fn check_spacing(raw: [i64; 3], middle: &str, expected: impl Fn([usize; 3]) -> [
 fn check_slide<const N: usize>(
     raw: [i64; N],
     expected: [i64; N],
-    middle: &str,
+    durations: [&str; N],
     order: [usize; N],
     start: usize,
     slide: usize,
@@ -4284,7 +4365,7 @@ fn check_slide<const N: usize>(
     let playlist = |first| {
         let mut page = format!("#EXT-X-MEDIA-SEQUENCE:{first}\n");
         for n in first..first + N {
-            let duration = if n == 101 { middle } else { "4" };
+            let duration = durations.get(n - 100).copied().unwrap_or("4");
             page.push_str(&format!("#EXTINF:{duration},\n{n}.ts\n"));
         }
         page
