@@ -373,9 +373,22 @@ struct Estimate {
     span: Span,
 }
 
+struct Boundary {
+    offset: i64,
+    shift: Option<i64>,
+}
+
 impl Estimate {
-    fn replace_shift(&mut self, shift: i64) {
-        self.original = self.shift.replace(shift).map(|s| (s, self.span));
+    fn between_resets(&self, shift: i64) -> bool {
+        self.shift != Some(shift) && self.original.is_some_and(|(old, _)| old != shift)
+    }
+
+    // Keep the clock and its rounding distance from the opposite end.
+    fn replace_shift(&mut self, shift: i64, opposite: Option<i64>) {
+        if !self.original.is_some_and(|(old, _)| opposite == Some(old)) {
+            self.original = self.shift.map(|s| (s, self.span));
+        }
+        self.shift = Some(shift);
     }
 
     // Positions are relative to the response that established this clock.
@@ -853,20 +866,29 @@ impl State {
 
     // Served timestamps and the time shared by two links for the same
     // clip are fixed, even if both links have already left the playlist.
-    fn fixed_neighbors(&self, anchor: &str, origin: i64) -> (i64, i64) {
-        let (mut lower, mut upper) = (i64::MIN, i64::MAX);
+    fn fixed_neighbors(&self, anchor: &str, origin: i64) -> (Boundary, Boundary) {
+        let mut lower = Boundary {
+            offset: i64::MIN,
+            shift: None,
+        };
+        let mut upper = Boundary {
+            offset: i64::MAX,
+            shift: None,
+        };
         for (name, pts) in self.timeline_positions(anchor) {
-            let fixed = self.shifts.contains_key(name)
+            let shift = self.shifts.get(name).copied();
+            let fixed = shift.is_some()
                 || self.relinked.contains(name)
                 || self.retired.contains_key(name) && !self.estimates.contains_key(name);
             if !fixed {
                 continue;
             }
             let offset = delta(pts, origin);
-            if offset < 0 {
-                lower = lower.max(offset);
-            } else {
-                upper = upper.min(offset);
+            let bound = if offset < 0 { &mut lower } else { &mut upper };
+            if offset.unsigned_abs() < bound.offset.unsigned_abs()
+                || offset == bound.offset && shift.is_some()
+            {
+                *bound = Boundary { offset, shift };
             }
         }
         (lower, upper)
@@ -903,7 +925,7 @@ impl State {
                 distance >= 0 || distance < offset
             });
         }
-        let (_, upper) = self.fixed_neighbors(anchor, expected);
+        let upper = self.fixed_neighbors(anchor, expected).1.offset;
         let (next, room) = self.pending_space(anchor, expected, upper);
         offset < next.max(room)
     }
@@ -937,6 +959,12 @@ impl State {
         };
         let origin = self.pending_pts.get(anchor).copied().unwrap_or(time);
         let (lower, upper) = self.fixed_neighbors(anchor, origin);
+        // A late response can disagree with both outer clocks. It then
+        // becomes the nearest measurement on this side of each neighbour.
+        let reset = self
+            .estimates
+            .get(anchor)
+            .is_some_and(|e| e.between_resets(shift));
         // A retired successor settles the replacement just like a live GET.
         // Earlier positions still need the clock from before the replacement.
         let settled = self
@@ -962,14 +990,18 @@ impl State {
             .fold(Span::EMPTY, Span::through);
         let mut clips = Vec::new();
         for (name, e) in &mut self.estimates {
-            if !e.waiting || e.period != period || self.retired_timeline.get(name) != timeline {
+            if e.period != period || self.retired_timeline.get(name) != timeline {
                 continue;
             }
             let Some(start) = self.pending_pts.get(name) else {
                 continue;
             };
             let offset = delta(*start, origin);
-            if offset <= lower || offset >= upper {
+            if offset <= lower.offset || offset >= upper.offset {
+                continue;
+            }
+            let middle = reset && e.between_resets(shift);
+            if !e.waiting && !middle {
                 continue;
             }
             if offset >= 0 && settled.is_some() && e.pending_replacement == settled {
@@ -977,9 +1009,9 @@ impl State {
                 e.original = None;
                 e.shift = Some(shift);
             }
-            let new_clock = e.shift != Some(shift) && e.original.is_none();
+            let new_clock = e.shift != Some(shift) && (e.original.is_none() || middle);
             if new_clock {
-                e.replace_shift(shift);
+                e.replace_shift(shift, if offset < 0 { lower.shift } else { upper.shift });
             }
             // At startup even the first live GET can be on the far side of
             // a reset. A late GET can still supply the other clock.
@@ -1303,7 +1335,7 @@ impl State {
                     .values_mut()
                     .filter(|e| e.waiting && e.pending_replacement.as_deref() == Some(name))
                 {
-                    e.replace_shift(shift);
+                    e.replace_shift(shift, None);
                 }
                 self.shifts.insert(name.into(), shift);
             }
@@ -1343,7 +1375,7 @@ impl State {
     fn record_late_timing(&mut self, name: &str, pts: Option<i64>, shift: i64) {
         if let Some(raw) = pts
             && let Some(e) = self.estimates.get(name)
-            && e.waiting
+            && (e.waiting || e.between_resets(shift))
         {
             let time = (raw + shift) & timing::MASK;
             self.complete_estimates(name, e.period, Some((time, shift)), &[]);
@@ -1355,7 +1387,7 @@ impl State {
     // rounding origin. Only move a different clock if the previous clip
     // would otherwise overtake it. Fixed timestamps never move.
     fn adjust_pending(&mut self, name: &str, origin: i64, time: i64, shift: i64) {
-        let (_, upper) = self.fixed_neighbors(name, origin);
+        let upper = self.fixed_neighbors(name, origin).1.offset;
         let timeline = self.retired_timeline.get(name);
         let period = self.estimates.get(name).map(|e| e.period);
         let mut pending = Vec::new();

@@ -4205,6 +4205,53 @@ fn a_late_response_on_the_previous_clock_does_not_close_the_next_estimate() {
 }
 
 #[test]
+fn two_unmarked_resets_keep_the_middle_clock() {
+    // Neither outer timestamp can time the two middle segments. The first
+    // of those two responses measures their encoder, in either direction.
+    for spacing in [44, 36] {
+        let raw = [0, 0, spacing, 0].map(|t| t * timing::HZ / 10);
+        for order in four_get_orders() {
+            for start in 101..=104 {
+                for slide in 0..=order.len() {
+                    let times = read_slide(raw, ["4"; 4], order, start, slide);
+                    assert_eq!(
+                        delta(times[2], times[1]),
+                        raw[2],
+                        "{order:?} start={start} slide={slide} raw={raw:?} times={times:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_middle_reset_preserves_the_opposite_clock() {
+    // Both ends arrived. The middle clock can replace only the nearer
+    // boundary of the remaining estimates, not the unplayed outer clip.
+    for (ticks, pairs) in [([0, 44, 0, 36, 0], [0, 2]), ([0, 0, 36, 0, 44], [1, 3])] {
+        let raw = ticks.map(|t| t * timing::HZ / 10);
+        for [a, b, c] in THREE_GET_ORDERS {
+            for [left, right] in [[0, 4], [4, 0]] {
+                let order = [left, right, a + 1, b + 1, c + 1];
+                for start in 101..=105 {
+                    for slide in 0..=order.len() {
+                        let times = read_slide(raw, ["4"; 5], order, start, slide);
+                        for i in pairs {
+                            assert_eq!(
+                                delta(times[i + 1], times[i]),
+                                raw[i + 1],
+                                "{order:?} start={start} slide={slide} raw={raw:?} times={times:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn an_unmarked_reset_keeps_both_measured_spans() {
     for first in [44, 36] {
         for second in [44, 36] {
