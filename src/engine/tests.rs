@@ -3713,6 +3713,7 @@ fn numbered_playlist(last_pts: i64) -> (Arc<Relinked>, Arc<Engine>, String) {
         vec![
             ("cdn.embedse.com/101.ts", timing::HZ),
             ("101.ts", last_pts),
+            ("cut-102.ts", 8 * timing::HZ - 10 * timing::HZ / 25),
             ("original-102.ts", 8 * timing::HZ),
             ("original-103.ts", 12 * timing::HZ),
             ("rounded-102.ts", 8 * timing::HZ + timing::HZ / 25),
@@ -3836,6 +3837,75 @@ fn a_late_clip_keeps_its_clock_before_a_discontinuity() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_pending_clip_can_use_the_next_correction_even_after_a_slide() {
+    let frame = timing::HZ / 25;
+    let duration = 4 * timing::HZ;
+    // Whichever response arrives first fixes the new encoder's correction.
+    // The next must preserve the measured 3.96 s spacing, even after replay.
+    for slides in 0..=2 {
+        for (order, offset) in [([2, 1, 1], frame), ([1, 2, 1], 0)] {
+            let playlist = |first| {
+                let mut page = format!("#EXT-X-MEDIA-SEQUENCE:{first}\n");
+                for i in first..first + 3 {
+                    page.push_str(&format!("#EXTINF:4,\n{i}.ts\n"));
+                }
+                page
+            };
+            let source = Arc::new(Relinked(
+                Mutex::new(playlist(100)),
+                vec![("101.ts", frame), ("102.ts", duration)],
+            ));
+            let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+            let page = engine.playlist().unwrap();
+            let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+            engine.segment(names[0]).unwrap();
+            let advance = |engine: Arc<Engine>, first| {
+                *source.0.lock().unwrap() = playlist(first);
+                engine.playlist().unwrap();
+                #[cfg(feature = "desktop")]
+                let engine =
+                    Engine::restore(&engine.checkpoint().unwrap(), source.clone()).unwrap();
+                engine
+            };
+            let mut engine = engine;
+            for (step, i) in order.into_iter().enumerate() {
+                if step < slides {
+                    engine = advance(engine, 102 + step);
+                }
+                let clip = engine.segment(names[i]).unwrap();
+                let expected = duration + offset + if i == 2 { duration - frame } else { 0 };
+                assert_eq!(
+                    timing::first_video(&clip),
+                    Some(expected),
+                    "{order:?} i={i} slides={slides}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_discontinuity_ends_the_previous_replacement_clock() {
+    let (source, engine, page) = numbered_playlist(4 * timing::HZ);
+    let first = page.lines().filter(|s| s.ends_with(".ts")).nth(1).unwrap();
+    engine.segment(first).unwrap();
+    *source.0.lock().unwrap() = "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
+        #EXTINF:4,\nhttps://cdn.embedse.com/101.ts\n#EXT-X-DISCONTINUITY\n\
+        #EXTINF:4,\ncut-102.ts\n#EXTINF:4,\noriginal-103.ts\n"
+        .into();
+    let page = engine.playlist().unwrap();
+    let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+    for (i, ticks) in [
+        (1, 4 * timing::HZ),
+        (2, 8 * timing::HZ),
+        (3, 12 * timing::HZ + 10 * timing::HZ / 25),
+    ] {
+        let clip = engine.segment(names[i]).unwrap();
+        assert_eq!(timing::first_video(&clip), Some(ticks), "{i}");
     }
 }
 
