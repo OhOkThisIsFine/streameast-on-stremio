@@ -1331,18 +1331,38 @@ impl State {
         self.record_timing(name, pts, shift);
     }
 
-    // Clock selection and clip order are independent. Move pending positions
-    // together, even if their two possible clocks are already known.
-    fn adjust_pending(&mut self, origin: i64, time: i64) {
+    // Refine the pending positions on this clock, not the next encoder's
+    // rounding origin. Only move a different clock if the previous clip
+    // would otherwise overtake it. Fixed timestamps never move.
+    fn adjust_pending(&mut self, name: &str, origin: i64, time: i64, shift: i64) {
         let (_, upper) = self.fixed_neighbors(origin);
-        let (_, room) = self.pending_space(origin, upper);
-        let correction = delta(time, origin);
-        if correction >= room {
-            return;
-        }
-        for (name, start) in &mut self.pending_pts {
+        let period = self.estimates.get(name).map(|e| e.period);
+        let mut pending = Vec::new();
+        for (key, start) in &mut self.pending_pts {
+            let Some(e) = self.estimates.get(key) else {
+                continue;
+            };
             let offset = delta(*start, origin);
-            if offset > 0 && offset < upper && self.estimates.contains_key(name) {
+            if offset > 0 && offset < upper {
+                let independent = e.original.is_some()
+                    || e.shift
+                        .is_some_and(|s| s != shift || Some(e.period) != period);
+                pending.push((offset, independent, start));
+            }
+        }
+        pending.sort_unstable_by_key(|&(offset, ..)| offset);
+        let correction = delta(time, origin);
+        let mut last = correction;
+        let mut count = 0;
+        for &(offset, independent, _) in &pending {
+            if independent && last < offset {
+                break;
+            }
+            last = offset + correction;
+            count += 1;
+        }
+        if last < upper {
+            for (offset, _, start) in pending.into_iter().take(count) {
                 *start = (time + offset) & timing::MASK;
             }
         }
@@ -1354,7 +1374,7 @@ impl State {
             if let Some(&origin) = self.pending_pts.get(name)
                 && time != origin
             {
-                self.adjust_pending(origin, time);
+                self.adjust_pending(name, origin, time, shift);
             }
             self.pending_pts.insert(name.into(), time);
         }

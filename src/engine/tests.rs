@@ -4132,6 +4132,25 @@ fn a_late_response_on_the_previous_clock_does_not_close_the_next_estimate() {
 }
 
 #[test]
+fn an_unmarked_reset_keeps_both_measured_spans() {
+    for first in [44, 36] {
+        for second in [44, 36] {
+            let raw = [0, first, 0, second].map(|t| t * timing::HZ / 10);
+            for order in [[0, 3, 1, 2], [0, 3, 2, 1], [3, 0, 1, 2], [3, 0, 2, 1]] {
+                let origin = if order[0] == 0 { 0 } else { second - 120 };
+                let expected =
+                    [0, first, 120 - second, 120].map(|t| (origin + t) * timing::HZ / 10);
+                for start in 101..=104 {
+                    for slide in 0..=order.len() {
+                        check_slide(raw, expected, ["4"; _], order, start, slide);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn an_unmarked_reset_uses_the_rounding_span_of_the_matching_clock() {
     // The new encoder restarts at 101. Its first response fixes the shift;
     // the other clips keep their measured spacing in either direction.
@@ -4603,6 +4622,38 @@ fn a_new_period_keeps_measured_spacing_across_a_slide() {
     check_discontinuity(1, [0, 0, rounded], &THREE_GET_ORDERS);
     // Both pre-cut clips are still pending when the new period arrives.
     check_discontinuity(2, [0, rounded, timing::HZ], &[[2, 0, 1], [2, 1, 0]]);
+}
+
+#[test]
+fn a_late_measurement_does_not_move_the_next_encoders_clock() {
+    // Both clocks are anchored before the two inner GETs finish. Moving
+    // the pending slot across the cut would count rounding from both sides.
+    for first in [44, 36] {
+        for second in [44, 36] {
+            // Even when the measured shifts coincide, a declared cut
+            // makes the two sets of rounded durations independent.
+            for base in [0, 120 - second] {
+                let raw = [0, first, base, base + second].map(|t| t * timing::HZ / 10);
+                check_discontinuity(
+                    2,
+                    raw,
+                    &[[0, 3, 1, 2], [0, 3, 2, 1], [3, 0, 1, 2], [3, 0, 2, 1]],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_independent_clock_does_not_block_rounding_before_the_cut() {
+    // A second pending clip before the cut needs the correction from
+    // its own encoder even though the last two use another clock.
+    for spacing in [44, 36] {
+        let raw = [0, spacing, 2 * spacing, 0, spacing].map(|t| t * timing::HZ / 10);
+        for [a, b, c] in THREE_GET_ORDERS {
+            check_discontinuity(3, raw, &[[0, 4, a + 1, b + 1, c + 1]]);
+        }
+    }
 }
 
 #[test]
