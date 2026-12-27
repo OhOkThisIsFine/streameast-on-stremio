@@ -3655,19 +3655,17 @@ fn check_handoff_order(reverse: bool) {
     }
 }
 
-struct Relinked(Mutex<String>, i64);
+// Map media URL suffixes to transport timestamps, independent of playlist changes.
+struct Relinked(Mutex<String>, Vec<(&'static str, i64)>);
 impl Loader for Relinked {
     fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
         if url.ends_with(".ts") {
-            return Ok(packet(if url.ends_with("101.ts") {
-                self.1
-            } else if url.ends_with("original-102.ts") {
-                8 * timing::HZ
-            } else if url.ends_with("continued-102.ts") {
-                self.1 + 4 * timing::HZ
-            } else {
-                0
-            }));
+            let pts = self
+                .1
+                .iter()
+                .find(|(suffix, _)| url.ends_with(suffix))
+                .map_or(0, |(_, pts)| *pts);
+            return Ok(packet(pts));
         }
         let page = self.0.lock().unwrap();
         Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n{page}").into_bytes())
@@ -3675,6 +3673,10 @@ impl Loader for Relinked {
 }
 
 fn relinked_playlist() -> (Arc<Relinked>, Arc<Engine>, String) {
+    numbered_playlist(timing::HZ)
+}
+
+fn numbered_playlist(last_pts: i64) -> (Arc<Relinked>, Arc<Engine>, String) {
     let source = Arc::new(Relinked(
         Mutex::new(
             "#EXT-X-MEDIA-SEQUENCE:99\n#EXTINF:4,\n99.ts\n\
@@ -3682,27 +3684,35 @@ fn relinked_playlist() -> (Arc<Relinked>, Arc<Engine>, String) {
              #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:12Z\n#EXTINF:4,\n101.ts\n"
                 .into(),
         ),
-        timing::HZ,
+        vec![
+            ("cdn.embedse.com/101.ts", timing::HZ),
+            ("101.ts", last_pts),
+            ("original-102.ts", 8 * timing::HZ),
+            ("original-103.ts", 12 * timing::HZ),
+            ("continued-102.ts", 5 * timing::HZ),
+            ("continued-103.ts", 9 * timing::HZ),
+        ],
     ));
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
     let page = engine.playlist().unwrap();
     (source, engine, page)
 }
 
+const THREE_GET_ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
 #[test]
 fn unchanged_clips_keep_their_measured_spacing_in_either_order() {
     // One frame beyond the rounded duration at 25 fps, not a clock reset.
     let second = 4 * timing::HZ + timing::HZ / 25;
-    let orders = [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ];
     // Advance by either one or two positions before, between or after GETs.
-    for (order, start) in orders
+    for (order, start) in THREE_GET_ORDERS
         .into_iter()
         .flat_map(|order| [(order, 101), (order, 102)])
     {
@@ -3713,7 +3723,7 @@ fn unchanged_clips_keep_their_measured_spacing_in_either_order() {
                      #EXTINF:4,\noriginal-102.ts\n"
                         .into(),
                 ),
-                second,
+                vec![("101.ts", second), ("original-102.ts", 8 * timing::HZ)],
             ));
             let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
             let page = engine.playlist().unwrap();
@@ -3747,36 +3757,70 @@ fn unchanged_clips_keep_their_measured_spacing_in_either_order() {
 
 #[test]
 fn a_replacement_can_return_to_the_original_stream_or_continue() {
-    for encoder in ["original", "continued"] {
-        for order in [[1, 2], [2, 1]] {
-            let (source, engine, page) = relinked_playlist();
-            let read = |engine: &Arc<Engine>, name: &str| {
-                timing::first_video(&engine.segment(name).unwrap()).unwrap()
-            };
-            let mut links = page.lines().filter(|s| s.ends_with(".ts"));
-            assert_eq!(read(&engine, links.nth(1).unwrap()), 0);
-            *source.0.lock().unwrap() = format!(
-                "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
-                 #EXTINF:4,\nhttps://cdn.embedse.com/101.ts\n#EXTINF:4,\n{encoder}-102.ts\n"
-            );
-            let page = engine.playlist().unwrap();
-            let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
-            let check = |engine: &Arc<Engine>, i: usize| {
-                assert_eq!(
-                    read(engine, names[i]),
-                    i as i64 * 4 * timing::HZ,
-                    "{encoder} {order:?} i={i}"
-                );
-            };
-            check(&engine, order[0]);
-            #[cfg(feature = "desktop")]
-            let engine = Engine::restore(&engine.checkpoint().unwrap(), source).unwrap();
-            check(&engine, order[1]);
-            for i in order {
-                check(&engine, i);
+    // Only clip 101 changes URL. Slide the playlist before, between or
+    // after GETs for 101..103, including a replay of an already seen 101.
+    for order in THREE_GET_ORDERS {
+        for slide in 0..=order.len() {
+            for start in 101..=104 {
+                for encoder in ["original", "continued"] {
+                    for replay in [false, true] {
+                        check_replacement(order, slide, start, encoder, replay);
+                    }
+                }
             }
         }
     }
+}
+
+fn check_replacement(order: [usize; 3], slide: usize, start: u64, encoder: &str, replay: bool) {
+    let (source, engine, page) = numbered_playlist(4 * timing::HZ);
+    let read = |engine: &Arc<Engine>, name: &str| {
+        timing::first_video(&engine.segment(name).unwrap()).unwrap()
+    };
+    let mut original = page.lines().filter(|s| s.ends_with(".ts")).skip(1);
+    assert_eq!(read(&engine, original.next().unwrap()), 0);
+    let old = original.next().unwrap();
+    if replay {
+        assert_eq!(read(&engine, old), 4 * timing::HZ);
+    }
+    let playlist = |first, last| {
+        let mut page = format!("#EXT-X-MEDIA-SEQUENCE:{first}\n");
+        let prefix = format!("{encoder}-");
+        for n in first..=last {
+            let host = match n {
+                100 => "",
+                101 => "https://cdn.embedse.com/",
+                _ => &prefix,
+            };
+            page.push_str(&format!("#EXTINF:4,\n{host}{n}.ts\n"));
+        }
+        *source.0.lock().unwrap() = page;
+        engine.playlist().unwrap()
+    };
+    let page = playlist(100, 103);
+    let names: Vec<_> = page
+        .lines()
+        .filter(|s| s.ends_with(".ts"))
+        .skip(1)
+        .collect();
+    assert_ne!(old, names[0]);
+    let check = |engine: &Arc<Engine>, i: usize| {
+        assert_eq!(
+            read(engine, names[i]),
+            (i as i64 + 1) * 4 * timing::HZ,
+            "{encoder} {order:?} slide={slide} start={start} replay={replay} i={i}"
+        );
+    };
+    for &i in &order[..slide] {
+        check(&engine, i);
+    }
+    playlist(start, start + 2);
+    #[cfg(feature = "desktop")]
+    let engine = Engine::restore(&engine.checkpoint().unwrap(), source).unwrap();
+    for &i in order[slide..].iter().chain(&order) {
+        check(&engine, i);
+    }
+    assert_eq!(read(&engine, old), 4 * timing::HZ);
 }
 
 #[test]
@@ -3789,7 +3833,7 @@ fn skipping_a_replacement_cannot_change_its_preserved_time() {
              #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:16Z\n#EXTINF:4,\n102.ts\n"
                 .into(),
         ),
-        4 * timing::HZ + timing::HZ / 25,
+        vec![("101.ts", 4 * timing::HZ + timing::HZ / 25)],
     ));
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
     let page = engine.playlist().unwrap();
@@ -3803,7 +3847,7 @@ fn skipping_a_replacement_cannot_change_its_preserved_time() {
     let page = engine.playlist().unwrap();
     let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
     assert_ne!(old, names[2]);
-    assert_eq!(read(names[1]), source.1);
+    assert_eq!(read(names[1]), 4 * timing::HZ + timing::HZ / 25);
     read(names[3]);
     assert_eq!(read(old), 8 * timing::HZ);
     assert_eq!(read(names[2]), read(old));
@@ -3817,7 +3861,7 @@ fn a_new_link_for_the_last_sequence_preserves_the_decoder_clock() {
          #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:08Z\n#EXTINF:4,\n100.ts\n"
                 .into(),
         ),
-        0,
+        vec![],
     ));
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
     let page = engine.playlist().unwrap();
@@ -3836,6 +3880,27 @@ fn a_new_link_for_the_last_sequence_preserves_the_decoder_clock() {
     assert_eq!(read(moved), 0);
     assert_eq!(read(old), 0);
     assert_eq!(read(names.next().unwrap()), 8 * timing::HZ);
+}
+
+#[test]
+fn new_clips_keep_measured_spacing_when_the_cursor_has_slid_out() {
+    let frame = timing::HZ / 25;
+    for order in [[1, 0], [0, 1]] {
+        let source = Arc::new(Relinked(
+            Mutex::new("#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n#EXTINF:4,\n101.ts\n#EXTINF:4,\n102.ts\n".into()),
+            vec![("102.ts", 8 * timing::HZ + frame), ("103.ts", 12 * timing::HZ + frame)],
+        ));
+        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+        let read = |name: &str| timing::first_video(&engine.segment(name).unwrap()).unwrap();
+        let page = engine.playlist().unwrap();
+        assert_eq!(read(page.lines().find(|s| s.ends_with(".ts")).unwrap()), 0);
+        *source.0.lock().unwrap() = "#EXT-X-MEDIA-SEQUENCE:102\n#EXTINF:4,\n102.ts\n#EXTINF:4,\n103.ts\n#EXTINF:4,\n104.ts\n".into();
+        let page = engine.playlist().unwrap();
+        let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+        for i in order {
+            assert_eq!(read(names[i]), [8, 12][i] * timing::HZ + frame);
+        }
+    }
 }
 
 #[test]

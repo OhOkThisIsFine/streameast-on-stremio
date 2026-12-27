@@ -303,13 +303,24 @@ struct State {
 #[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 struct Estimate {
     shift: i64,
+    #[cfg_attr(feature = "desktop", serde(default))]
+    original: Option<i64>,
     duration: i64,
+}
+
+// A replacement can be a single clip or the start of a new encoder run.
+// Use the same measured clock selection for live and delayed responses.
+fn closest_shift(shift: i64, original: Option<i64>, expected: i64, raw: i64) -> i64 {
+    original
+        .filter(|s| delta(expected, raw + s).abs() < delta(expected, raw + shift).abs())
+        .unwrap_or(shift)
 }
 
 impl Estimate {
     fn offset(self, expected: i64, raw: i64) -> i64 {
-        if delta(expected, raw + self.shift).abs() < self.duration {
-            self.shift
+        let shift = closest_shift(self.shift, self.original, expected, raw);
+        if delta(expected, raw + shift).abs() < self.duration {
+            shift
         } else {
             delta(expected, raw)
         }
@@ -673,6 +684,7 @@ impl State {
         self.shifts.retain(|name, _| keep(name));
         self.estimates.retain(|name, _| keep(name));
         self.before_relink = None;
+        self.relinked.clear();
     }
 
     fn estimate(&mut self, item: &Segment, shift: i64) {
@@ -681,18 +693,26 @@ impl State {
                 item.name.clone(),
                 Estimate {
                     shift,
+                    original: self.before_relink,
                     duration: duration_ticks(item),
                 },
             );
         }
     }
 
-    fn estimate_earlier(&mut self, clips: &[Segment], next: &Segment, shift: i64) {
+    fn estimate_earlier(&mut self, clips: &[Segment], next: &Segment, mut shift: i64) {
+        // Walk backwards on the measured clock, returning to the original
+        // encoder only on the far side of the replacement, not before it.
+        let mut following = next;
         for earlier in clips.iter().rev() {
-            if earlier.discontinuity != next.discontinuity {
+            if earlier.discontinuity != following.discontinuity {
                 break;
             }
+            if self.relinked.contains(&following.name) {
+                shift = self.before_relink.unwrap_or(shift);
+            }
             self.estimate(earlier, shift);
+            following = earlier;
         }
     }
 
@@ -725,6 +745,12 @@ impl State {
         }
     }
 
+    // A moved cursor is already marked used, but its replay never established
+    // a live shift. Until a successor anchors the clock, don't project the old one.
+    fn moved_cursor(&self) -> bool {
+        self.relinked.contains(&self.last) && !self.shifts.contains_key(&self.last)
+    }
+
     fn preserve_timing(&mut self, old: &View, view: &View) {
         // Time outgoing links before moving the cursor or losing an anchor.
         let clips = &old.window.segments;
@@ -738,7 +764,7 @@ impl State {
             if let Some(end) = self.remember_pts(clips, clips.len(), last) {
                 // A slide can retire several clips before their GETs finish.
                 // Keep the previous encoder clock only up to the first cut.
-                if !self.awaiting_cut {
+                if !self.awaiting_cut && !self.moved_cursor() {
                     let reference = &clips[last.unwrap_or(0)];
                     for item in &clips[last.map_or(0, |i| i + 1)..] {
                         if item.discontinuity != reference.discontinuity
@@ -817,7 +843,8 @@ impl State {
         // A speculative successor may never have been published.
         self.standby_links
             .retain(|name, _| view.links.contains_key(name) || self.retired.contains_key(name));
-        self.relinked.retain(|s| view.links.contains_key(s));
+        self.relinked
+            .retain(|s| *s == self.last || view.links.contains_key(s));
         self.used.retain(|s| view.links.contains_key(s));
         let body = view.player_body();
         self.view = Some(view);
@@ -924,25 +951,24 @@ impl State {
         // When the GET beyond a replacement wins the race, we cannot
         // assume it still uses the previous encoder's transport clock.
         let crosses_relink = exact.is_some()
+            || self.moved_cursor()
             || before[first_unseen..]
                 .iter()
                 .any(|s| self.relinked.contains(&s.name));
         if crosses_relink {
             self.before_relink.get_or_insert(self.shift);
-        } else if let Some(original) = self.before_relink.take()
-            && let Some((expected, raw)) = expected.zip(pts)
-            && delta(expected, raw + original).abs() < delta(expected, raw + self.shift).abs()
-        {
-            // The original encoder resumed. Do not carry a one-off fix into it.
-            self.shift = original;
+        } else if let Some((expected, raw)) = expected.zip(pts) {
+            self.shift = closest_shift(self.shift, self.before_relink.take(), expected, raw);
         }
-        if self.awaiting_cut || crosses_relink {
+        // If the cursor slid out, an estimated first clip still establishes
+        // continuity for the rest of this run, including newly appended clips.
+        let first = &segments[0];
+        let reference = prior.or_else(|| self.estimates.contains_key(&first.name).then_some(first));
+        if self.awaiting_cut || crosses_relink || reference.is_none() && expected.is_some() {
             self.shift = expected
                 .zip(pts)
                 .map_or(0, |(expected, raw)| delta(expected, raw));
-        } else if prior.is_none() && expected.is_some() {
-            self.shift = self.replay_shift(&item.name, expected)(pts);
-        } else if let (Some(prior), Some(expected), Some(raw)) = (prior, expected, pts) {
+        } else if let (Some(prior), Some(expected), Some(raw)) = (reference, expected, pts) {
             // Correct whole-segment errors without chasing rounding jitter.
             let error = delta(expected, raw + self.shift);
             if error.abs() >= duration_ticks(prior) || prior.discontinuity != item.discontinuity {
@@ -971,11 +997,7 @@ impl State {
         }
         // Capture the following clock while the skipped clips are still in
         // the playlist. Never borrow a correction across a cut or a new link.
-        self.estimate_earlier(
-            &before[first_unseen..],
-            item,
-            self.before_relink.unwrap_or(shift),
-        );
+        self.estimate_earlier(&before[first_unseen..], item, shift);
         self.next_pts = pts.map(|t| advance(t + shift, item));
         self.record_timing(&item.name, pts, shift);
         if let Some(last) = self.last_delivery
