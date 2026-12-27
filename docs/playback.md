@@ -24,7 +24,7 @@ If a backup check fails or its playlist goes backwards, the helper remembers the
 
 The helper can switch immediately to a verified backup. If the cached clip URL fails, the helper can reload the backup playlist for a fresh URL. It checks alternate feeds before their mirrors. If no alternate feed can take over, the helper can try another mirror of the current feed. It checks the next clip, or the first available one if the playlist has moved past the last clip played. A live mirror that falls behind can catch up on a later check.
 
-When switching mirrors, the helper keeps the previous links for matching clips until those clips expire. It can return to a previous playlist for new footage if the mirror stalls or a clip fails. A finished recording or a mirror that has fallen behind can supply a matching clip while the player stays on the live feed.
+When switching mirrors, the helper keeps the previous links for matching clips until those clips expire. It can return to a previous playlist for new footage if the mirror stalls or a clip fails. A finished recording or a mirror that has fallen behind can supply a matching clip while the player stays on the live feed. For dated clips without sequence numbers, a trailing mirror must have a single match for the path, time, duration and discontinuity count.
 
 When a playlist omits sequence numbers, repeated uses of the same video URL get separate playback times. The helper matches the overlapping clips in order and advances the player's sequence as earlier clips leave the playlist. An overlap that only runs backwards signals an older playlist. If the playlist repeats exactly and provides no dates, the helper cannot tell a new loop from a stalled feed.
 

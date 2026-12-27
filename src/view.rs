@@ -237,6 +237,39 @@ impl View {
         }
     }
 
+    fn matches_clip(&self, clip: &Segment, prev: &View, old: &Segment) -> bool {
+        let before = &prev.links[&old.name];
+        let now = &self.links[&clip.name];
+        old.same_timing(clip)
+            && (before == now
+                || (old.clock.is_some()
+                    && url::Url::parse(before)
+                        .ok()
+                        .zip(url::Url::parse(now).ok())
+                        .is_some_and(|(a, b)| a.path() == b.path())))
+    }
+
+    // A trailing playlist can prove one clip without proving a new edge.
+    // Keep the active numbering for the normal splice and player checks.
+    pub fn rescue_clip(&self, prev: &View, name: &str) -> Option<View> {
+        let old = prev.window.get(name)?;
+        old.clock?;
+        let mut matches = self
+            .window
+            .segments
+            .iter()
+            .filter(|clip| self.matches_clip(clip, prev, old));
+        let clip = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let mut rescue = prev.clone();
+        rescue
+            .links
+            .insert(name.to_owned(), self.links[&clip.name].clone());
+        Some(rescue)
+    }
+
     pub fn overlap(&self, prev: &View, skip: usize) -> usize {
         let old = &prev.window.segments;
         let clips = &self.window.segments[skip..];
@@ -245,17 +278,10 @@ impl View {
         (1..=old.len().min(clips.len()))
             .rev()
             .find(|&n| {
-                old[old.len() - n..].iter().zip(&clips[..n]).all(|(a, b)| {
-                    let before = &prev.links[&a.name];
-                    let now = &self.links[&b.name];
-                    a.same_timing(b)
-                        && (before == now
-                            || (a.clock.is_some()
-                                && url::Url::parse(before)
-                                    .ok()
-                                    .zip(url::Url::parse(now).ok())
-                                    .is_some_and(|(a, b)| a.path() == b.path())))
-                })
+                old[old.len() - n..]
+                    .iter()
+                    .zip(&clips[..n])
+                    .all(|(a, b)| self.matches_clip(b, prev, a))
             })
             .unwrap_or(0)
     }
@@ -278,16 +304,18 @@ impl View {
         if overlap == 0
             && let Some(clock) = prev.edge().clock
         {
-            // If paths or clip boundaries changed, don't replay the part
-            // of this same timeline that was already advertised.
+            // When paths or boundaries change, omit earlier periods and
+            // the advertised part of the last one. Clocks may reset at a break.
             let end = clock + prev.edge().duration;
+            let period = prev.edge().discontinuity;
             skip = clips
                 .iter()
                 .take_while(|clip| {
-                    clip.discontinuity == prev.edge().discontinuity
-                        && clip
-                            .clock
-                            .is_some_and(|t| t < end && !Segment::same_clock(t, end))
+                    clip.discontinuity < period
+                        || (clip.discontinuity == period
+                            && clip
+                                .clock
+                                .is_some_and(|t| t < end && !Segment::same_clock(t, end)))
                 })
                 .count();
         }
@@ -472,6 +500,22 @@ mod tests {
     }
 
     #[test]
+    fn dated_rescue_requires_one_matching_path_and_time() {
+        let clip = "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n#EXTINF:4,\na.ts\n";
+        let old = view(&format!("#EXTM3U\n{clip}"));
+        for incoming in [
+            clip.repeat(2),
+            clip.replace("a.ts", "b.ts"),
+            clip.replace("00Z", "01Z"),
+            clip.replace(":4,", ":3,"),
+            format!("#EXT-X-DISCONTINUITY\n{clip}"),
+        ] {
+            let trailing = view(&format!("#EXTM3U\n{incoming}"));
+            assert!(trailing.rescue_clip(&old, &old.edge().name).is_none());
+        }
+    }
+
+    #[test]
     fn changed_paths_do_not_reissue_the_dated_prefix() {
         let old = view(
             "#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n",
@@ -487,6 +531,13 @@ mod tests {
         let mut reload = view(page);
         reload.stabilize(&next);
         assert_eq!(reload.player_body(), next.player_body());
+        let mut reset = view(
+            "#EXTM3U\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n#EXTINF:4,\nd.ts\n",
+        );
+        reset.stabilize(&next);
+        assert_eq!(reset.inferred_base, 3);
+        assert_eq!(reset.edge().clock, Some(0.0));
+        assert_eq!(reset.edge().discontinuity, 1);
     }
 
     #[test]

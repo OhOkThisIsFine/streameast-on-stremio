@@ -1128,6 +1128,50 @@ fn a_trailing_mirror_can_supply_one_clip_without_rewinding_the_playlist() {
 }
 
 #[test]
+fn a_dated_trailing_mirror_can_rescue_a_clip_without_taking_over() {
+    struct Dated;
+    impl Loader for Dated {
+        fn resolve(&self, backup: &provider::Backup) -> Option<provider::PlaylistUrl> {
+            Some(backup.name.clone().into())
+        }
+        fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+            if url.ends_with(".m3u8") {
+                let mut page = String::from(
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n",
+                );
+                let (host, count) = if url == PRIMARY {
+                    ("hs", 3)
+                } else {
+                    ("cdn", 2)
+                };
+                for i in 0..count {
+                    page += &format!("#EXTINF:4,\nhttps://{host}.embedse.com/{i}.ts\n");
+                }
+                return Ok(page.into_bytes());
+            }
+            let pos = match url {
+                "https://hs.embedse.com/0.ts" => 0,
+                "https://cdn.embedse.com/1.ts" => 1,
+                "https://hs.embedse.com/2.ts" => 2,
+                _ => bail!("missing clip"),
+            };
+            Ok(packet(pos * 4 * timing::HZ))
+        }
+    }
+    let e = Engine::new(vec![broadcast(PRIMARY, &[SECONDARY])], Arc::new(Dated));
+    let page = e.playlist().unwrap();
+    let clips = page.lines().filter(|line| line.ends_with(".ts"));
+    for (i, clip) in clips.enumerate() {
+        assert_eq!(
+            timing::first_video(&e.segment(clip).unwrap()),
+            Some(i as i64 * 4 * timing::HZ)
+        );
+    }
+    assert_eq!(e.playlist().unwrap(), page);
+    assert_eq!(e.state.lock().unwrap().peers[0].url, PRIMARY);
+}
+
+#[test]
 fn consecutive_switches_keep_all_advertised_fallbacks_until_expiry() {
     let (feeds, engine) = playing_with(&[PRIMARY]);
     let third = "https://hs.embedse.com/c/list.m3u8";
@@ -2000,6 +2044,36 @@ impl Sliding {
             .push(Peer::new(broadcast(SECONDARY, &[])));
         e
     }
+}
+
+#[test]
+fn a_dated_reload_does_not_repeat_clips_before_a_discontinuity() {
+    struct Break(AtomicBool);
+    impl Loader for Break {
+        fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+            if !url.ends_with(".m3u8") {
+                return Ok(packet(0));
+            }
+            let page = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n#EXTINF:4,\na.ts\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:04Z\n#EXTINF:4,\nb.ts\n";
+            if self.0.load(Ordering::Relaxed) {
+                Ok((page.replace(",\n", ",\nx/") + "#EXTINF:4,\nx/c.ts\n").into_bytes())
+            } else {
+                Ok(page.as_bytes().to_vec())
+            }
+        }
+    }
+    let source = Arc::new(Break(AtomicBool::new(false)));
+    let e = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+    let old = e.playlist().unwrap();
+    e.segment(old.lines().last().unwrap()).unwrap();
+    source.0.store(true, Ordering::Relaxed);
+    let page = e.playlist().unwrap();
+    let window = crate::timeline::parse(&page).unwrap().unwrap();
+    assert_eq!(window.segments.len(), 1);
+    assert_eq!(window.segments[0].sequence, Some(2));
+    assert_eq!(window.segments[0].discontinuity, 1);
+    assert_eq!(window.segments[0].clock, Some(8.0));
+    assert_eq!(e.playlist().unwrap(), page);
 }
 
 #[test]

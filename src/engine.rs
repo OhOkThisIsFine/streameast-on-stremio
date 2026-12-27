@@ -1102,7 +1102,18 @@ impl Engine {
                 {
                     continue;
                 }
-                loaded.view.stabilize(old);
+                if behind
+                    && let Some(item) = missing
+                    && item.clock.is_some()
+                    && (old.edge().sequence.is_none() || loaded.view.edge().sequence.is_none())
+                {
+                    let Some(rescue) = loaded.view.rescue_clip(old, &item.name) else {
+                        continue;
+                    };
+                    loaded.view = rescue;
+                } else {
+                    loaded.view.stabilize(old);
+                }
             }
             let mut splice = s.splice.clone();
             drop(s);
