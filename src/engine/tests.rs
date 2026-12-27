@@ -2454,44 +2454,48 @@ fn a_numbered_mirror_can_refresh_a_signed_link_across_a_date_tag_change() {
 }
 
 #[test]
-fn a_dated_mirror_overlap_can_extend_across_a_later_stream_break() {
-    for (numbered_primary, first, clockless) in [
-        (false, 1, false),
-        (true, 1, false),
-        (false, 3, false),
-        (false, 3, true),
-        (false, 4, false),
-    ] {
-        let feeds = Arc::new(Sliding {
-            numbered_primary,
-            numbered_backup: !numbered_primary,
-            clockless,
-            break_at: Some(4),
-            ..Sliding::default()
-        });
-        let engine = feeds.playing();
-        engine.state.lock().unwrap().peers[0].backups =
-            broadcast(PRIMARY, &[SECONDARY]).backups.into();
-        feeds.ended.store(true, Ordering::Relaxed);
-        for start in first..=5 {
-            feeds.b.store(start, Ordering::Relaxed);
-            let page = engine.playlist().unwrap();
-            // A later period alone cannot establish the connection.
-            if clockless || first == 4 {
-                assert!(page.contains("#EXT-X-ENDLIST"));
-                break;
+fn a_mirror_can_continue_across_a_later_stream_break() {
+    for (numbered_primary, numbered_backup) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        for (first, clockless) in [(1, false), (3, false), (3, true), (4, false), (1, true)] {
+            let feeds = Arc::new(Sliding {
+                numbered_primary,
+                numbered_backup,
+                clockless,
+                break_at: Some(4),
+                ..Sliding::default()
+            });
+            let engine = feeds.playing();
+            engine.state.lock().unwrap().peers[0].backups =
+                broadcast(PRIMARY, &[SECONDARY]).backups.into();
+            feeds.ended.store(true, Ordering::Relaxed);
+            for start in first..=5 {
+                feeds.b.store(start, Ordering::Relaxed);
+                let page = engine.playlist().unwrap();
+                // A later period alone cannot establish the connection.
+                let numbered = numbered_primary && numbered_backup;
+                let shared = !numbered_primary && !numbered_backup && first == 1;
+                if first == 4 || (clockless && !numbered && !shared) {
+                    assert!(page.contains("#EXT-X-ENDLIST"));
+                    break;
+                }
+                assert!(
+                    !page.contains("#EXT-X-ENDLIST"),
+                    "first={first}, clockless={clockless}, numbered={numbered_primary}/{numbered_backup}"
+                );
+                let name = page.lines().last().unwrap();
+                assert!(
+                    engine.state.lock().unwrap().view.as_ref().unwrap().links[name]
+                        .ends_with(&format!("/{}.ts", start + 2)),
+                    "at {start}"
+                );
+                let clip = engine.segment(name).unwrap();
+                assert_eq!(
+                    timing::first_video(&clip),
+                    Some((start + 2) as i64 * 4 * timing::HZ)
+                );
             }
-            let name = page.lines().last().unwrap();
-            assert!(
-                engine.state.lock().unwrap().view.as_ref().unwrap().links[name]
-                    .ends_with(&format!("/{}.ts", start + 2)),
-                "at {start}"
-            );
-            let clip = engine.segment(name).unwrap();
-            assert_eq!(
-                timing::first_video(&clip),
-                Some((start + 2) as i64 * 4 * timing::HZ)
-            );
         }
     }
 }

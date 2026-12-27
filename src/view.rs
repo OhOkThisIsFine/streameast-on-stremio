@@ -233,27 +233,25 @@ impl View {
             return false;
         }
         let mixed = prev.edge().sequence.is_some() != self.edge().sequence.is_some();
-        let current = if let Some((before, now)) = prev.edge().clock.zip(self.edge().clock)
+        // Judge continuity where the windows meet. A later encoder break
+        // can reset the clock at the new edge.
+        let connected = overlap != 0 || adjacent(prev.edge(), &incoming[0]);
+        if (mixed || reopening) && !connected {
+            return false;
+        }
+        let current = if reopening {
+            overlap < incoming.len()
+        } else if let Some((before, now)) = prev.edge().clock.zip(self.edge().clock)
             && prev.edge().discontinuity == self.edge().discontinuity
         {
-            if mixed && overlap == 0 && !adjacent(prev.edge(), &incoming[0]) {
-                return false;
-            }
             if Segment::same_clock(before, now) {
-                !reopening && overlap == incoming.len()
+                overlap == incoming.len()
             } else {
                 now > before
             }
-        } else if mixed {
-            // A later encoder break does not undo a dated overlap or
-            // exact continuation established before the break.
-            self.edge().discontinuity > prev.edge().discontinuity
-                && (overlap != 0 || adjacent(prev.edge(), &incoming[0]))
-        } else if reopening {
-            (1..incoming.len()).contains(&overlap)
         } else {
             // An overlap only in reverse indicates a stale page.
-            overlap != 0 || prev.overlap(self, 0) == 0
+            connected || prev.overlap(self, 0) == 0
         };
         if !current || self.trim_history(placement.skip).is_none() {
             return false;
