@@ -1457,23 +1457,28 @@ impl Engine {
         if let Some(span) = s.through_cursor(name) {
             // A reset can fall between two parallel requests. Check the later
             // adjustment against the output clock without rewinding the cursor.
-            let mut offset = span
+            let offset = span
                 .iter()
                 .skip(1)
                 .take_while(|seg| seg.discontinuity == item.discontinuity)
                 .filter(|seg| s.used.contains(&seg.name))
-                .find_map(|seg| s.shifts.get(&seg.name).copied())
-                .unwrap_or_default();
+                .find_map(|seg| s.shifts.get(&seg.name).copied());
             let expected = s.pending_pts.get(name).copied().or_else(|| {
                 Some(span.iter().fold(s.next_pts?, |pts, segment| {
                     (pts - duration_ticks(segment)) & timing::MASK
                 }))
             });
-            if let (Some(expected), Some(raw)) = (expected, timing::first_video(&clip.bytes))
-                && delta(expected, raw + offset).abs() >= duration_ticks(&item)
+            // Without a shift from this continuity period, even a small
+            // clock reset needs correction. Zero is a valid measured shift.
+            let offset = if let (Some(expected), Some(raw)) =
+                (expected, timing::first_video(&clip.bytes))
+                && offset
+                    .is_none_or(|shift| delta(expected, raw + shift).abs() >= duration_ticks(&item))
             {
-                offset = delta(expected, raw);
-            }
+                delta(expected, raw)
+            } else {
+                offset.unwrap_or_default()
+            };
             let (output, shift) = shifted(&clip.bytes, offset);
             s.pending_pts.remove(name);
             s.shifts.insert(name.into(), shift);

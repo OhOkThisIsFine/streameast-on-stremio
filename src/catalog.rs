@@ -13,7 +13,7 @@ pub use desktop::{DIRECTORY, discover};
 #[cfg(feature = "desktop")]
 mod desktop {
     use super::SOCKET_TIMEOUT;
-    use crate::schedule::{Event, is_mirror, parse_directory, parse_mirror};
+    use crate::schedule::{Event, is_mirror, parse_directory, parse_listing};
     use anyhow::{Result, ensure};
     use rayon::prelude::*;
     use regex::Regex;
@@ -159,14 +159,8 @@ mod desktop {
             if !sites.permits(mirror, &origin) {
                 return None;
             }
-            let (menu, games) = parse_mirror(&html);
-            let valid = !games.is_empty()
-                || if path == "/" {
-                    !menu.is_empty()
-                } else {
-                    crate::schedule::has_schedule(&html)
-                };
-            valid.then_some(Listing {
+            let (menu, games) = parse_listing(&html, path == "/")?;
+            Some(Listing {
                 origin,
                 menu,
                 games,

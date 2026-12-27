@@ -299,6 +299,36 @@ fn out_of_order_read_across_a_clock_reset_preserves_both_timestamps() {
 }
 
 #[test]
+fn a_late_clip_between_two_breaks_uses_its_own_clock() {
+    struct Breaks;
+    impl Loader for Breaks {
+        fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+            if url == PRIMARY {
+                return Ok(b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\na.ts\n\
+                    #EXT-X-DISCONTINUITY\n#EXTINF:4,\nb.ts\n\
+                    #EXT-X-DISCONTINUITY\n#EXTINF:4,\nc.ts\n"
+                    .to_vec());
+            }
+            Ok(packet(if url.ends_with("b.ts") {
+                2 * timing::HZ
+            } else {
+                0
+            }))
+        }
+    }
+    for order in [[0, 1, 2], [0, 2, 1]] {
+        let e = Engine::new(vec![broadcast(PRIMARY, &[])], Arc::new(Breaks));
+        let page = e.playlist().unwrap();
+        let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+        for i in order.into_iter().chain([1]) {
+            let clip = e.segment(names[i]).unwrap();
+            assert_eq!(timing::first_video(&clip), Some(i as i64 * 4 * timing::HZ));
+        }
+        assert_eq!(e.state.lock().unwrap().last, names[2]);
+    }
+}
+
+#[test]
 fn late_clip_keeps_its_clock_after_a_handoff() {
     for reset in [101, 102] {
         let (feeds, engine) = playing();

@@ -111,7 +111,7 @@ fn in_mirror_card(node: ElementRef<'_>) -> bool {
         })
 }
 
-fn parse(html: &str, directory: bool) -> (Vec<String>, Vec<Event>) {
+fn parse(document: &Html, directory: bool) -> (Vec<String>, Vec<Event>) {
     static ELEMENTS: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse("a, h2, div.match-card, div.m-card").unwrap());
     static SPORT: LazyLock<Regex> =
@@ -125,7 +125,6 @@ fn parse(html: &str, directory: bool) -> (Vec<String>, Vec<Event>) {
     let mut events = Vec::new();
     let mut paths = HashSet::new();
     let mut heading = String::new();
-    let document = Html::parse_document(html);
     for element in document.select(&ELEMENTS) {
         if directory && element.value().name() == "h2" {
             heading = label(element);
@@ -158,21 +157,26 @@ fn parse(html: &str, directory: bool) -> (Vec<String>, Vec<Event>) {
 }
 
 pub fn parse_directory(html: &str) -> (Vec<String>, Vec<Event>) {
-    parse(html, true)
+    parse(&Html::parse_document(html), true)
 }
 
 pub fn parse_mirror(html: &str) -> (Vec<String>, Vec<Event>) {
-    parse(html, false)
+    parse(&Html::parse_document(html), false)
 }
 
 #[cfg(feature = "desktop")]
-pub(crate) fn has_schedule(html: &str) -> bool {
+pub(crate) fn parse_listing(html: &str, home: bool) -> Option<(Vec<String>, Vec<Event>)> {
     static SCHEDULE: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse(".se-live-matches, #se-live-matches").unwrap());
-    Html::parse_document(html)
-        .select(&SCHEDULE)
-        .next()
-        .is_some()
+    let document = Html::parse_document(html);
+    let (menu, games) = parse(&document, false);
+    let valid = !games.is_empty()
+        || if home {
+            !menu.is_empty()
+        } else {
+            document.select(&SCHEDULE).next().is_some()
+        };
+    valid.then_some((menu, games))
 }
 
 #[cfg(test)]
