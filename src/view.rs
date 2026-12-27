@@ -24,6 +24,12 @@ pub(crate) struct View {
     // Keep inferred HLS numbers out of upstream matching and alignment.
     #[cfg_attr(feature = "desktop", serde(default))]
     inferred_base: u64,
+    // A numbered mirror can take over a player timeline that started without numbers.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    upstream_base: Option<u64>,
+    // A lower bound for replay checks only. It cannot align two broadcasts.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    earliest_end: Option<f64>,
     pub held_back: f64,
 }
 
@@ -63,6 +69,8 @@ impl Loaded {
                         links,
                         window,
                         inferred_base: 0,
+                        upstream_base: None,
+                        earliest_end: None,
                         held_back: 0.0,
                     },
                     bytes,
@@ -212,6 +220,29 @@ impl View {
             }
         }
     }
+    // On the same rendition the upstream counter still identifies clips if
+    // dates disappear. Another mirror must establish its own correspondence.
+    pub fn reload(&mut self, prev: &View) -> bool {
+        let (Some(base), Some(edge)) = (prev.upstream_base, self.edge().sequence) else {
+            return self.stabilize(prev);
+        };
+        let mut upstream = prev.clone();
+        for (i, clip) in upstream.window.segments.iter_mut().enumerate() {
+            let Some(n) = base.checked_add(i as u64) else {
+                return false;
+            };
+            clip.sequence = Some(n);
+        }
+        if !self.stabilize(&upstream) {
+            return false;
+        }
+        let Some(local_edge) = prev.inferred_base.checked_add(edge - base) else {
+            return false;
+        };
+        self.use_local_numbers(local_edge - (self.window.segments.len() - 1) as u64);
+        true
+    }
+
     // Check progression and apply exactly the placement that was checked.
     // A stale numbered mirror can still supply an individual matching clip.
     pub fn stabilize(&mut self, prev: &View) -> bool {
@@ -228,14 +259,19 @@ impl View {
             return false;
         };
         let overlap = placement.overlap;
-        let incoming = &self.window.segments[placement.skip..];
-        if !advances(prev.edge(), &incoming[overlap..]) {
+        if !self.advance_clock(prev, placement.skip, overlap) {
             return false;
         }
-        let mixed = prev.edge().sequence.is_some() != self.edge().sequence.is_some();
+        let incoming = &self.window.segments[placement.skip..];
+        let mixed = prev.upstream_base.is_some()
+            || prev.edge().sequence.is_some() != self.edge().sequence.is_some();
         // Judge continuity where the windows meet. A later encoder break
         // can reset the clock at the new edge.
-        let connected = overlap != 0 || adjacent(prev.edge(), &incoming[0]);
+        let connected = if overlap == 0 {
+            adjacent(prev.edge(), &incoming[0])
+        } else {
+            !mixed || (prev.edge().clock.is_some() && incoming[overlap - 1].clock.is_some())
+        };
         if (mixed || reopening) && !connected {
             return false;
         }
@@ -260,6 +296,41 @@ impl View {
         true
     }
 
+    // A later break can hide a rollback at an earlier clip. Check the whole
+    // new tail, including clips that slide past while dates are missing.
+    fn advance_clock(&mut self, prev: &View, skip: usize, overlap: usize) -> bool {
+        let last = prev.edge();
+        let mut period = last.discontinuity;
+        let mut end = last.clock.map(|t| t + last.duration).or(prev.earliest_end);
+        let (shared, tail) = self.window.segments[skip..].split_at(overlap);
+        if let Some(clip) = shared.last()
+            && let Some(start) = clip.clock
+        {
+            let observed = start + clip.duration;
+            if end.is_some_and(|t| observed < t && !Segment::same_clock(observed, t)) {
+                return false;
+            }
+            end = Some(observed);
+        }
+        for clip in tail {
+            if clip.discontinuity < period {
+                return false;
+            }
+            if clip.discontinuity > period {
+                period = clip.discontinuity;
+                end = None;
+            }
+            if let Some(start) = clip.clock
+                && end.is_some_and(|t| start < t && !Segment::same_clock(start, t))
+            {
+                return false;
+            }
+            end = clip.clock.or(end).map(|t| t + clip.duration);
+        }
+        self.earliest_end = end;
+        true
+    }
+
     fn stabilize_numbered(&mut self, prev: &View) -> bool {
         let Some(first) = prev.window.segments[0].sequence else {
             return false;
@@ -268,7 +339,7 @@ impl View {
             .window
             .segments
             .partition_point(|s| s.sequence <= prev.edge().sequence);
-        let mut current = advances(prev.edge(), &self.window.segments[next..]);
+        let mut current = self.advance_clock(prev, 0, next);
         // Signed URLs and the position of program-date tags can both change on a slide.
         for s in &mut self.window.segments[..next] {
             let Some(sequence) = s.sequence else {
@@ -284,11 +355,18 @@ impl View {
             else {
                 return false;
             };
-            current &= s.compatible_timing(old);
-            if old.name == s.name {
+            if !s.compatible_timing(old) {
+                current = false;
                 continue;
             }
-            if !same_reload_clip(s, &self.links[&s.name], old, &prev.links[&old.name]) {
+            if old.name != s.name
+                && !same_reload_clip(s, &self.links[&s.name], old, &prev.links[&old.name])
+            {
+                continue;
+            }
+            // Losing the tag does not erase a known time for this sequence.
+            s.clock = s.clock.or(old.clock);
+            if old.name == s.name {
                 continue;
             }
             self.body = self.body.replace(&s.name, &old.name);
@@ -436,6 +514,19 @@ impl View {
         Some(())
     }
 
+    fn use_local_numbers(&mut self, base: u64) {
+        self.inferred_base = base;
+        self.upstream_base = self.window.segments[0].sequence;
+        for clip in &mut self.window.segments {
+            clip.sequence = None;
+        }
+        self.body = self
+            .body
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("#EXT-X-MEDIA-SEQUENCE:"))
+            .collect();
+    }
+
     fn stabilize_unnumbered(&mut self, prev: &View, placement: Placement) {
         let old = &prev.window.segments;
         // Older checkpoints can have one local name for multiple positions.
@@ -443,21 +534,13 @@ impl View {
             return;
         }
         let count = placement.overlap;
-        let clips = &mut self.window.segments;
         let overlap = &old[old.len() - count..];
-        self.inferred_base = placement.base;
-        // Returning to a numbered mirror must keep the player's existing
-        // numbering. Its upstream counter may have a different origin.
-        if placement.skip > 0 || clips[0].sequence.is_some() {
-            for clip in clips.iter_mut() {
-                clip.sequence = None;
-            }
-            self.body = self
-                .body
-                .split_inclusive('\n')
-                .filter(|line| !line.starts_with("#EXT-X-MEDIA-SEQUENCE:"))
-                .collect();
+        if placement.skip > 0 || self.edge().sequence.is_some() {
+            self.use_local_numbers(placement.base);
+        } else {
+            self.inferred_base = placement.base;
         }
+        let clips = &mut self.window.segments;
         if count != 0
             && overlap
                 .iter()
@@ -497,6 +580,8 @@ impl View {
             body,
             window,
             inferred_base: self.inferred_base,
+            upstream_base: None,
+            earliest_end: None,
             links: self.links.clone(),
             held_back: 0.0,
         };
@@ -518,23 +603,6 @@ impl View {
         }
         Ok(result)
     }
-}
-
-// A later break can hide a rollback at an earlier clip. Check the whole
-// new tail, including the transition out of the previous live window.
-fn advances(last: &Segment, clips: &[Segment]) -> bool {
-    std::iter::once(last)
-        .chain(clips)
-        .zip(clips)
-        .all(|(before, clip)| {
-            if before.discontinuity != clip.discontinuity {
-                return clip.discontinuity > before.discontinuity;
-            }
-            before.clock.zip(clip.clock).is_none_or(|(start, next)| {
-                let end = start + before.duration;
-                next >= end || Segment::same_clock(next, end)
-            })
-        })
 }
 
 fn same_reload_clip(clip: &Segment, url: &str, old: &Segment, before: &str) -> bool {
@@ -581,6 +649,8 @@ mod tests {
             links,
             window,
             inferred_base: 0,
+            upstream_base: None,
+            earliest_end: None,
             held_back: 0.0,
         }
     }
@@ -841,6 +911,68 @@ mod tests {
                  #EXTINF:4,\n13.ts\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:12Z\n#EXTINF:4,\n14.ts\n"
             ));
             assert!(!next.stabilize(&old));
+        }
+    }
+
+    #[test]
+    fn a_return_to_unnumbered_media_still_needs_dates() {
+        let page = |number, date| {
+            view(&format!(
+                "#EXTM3U\n{number}{date}#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n"
+            ))
+        };
+        let date = "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n";
+        let old = page("", date);
+        let mut numbered = page("#EXT-X-MEDIA-SEQUENCE:200\n", date);
+        assert!(numbered.stabilize(&old));
+        assert!(page("", date).stabilize(&numbered));
+        assert!(!page("", "").stabilize(&numbered));
+        assert!(!page("", "").reload(&numbered));
+    }
+
+    #[test]
+    fn numbered_reloads_cannot_erase_a_known_clock() {
+        let date = "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n";
+        let page = |date: &str| {
+            view(&format!(
+                "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:100\n{date}#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n#EXTINF:4,\nc.ts\n"
+            ))
+        };
+        let mut undated = page("");
+        assert!(undated.stabilize(&page(date)));
+        for (start, paths, time, valid) in [
+            (101, "bcd", "00", false),
+            (101, "bcd", "04", true),
+            (103, "def", "04", false),
+            (103, "def", "12", true),
+        ] {
+            let mut body = format!(
+                "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{start}\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:{time}Z\n"
+            );
+            for path in paths.chars() {
+                body += &format!("#EXTINF:4,\n{path}.ts\n");
+            }
+            let mut next = view(&body);
+            assert_eq!(next.stabilize(&undated), valid, "{start} {time}");
+        }
+        for n in 103..=105 {
+            let mut next = view(&format!(
+                "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{n}\n#EXTINF:4,\n{n}.ts\n"
+            ));
+            assert!(next.stabilize(&undated));
+            undated = next;
+        }
+        for (period, time, valid) in [
+            (0, "20", false),
+            (0, "24", true),
+            (0, "28", true),
+            (1, "00", true),
+        ] {
+            let mut next = view(&format!(
+                "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:106\n#EXT-X-DISCONTINUITY-SEQUENCE:{period}\n\
+                 #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:{time}Z\n#EXTINF:4,\n106.ts\n"
+            ));
+            assert_eq!(next.stabilize(&undated), valid, "{period} {time}");
         }
     }
 

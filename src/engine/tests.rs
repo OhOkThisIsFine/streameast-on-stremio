@@ -2137,6 +2137,7 @@ struct Sliding {
     numbered_backup: bool,
     clockless: bool,
     backup_clockless: Option<bool>,
+    lose_dates_at: Option<u64>,
     break_at: Option<u64>,
     signed: bool,
     expand: bool,
@@ -2192,7 +2193,10 @@ impl Loader for Sliding {
             if self.break_at == Some(n) {
                 page += "#EXT-X-DISCONTINUITY\n";
             }
-            if !clockless && (n == start || self.break_at == Some(n)) {
+            if !clockless
+                && self.lose_dates_at.is_none_or(|at| start < at)
+                && (n == start || self.break_at == Some(n))
+            {
                 page += &format!("#EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:{:02}Z\n", n * 4);
             }
             let host = if self.rotate && start == 2 && n == 2 {
@@ -2449,6 +2453,39 @@ fn a_numbered_mirror_can_refresh_a_signed_link_across_a_date_tag_change() {
         assert_eq!(timing::first_video(&clip), Some(4 * timing::HZ));
         assert!(
             engine.state.lock().unwrap().view.as_ref().unwrap().links[name].ends_with("?sig=fresh")
+        );
+    }
+}
+
+#[test]
+fn a_numbered_mirror_can_lose_dates_after_taking_over_an_unnumbered_feed() {
+    let feeds = Arc::new(Sliding {
+        numbered_backup: true,
+        lose_dates_at: Some(2),
+        break_at: Some(4),
+        ..Sliding::default()
+    });
+    let engine = feeds.playing();
+    engine.state.lock().unwrap().peers[0].backups = broadcast(PRIMARY, &[SECONDARY]).backups.into();
+    feeds.ended.store(true, Ordering::Relaxed);
+    #[cfg(feature = "desktop")]
+    let mut engine = engine;
+    for start in 1..=5 {
+        #[cfg(feature = "desktop")]
+        if start == 2 {
+            engine = Engine::restore(&engine.checkpoint().unwrap(), feeds.clone()).unwrap();
+        }
+        feeds.b.store(start, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        let window = crate::timeline::parse(&page).unwrap().unwrap();
+        assert!(window.live);
+        assert_eq!(window.segments[0].sequence, Some(start));
+        let clip = engine
+            .segment(&window.segments.last().unwrap().name)
+            .unwrap();
+        assert_eq!(
+            timing::first_video(&clip),
+            Some((start + 2) as i64 * 4 * timing::HZ)
         );
     }
 }

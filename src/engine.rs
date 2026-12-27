@@ -84,7 +84,7 @@ impl Peer {
     }
 
     fn prepare(&self, next: &mut View) -> bool {
-        self.raw.as_ref().is_none_or(|old| next.stabilize(old))
+        self.raw.as_ref().is_none_or(|old| next.reload(old))
     }
 
     fn has_mirrors(&self) -> bool {
@@ -1160,7 +1160,11 @@ impl Engine {
                 continue;
             };
             let mut s = self.state.lock().unwrap();
-            let behind = s.active == Some(i) && !s.peers[i].prepare(&mut loaded.view);
+            let behind = s.active == Some(i)
+                && s.peers[i]
+                    .raw
+                    .as_ref()
+                    .is_some_and(|old| !loaded.view.stabilize(old));
             if behind && !check {
                 s.counters.rollbacks += 1;
                 if missing.is_none() {
