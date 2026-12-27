@@ -31,7 +31,6 @@ struct Placement {
     base: u64,
     overlap: usize,
     skip: usize,
-    suffix: Option<String>,
 }
 #[derive(Clone)]
 pub(crate) struct Loaded {
@@ -211,7 +210,12 @@ impl View {
         let reopening = !prev.window.live && self.window.live;
         if let (Some(a), Some(b)) = (prev.edge().sequence, self.edge().sequence) {
             self.stabilize_numbered(prev);
-            return b > a || (b == a && !reopening);
+            if b < a || (b == a && reopening) {
+                return false;
+            }
+            let first = prev.window.segments[0].sequence;
+            let skip = self.window.segments.partition_point(|s| s.sequence < first);
+            return self.trim_history(skip).is_some();
         }
         let Some(placement) = self.placement_after(prev) else {
             return false;
@@ -239,10 +243,11 @@ impl View {
             // An overlap only in reverse indicates a stale page.
             overlap != 0 || prev.overlap(self, 0) == 0
         };
-        if current {
-            self.stabilize_unnumbered(prev, placement);
+        if !current || self.trim_history(placement.skip).is_none() {
+            return false;
         }
-        current
+        self.stabilize_unnumbered(prev, placement);
+        true
     }
 
     fn stabilize_numbered(&mut self, prev: &View) {
@@ -348,13 +353,14 @@ impl View {
         // ending only if its entire dated tail matches the existing timeline.
         if overlap == 0
             && !self.window.live
-            && clips.len() <= old.len()
             && clips
                 .iter()
-                .zip(&old[old.len() - clips.len()..])
+                .rev()
+                .zip(old.iter().rev())
                 .all(|(a, b)| a.clock.is_some() && a.same_timing(b))
         {
-            overlap = clips.len();
+            overlap = clips.len().min(old.len());
+            skip = clips.len() - overlap;
         }
         if overlap == 0
             && let Some(clock) = prev.edge().clock
@@ -379,25 +385,26 @@ impl View {
             return None;
         }
         let end = prev.edge_number().checked_add((len - overlap) as u64)?;
-        let suffix = if skip > 0 {
-            let view = self.for_switch();
-            let cut = crate::handoff::Switch::new(
-                None,
-                &view.window,
-                Some(&view.window.segments[skip]),
-                true,
-            )
-            .ok()?;
-            Some(cut.project(&view.body, &view.window).ok()?)
-        } else {
-            None
-        };
         Some(Placement {
             base: end - (len - 1) as u64,
             overlap,
             skip,
-            suffix,
         })
+    }
+
+    // The first advertised sequence cannot move backwards. Use the same
+    // cut as a handoff to carry the date and discontinuity count forward.
+    fn trim_history(&mut self, skip: usize) -> Option<()> {
+        if skip == 0 {
+            return Some(());
+        }
+        let view = self.for_switch();
+        let start = view.window.segments.get(skip)?;
+        let cut = crate::handoff::Switch::new(None, &view.window, Some(start), true).ok()?;
+        self.body = cut.project(&view.body, &view.window).ok()?;
+        self.window.segments.drain(..skip);
+        self.filter_links();
+        Some(())
     }
 
     fn stabilize_unnumbered(&mut self, prev: &View, placement: Placement) {
@@ -407,11 +414,6 @@ impl View {
             return;
         }
         let count = placement.overlap;
-        if let Some(body) = placement.suffix {
-            self.body = body;
-            self.window.segments.drain(..placement.skip);
-            self.filter_links();
-        }
         let clips = &mut self.window.segments;
         let overlap = &old[old.len() - count..];
         self.inferred_base = placement.base;
@@ -579,6 +581,43 @@ mod tests {
             let trailing = view(&format!("#EXTM3U\n{incoming}"));
             assert!(trailing.rescue_clip(&old, &old.edge().name).is_none());
         }
+    }
+
+    #[test]
+    fn an_older_or_retimed_recording_cannot_end_the_live_window() {
+        let old = view(
+            "#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:04Z\n#EXTINF:4,\nb.ts\n#EXTINF:4,\nc.ts\n",
+        );
+        for (start, duration) in [(3, 4), (4, 3)] {
+            let mut end = view(&format!(
+                "#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:0{start}Z\n#EXTINF:4,\nvod/b.ts\n#EXTINF:{duration},\nvod/c.ts\n#EXT-X-ENDLIST\n"
+            ));
+            assert!(!end.stabilize(&old));
+        }
+    }
+
+    #[test]
+    fn a_numbered_refresh_cannot_prepend_history_after_a_switch() {
+        let page = |first, last| {
+            let mut body =
+                format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{first}\n");
+            for n in first..=last {
+                body += &format!("#EXTINF:4,\n{n}.ts\n");
+            }
+            view(&body)
+        };
+        let old = page(100, 102);
+        let mut cut = Switch::new(None, &old.window, None, true).unwrap();
+        let mut next = page(99, 103);
+        assert!(next.stabilize(&old));
+        let local = cut.rewrite(&next.body).unwrap();
+        let window = timeline::parse(&local).unwrap().unwrap();
+        assert_eq!(window, next.window);
+        assert_eq!(window.segments[0].sequence, Some(100));
+        assert_eq!(next.edge().sequence, Some(103));
+        assert_eq!(next.links.len(), 4);
+        let mut stale = page(99, 102);
+        assert!(!stale.stabilize(&next));
     }
 
     #[test]

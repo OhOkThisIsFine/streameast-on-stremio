@@ -2251,28 +2251,45 @@ fn mixed_numbering_cannot_wrap_the_player_sequence() {
 
 #[test]
 fn a_dated_final_page_can_change_paths_without_adding_footage() {
-    struct Final(AtomicBool);
+    struct Final(AtomicU64);
     impl Loader for Final {
         fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
             if url != PRIMARY {
                 return Ok(packet(0));
             }
-            let (path, end) = if self.0.load(Ordering::Relaxed) {
-                ("vod/", "#EXT-X-ENDLIST\n")
+            let count = self.0.load(Ordering::Relaxed);
+            let (start, path) = if count == 0 {
+                (1, "")
             } else {
-                ("", "")
+                (3 - count, "vod/")
             };
-            Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n#EXTINF:4,\n{path}a.ts\n#EXTINF:4,\n{path}b.ts\n{end}").into_bytes())
+            let mut page = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:{:02}Z\n",
+                start * 4
+            );
+            for n in start..3 {
+                page += &format!("#EXTINF:4,\n{path}{n}.ts\n");
+            }
+            if count != 0 {
+                page += "#EXT-X-ENDLIST\n";
+            }
+            Ok(page.into_bytes())
         }
     }
-    let source = Arc::new(Final(AtomicBool::new(false)));
-    let e = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
-    let live = e.playlist().unwrap();
-    e.segment(live.lines().last().unwrap()).unwrap();
-    source.0.store(true, Ordering::Relaxed);
-    let end = e.playlist().unwrap();
-    assert_eq!(end, live + "#EXT-X-ENDLIST\n");
-    assert_eq!(e.playlist().unwrap(), end);
+    for count in 1..=3 {
+        let source = Arc::new(Final(AtomicU64::new(0)));
+        let e = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+        let live = crate::timeline::parse(&e.playlist().unwrap())
+            .unwrap()
+            .unwrap();
+        e.segment(&live.segments[1].name).unwrap();
+        source.0.store(count, Ordering::Relaxed);
+        let end = e.playlist().unwrap();
+        let window = crate::timeline::parse(&end).unwrap().unwrap();
+        assert!(!window.live, "recording with {count} clips");
+        assert_eq!(window.segments, live.segments[2 - count.min(2) as usize..]);
+        assert_eq!(e.playlist().unwrap(), end);
+    }
 }
 
 #[test]
