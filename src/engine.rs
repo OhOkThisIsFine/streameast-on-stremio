@@ -1077,7 +1077,7 @@ impl Engine {
         });
         self.state.lock().unwrap().counters.rejected += unranked as u64;
         let mirrored = |i| {
-            self.mirror(i, MirrorRequest::Playlist, |view| {
+            self.mirror(i, MirrorRequest::Playlist, |view, _| {
                 if live_only && !view.window.live {
                     return None;
                 }
@@ -1099,14 +1099,14 @@ impl Engine {
         // A replacement for a failed, stalled or ended playlist must serve media
         // at the playback position before it can displace the original URL.
         let request = ending.map_or(MirrorRequest::Playlist, MirrorRequest::Continuation);
-        let (view, _) = self.mirror(i, request, |view| {
+        let (view, _) = self.mirror(i, request, |view, upstream| {
             let s = self.state.lock().unwrap();
             // Finish an advertised tail before switching. A live slide can
             // lose the anchor or its date and still have the exact successor.
             let source = ending.or(s.view.as_ref())?;
             let last = ending.map(View::edge).or_else(|| s.last_played(source));
             let item = if let Some(last) = last {
-                if last.sequence.is_some() && view.edge().sequence.is_some() {
+                if last.sequence.is_some() && upstream.edge().sequence.is_some() {
                     let first = view
                         .window
                         .segments
@@ -1124,16 +1124,12 @@ impl Engine {
                     // A live mirror can slide past the successor. Without sequence
                     // numbers, only dates in the same period prove a forward gap.
                     let first = &view.window.segments[0];
-                    let slid = ending.is_none()
-                        && view.window.live
-                        && last.sequence.is_none()
-                        && first.sequence.is_none()
-                        && first.discontinuity == last.discontinuity
-                        && last
-                            .clock
-                            .zip(first.clock)
-                            .is_some_and(|(t, next)| next > t + last.duration);
-                    (adjacent(last, first) || slid).then_some(first)?
+                    let end = last.clock? + last.duration;
+                    let next = first.clock?;
+                    let slid = ending.is_none() && view.window.live && next > end;
+                    (first.discontinuity == last.discontinuity
+                        && (Segment::same_clock(end, next) || slid))
+                        .then_some(first)?
                 }
             } else if s.last.is_empty() && !s.awaiting_cut {
                 view.start_segment()
@@ -1154,7 +1150,7 @@ impl Engine {
         &self,
         i: usize,
         request: MirrorRequest<'_>,
-        validate: impl Fn(&View) -> Option<T>,
+        validate: impl Fn(&View, &View) -> Option<T>,
     ) -> Option<(View, T)> {
         let check = matches!(request, MirrorRequest::Check(_));
         let missing = match request {
@@ -1237,7 +1233,8 @@ impl Engine {
                 loaded.view.clone()
             };
             // Finish the requested media read before changing the active peer.
-            let Some(result) = validate(&replacement) else {
+            // Numbers assigned during a cut are not evidence of upstream adjacency.
+            let Some(result) = validate(&replacement, &loaded.view) else {
                 continue;
             };
             // If the request cannot change playback, another mirror could
@@ -1679,7 +1676,7 @@ impl Engine {
         } else {
             MirrorRequest::Check(item)
         };
-        self.mirror(i, request, |view| {
+        self.mirror(i, request, |view, _| {
             // Compare in the player's timeline. An isolated unnumbered
             // rescue still needs matching dates on both sides.
             if !view.contains_segment(item, item.sequence.is_some().then_some(original)) {

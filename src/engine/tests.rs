@@ -2569,6 +2569,31 @@ fn a_numbered_mirror_can_lose_dates_after_taking_over_an_unnumbered_feed() {
 }
 
 #[test]
+fn a_mirror_gap_after_a_cut_needs_upstream_evidence() {
+    for clockless in [false, true] {
+        let feeds = Arc::new(Sliding {
+            numbered_primary: true,
+            clockless,
+            b: 1.into(),
+            ..Sliding::default()
+        });
+        let engine = feeds.with_backup();
+        let old = engine.state.lock().unwrap().view.clone().unwrap();
+        let page = engine.handoff(0, &old, "playlist").unwrap();
+        engine.segment(page.lines().last().unwrap()).unwrap();
+        let other = "https://hs.embedse.com/c/list.m3u8";
+        engine.state.lock().unwrap().peers[1].backups =
+            broadcast(SECONDARY, &[other]).backups.into();
+        feeds.b.store(5, Ordering::Relaxed);
+        let mirror = engine.mirror_playlist(1, None);
+        assert_eq!(mirror.is_some(), !clockless, "clockless={clockless}");
+        if let Some(view) = mirror {
+            assert!(view.links[&view.window.segments[0].name].ends_with("/5.ts"));
+        }
+    }
+}
+
+#[test]
 fn a_live_unnumbered_mirror_can_slide_past_the_next_clip() {
     for (clockless, break_at, accepted) in [
         (false, None, true),

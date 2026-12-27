@@ -260,7 +260,15 @@ impl View {
         let Some(local_edge) = prev.inferred_base.checked_add(edge - base) else {
             return false;
         };
-        self.use_local_numbers(local_edge - (self.window.segments.len() - 1) as u64);
+        // Raw names can now belong to different local positions. Restore the
+        // entire overlap and name the new tail together, as on the first switch.
+        let clips = &self.window.segments;
+        let placement = Placement {
+            base: local_edge - (clips.len() - 1) as u64,
+            overlap: clips.partition_point(|s| s.sequence <= upstream.edge().sequence),
+            skip: 0,
+        };
+        self.stabilize_unnumbered(prev, placement);
         true
     }
 
@@ -383,11 +391,15 @@ impl View {
             if old.name != s.name
                 && !same_reload_clip(s, &self.links[&s.name], old, &prev.links[&old.name])
             {
+                // A rebased overlap needs proven identity before reusing all its names.
+                if prev.upstream_base.is_some() {
+                    return false;
+                }
                 continue;
             }
             // Losing the tag does not erase a known time for this sequence.
             s.clock = s.clock.or(old.clock);
-            if old.name == s.name {
+            if old.name == s.name || prev.upstream_base.is_some() {
                 continue;
             }
             self.body = self.body.replace(&s.name, &old.name);
@@ -562,7 +574,8 @@ impl View {
             self.inferred_base = placement.base;
         }
         let clips = &mut self.window.segments;
-        if count != 0
+        if self.upstream_base.is_none()
+            && count != 0
             && overlap
                 .iter()
                 .zip(clips.iter())
@@ -944,6 +957,42 @@ mod tests {
                  #EXTINF:4,\n13.ts\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:12Z\n#EXTINF:4,\n14.ts\n"
             ));
             assert!(!next.stabilize(&old));
+        }
+    }
+
+    #[test]
+    fn a_rebased_reload_cannot_overwrite_another_clips_link() {
+        let page = |base: Option<u64>, paths: &str| {
+            let mut body = "#EXTM3U\n".to_owned();
+            if let Some(n) = base {
+                body += &format!("#EXT-X-MEDIA-SEQUENCE:{n}\n");
+            }
+            body += "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n";
+            for path in paths.chars() {
+                body += &format!("#EXTINF:4,\n{path}.ts\n");
+            }
+            view(&body)
+        };
+        let old = page(Some(100), "abc");
+        let mut missing = page(None, "abc");
+        assert!(missing.reload(&old));
+        for base in [99, 98, 101, 100] {
+            let mut restored = page(Some(base), "abc");
+            assert!(restored.reload(&missing));
+            for paths in ["abc", "abcd", "abcde"] {
+                let mut next = page(Some(base), paths);
+                assert!(next.reload(&restored));
+                assert_eq!(next.links.len(), paths.len(), "base={base} paths={paths}");
+                assert_eq!(timeline::parse(&next.body).unwrap().unwrap(), next.window);
+                for (clip, path) in next.window.segments.iter().zip(paths.chars()) {
+                    assert!(next.links[&clip.name].ends_with(&format!("/{path}.ts")));
+                }
+                assert_eq!(
+                    &next.window.segments[..3],
+                    missing.window.segments.as_slice()
+                );
+                restored = next;
+            }
         }
     }
 
