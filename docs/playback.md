@@ -58,7 +58,7 @@ Windows setup keeps older launchers until uninstall because copied or pinned sho
 
 Since 2.1.0, the worker keeps the same local playback URL and transfers the feed, playlist, clocks and cached segments to a compatible replacement through private process pipes. If playback advances during transfer, it retries with fresh state. The current stream stays with its worker if the transfer fails or a rollback target cannot handle HTTP HEAD requests without advancing playback. The launcher itself updates on the next desktop start.
 
-The helper waits for active playlist and media reads to finish before expiring playback. Each successful playlist response keeps the session available for another playlist window, even if the stream has stalled. A clip that expires during a download keeps its timestamp correction for that request. New requests for the expired clip fail.
+The helper waits for active playlist and media reads to finish before expiring playback. Each successful playlist response keeps the session available for another playlist window, even if the stream has stalled. If the player and the source have different windows, the longer one sets the session lifetime. A clip that expires during a download keeps its timestamp correction for that request. New requests for the expired clip fail.
 
 Once playback and previously advertised segments expire, the helper releases the sources and any replacement playback process. On all platforms, reopening the same playlist URL then starts a fresh source lookup and playback clock.
 

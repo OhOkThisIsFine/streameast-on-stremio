@@ -20,6 +20,7 @@ type PlaylistHook = Box<dyn FnOnce() -> Result<()> + Send>;
 
 struct Feeds {
     edge: AtomicU64,
+    primary_count: AtomicU64,
     backup: AtomicU64,
     reset_at: AtomicU64,
     fail: AtomicBool,
@@ -70,7 +71,10 @@ impl Loader for Feeds {
         }
         if url.ends_with(".m3u8") {
             let (edge, count) = if primary {
-                (self.edge.load(Ordering::Relaxed), 17)
+                (
+                    self.edge.load(Ordering::Relaxed),
+                    self.primary_count.load(Ordering::Relaxed),
+                )
             } else {
                 self.backup_pages.fetch_add(1, Ordering::Relaxed);
                 let edge = self.backup.load(Ordering::Relaxed);
@@ -152,6 +156,7 @@ fn player_loader_follows_the_source_through_renditions_and_refreshes() {
 fn test_feeds() -> Arc<Feeds> {
     Arc::new(Feeds {
         edge: 100.into(),
+        primary_count: 17.into(),
         backup: 100.into(),
         reset_at: 0.into(),
         fail: false.into(),
@@ -1900,6 +1905,34 @@ fn a_preferred_standby_does_not_change_the_identity_of_a_live_mirror_clip() {
     assert_eq!(engine.status()["lastSequence"], 101);
     let clip = engine.segment(page.lines().last().unwrap()).unwrap();
     assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+}
+
+#[test]
+fn a_withheld_shorter_playlist_cannot_expire_the_returned_links() {
+    let (feeds, engine) = playing();
+    let previous = engine
+        .state
+        .lock()
+        .unwrap()
+        .view
+        .as_ref()
+        .unwrap()
+        .body
+        .clone();
+    feeds.edge.store(103, Ordering::Relaxed);
+    feeds.primary_count.store(4, Ordering::Relaxed);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    assert_eq!(page, previous);
+    let first = page.lines().find(|l| l.ends_with(".ts")).unwrap();
+    engine.state.lock().unwrap().last_access = Some(Instant::now() - interval(5.0 * DURATION));
+    assert!(!engine.expires_in().unwrap().is_zero());
+    engine.expire();
+    assert!(engine.active());
+    assert!(!engine.segment(first).unwrap().is_empty());
+    engine.state.lock().unwrap().last_access = Some(Instant::now() - interval(17.0 * DURATION));
+    engine.expire();
+    assert!(!engine.active());
 }
 
 #[test]

@@ -154,7 +154,28 @@ try {
     Remove-Item -LiteralPath "$app/manual-updates.txt"
     if ([IO.File]::ReadAllText("$app/current.txt") -cne $old) { throw 'Rejected update changed the selection.' }
 
+    # Only the unmodified Python launcher command belongs to the old installer.
+    $legacyArgs = '"' + $app + '\launcher.py" "' + $player + '"'
+    $python = Join-Path $sandbox 'pythonw.exe'
+    New-Item -ItemType File -Path $python | Out-Null
+    $customLinks = @{}
+    foreach ($place in 'StartMenu', 'Desktop', 'Taskbar') {
+        $path = Join-Path $sandbox "$place\Stremio.lnk"
+        $link = $shell.CreateShortcut($path)
+        $link.TargetPath = if ($place -eq 'Taskbar') { $player } else { $python }
+        $link.Arguments = if ($place -eq 'Desktop') { "$legacyArgs --custom" } else { $legacyArgs }
+        $link.Save()
+        if ($place -ne 'StartMenu') { $customLinks[$path] = Get-FixtureHash $path }
+    }
     Invoke-UpgradeFixture -ExpectedWorker $old
+    $migrated = $shell.CreateShortcut("$sandbox/StartMenu/Stremio.lnk")
+    if ($migrated.TargetPath -ne $launcherPath -or $migrated.Arguments -ne ('"' + $player + '"')) {
+        throw 'Automatic setup missed a standard Python launcher.'
+    }
+    foreach ($path in $customLinks.Keys) {
+        if ((Get-FixtureHash $path) -ne $customLinks[$path]) { throw "Automatic setup replaced $path." }
+        Copy-Item -LiteralPath "$sandbox/StartMenu/Stremio.lnk" -Destination $path -Force
+    }
     if ((Test-Path -LiteralPath $offer) -or (Test-Path -LiteralPath $opened) -or
         [IO.File]::ReadAllText("$app/current.txt") -cne $worker -or
         [IO.File]::ReadAllText("$app/previous.txt") -cne $old -or

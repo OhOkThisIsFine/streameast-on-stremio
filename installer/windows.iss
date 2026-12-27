@@ -307,7 +307,7 @@ end;
 
 procedure UpdateShortcut(Folder, Name: String; Restore: Boolean);
 var
-  Path, Backup, Root, Target, Args, DirectPlayer: String;
+  Path, Backup, Root, Target, Args, LegacyPrefix, DirectPlayer: String;
   Shell, Link, Original: Variant;
   Managed: Boolean;
 begin
@@ -321,6 +321,14 @@ begin
   Args := Link.Arguments;
   Managed := (CompareText(ExtractFileDir(Target), Root) = 0) and
              IsLauncher(ExtractFileName(Target));
+  if (not Managed) and (CompareText(ExtractFileName(Target), 'pythonw.exe') = 0) then begin
+    // The Python installer passed the quoted launcher before the player.
+    LegacyPrefix := '"' + Root + '\launcher.py" ';
+    if CompareText(Copy(Args, 1, Length(LegacyPrefix)), LegacyPrefix) = 0 then begin
+      Delete(Args, 1, Length(LegacyPrefix));
+      Managed := True;
+    end;
+  end;
   if Managed then begin
     // A customized command belongs to the user even when a backup exists.
     DirectPlayer := RemoveQuotes(Args);
@@ -337,8 +345,7 @@ begin
       Link.Save;
       Exit;
     end;
-  end else
-    Managed := Pos('"' + Root + '\launcher.py" ', Args) = 1;
+  end;
   if Restore then begin
     if Managed and FileExists(Backup) and FileCopy(Backup, Path, False) then DeleteFile(Backup);
     Exit;

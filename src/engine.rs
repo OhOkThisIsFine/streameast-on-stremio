@@ -373,13 +373,18 @@ impl State {
         })
     }
 
-    fn window_duration(&self) -> Option<f64> {
-        // At a cut we may expose only one shortened segment. The upstream
-        // window is still the lifetime of the active playback session.
-        self.active
-            .and_then(|i| self.peers[i].raw.as_ref())
-            .or(self.view.as_ref())
+    fn upstream_view(&self) -> Option<&View> {
+        self.active.and_then(|i| self.peers[i].raw.as_ref())
+    }
+
+    fn session_duration(&self) -> Option<f64> {
+        // A cut can shorten the published page. An unplayable successor can
+        // leave a longer page in the player's hands. Honor both lifetimes.
+        self.upstream_view()
+            .into_iter()
+            .chain(&self.view)
             .map(|v| v.window.duration())
+            .reduce(f64::max)
     }
 
     fn local_view(&mut self, raw: View) -> Result<View> {
@@ -812,9 +817,7 @@ impl State {
             follows || self.awaiting_cut && self.splice.as_ref().is_some_and(|sw| sw.seamless);
         self.awaiting_cut = false;
         let runway = if continuous { self.runway() } else { 0.0 };
-        let duration = self
-            .window_duration()
-            .unwrap_or_else(|| view.window.duration());
+        let duration = self.upstream_view().unwrap_or(view).window.duration();
         self.play_until = now.checked_add(interval((runway + item.duration).min(duration)));
         self.last_delivery = Some(now);
         self.last_access = Some(now);
@@ -909,7 +912,7 @@ impl Engine {
     pub fn expire(&self) {
         let mut s = self.state.lock().unwrap();
         s.prune();
-        if let (Some(last), Some(duration)) = (s.last_access, s.window_duration())
+        if let (Some(last), Some(duration)) = (s.last_access, s.session_duration())
             && last.elapsed().as_secs_f64() >= duration
         {
             s.last.clear();
@@ -967,7 +970,7 @@ impl Engine {
         let now = Instant::now();
         let release = s
             .last_access
-            .zip(s.window_duration())
+            .zip(s.session_duration())
             .map(|(last, duration)| interval(duration).saturating_sub(last.elapsed()));
         s.retired
             .values()
