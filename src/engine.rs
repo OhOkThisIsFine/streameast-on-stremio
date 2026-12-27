@@ -1019,10 +1019,7 @@ impl Engine {
                 } else {
                     // A dated slide can remove the anchor but retain its exact successor.
                     let first = &view.window.segments[0];
-                    (last.clock.is_some()
-                        && first.clock.is_some()
-                        && last.discontinuity == first.discontinuity)
-                        .then_some(first)?
+                    adjacent(last, first).then_some(first)?
                 };
                 next.can_follow(last).then_some(next)?
             } else if s.last.is_empty() && !s.awaiting_cut {
@@ -2018,9 +2015,18 @@ impl Engine {
 }
 
 fn adjacent(last: &Segment, next: &Segment) -> bool {
-    last.sequence
-        .and_then(|n| n.checked_add(1))
-        .is_some_and(|n| next.sequence == Some(n))
+    match (last.sequence, next.sequence) {
+        (Some(a), Some(b)) => a.checked_add(1) == Some(b),
+        // Never bridge an undated gap just because local numbering advanced.
+        (None, None) => {
+            last.discontinuity == next.discontinuity
+                && last
+                    .clock
+                    .zip(next.clock)
+                    .is_some_and(|(start, end)| Segment::same_clock(start + last.duration, end))
+        }
+        _ => false,
+    }
 }
 
 fn successor(anchor: &Segment) -> Segment {

@@ -1915,6 +1915,7 @@ struct Sliding {
     b: AtomicU64,
     numbered_primary: bool,
     clockless: bool,
+    reset: bool,
     ended: AtomicBool,
     fail: AtomicBool,
 }
@@ -1931,7 +1932,8 @@ impl Loader for Sliding {
                 .unwrap()
                 .trim_end_matches(".ts")
                 .parse()?;
-            return Ok(packet(n * 4 * timing::HZ));
+            let ticks = if self.reset && n >= 3 { n - 3 } else { n };
+            return Ok(packet(ticks * 4 * timing::HZ));
         }
         let main = url == PRIMARY;
         if main && self.fail.load(Ordering::Relaxed) {
@@ -2035,7 +2037,10 @@ fn a_verified_unnumbered_feed_continues_after_the_final_unread_clip() {
 #[test]
 fn unnumbered_mirror_must_advance_past_the_ending() {
     for start in [0, 1, 3, 4] {
-        let feeds = Arc::new(Sliding::default());
+        let feeds = Arc::new(Sliding {
+            reset: true,
+            ..Sliding::default()
+        });
         let e = feeds.playing();
         e.state.lock().unwrap().peers[0].backups = broadcast(PRIMARY, &[SECONDARY]).backups.into();
         feeds.ended.store(true, Ordering::Relaxed);
@@ -2046,6 +2051,17 @@ fn unnumbered_mirror_must_advance_past_the_ending() {
             !matches!(start, 1 | 3),
             "start={start}"
         );
+        if matches!(start, 1 | 3) {
+            let names = page.lines().filter(|line| line.ends_with(".ts"));
+            for (n, name) in (start..).zip(names).filter(|(n, _)| *n >= 3) {
+                let clip = e.segment(name).unwrap();
+                assert_eq!(
+                    timing::first_video(&clip),
+                    Some(n as i64 * 4 * timing::HZ),
+                    "start={start}, n={n}"
+                );
+            }
+        }
     }
 }
 
