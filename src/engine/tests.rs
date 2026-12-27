@@ -3924,6 +3924,33 @@ fn rounding_can_accumulate_over_skipped_clips() {
 }
 
 #[test]
+fn rounding_includes_the_half_second_boundary() {
+    let raw = [0, 35, 75].map(|n| n * timing::HZ / 10);
+    check_spacing(raw, "4", |_| raw);
+}
+
+#[test]
+fn a_late_response_on_the_previous_clock_does_not_close_the_next_estimate() {
+    // 100 and 101 are on the old clock; 102 and 103 are 3.6 seconds apart
+    // on a new clock. Whichever new timestamp arrives first fixes its shift.
+    let raw = [0, 40, 4, 40].map(|n| n * timing::HZ / 10);
+    for [a, b, c] in THREE_GET_ORDERS {
+        let order = [0, a + 1, b + 1, c + 1];
+        let expected = if order.into_iter().find(|&i| i >= 2) == Some(2) {
+            [0, 40, 80, 116]
+        } else {
+            [0, 40, 84, 120]
+        };
+        let expected = expected.map(|n| n * timing::HZ / 10);
+        for start in 101..=104 {
+            for slide in 1..=order.len() {
+                check_slide(raw, expected, "4", order, start, slide);
+            }
+        }
+    }
+}
+
+#[test]
 fn skipping_a_short_clip_does_not_hide_its_reset() {
     let raw = [0, 4 * timing::HZ, 4 * timing::HZ];
     check_spacing(raw, "0.2", |order| {
@@ -3958,17 +3985,17 @@ fn check_spacing(raw: [i64; 3], middle: &str, expected: impl Fn([usize; 3]) -> [
     }
 }
 
-fn check_slide(
-    raw: [i64; 3],
-    expected: [i64; 3],
+fn check_slide<const N: usize>(
+    raw: [i64; N],
+    expected: [i64; N],
     middle: &str,
-    order: [usize; 3],
+    order: [usize; N],
     start: usize,
     slide: usize,
 ) {
     let playlist = |first| {
         let mut page = format!("#EXT-X-MEDIA-SEQUENCE:{first}\n");
-        for n in first..first + 3 {
+        for n in first..first + N {
             let duration = if n == 101 { middle } else { "4" };
             page.push_str(&format!("#EXTINF:{duration},\n{n}.ts\n"));
         }
@@ -3976,7 +4003,10 @@ fn check_slide(
     };
     let source = Arc::new(Relinked(
         Mutex::new(playlist(100)),
-        vec![("100.ts", raw[0]), ("101.ts", raw[1]), ("102.ts", raw[2])],
+        ["100.ts", "101.ts", "102.ts", "103.ts"]
+            .into_iter()
+            .zip(raw)
+            .collect(),
     ));
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
     let page = engine.playlist().unwrap();

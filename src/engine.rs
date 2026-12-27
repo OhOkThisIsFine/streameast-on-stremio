@@ -343,7 +343,8 @@ impl Span {
         let shift = alternate
             .filter(|&s| error(s) < error(current))
             .unwrap_or(current);
-        (error(shift) < self.shortest.min(self.rounding)).then_some(shift)
+        let difference = error(shift);
+        (difference <= self.rounding && difference < self.shortest).then_some(shift)
     }
 }
 
@@ -1092,9 +1093,10 @@ impl State {
             if pts.is_some()
                 && let Some(&e) = self.estimates.get(name)
             {
-                // The startup origin is not evidence of a second clock.
-                if e.waiting && startup.is_none() {
-                    self.complete_estimates(e.period, (!e.unmeasured_relink).then_some(shift));
+                // A retired GET cannot close the pending interval. Only offer
+                // a second clock if it actually measured a different shift.
+                if e.waiting && startup.is_none() && !e.unmeasured_relink && shift != e.shift {
+                    self.complete_estimates(e.period, Some(shift));
                 }
                 self.record_timing(name, pts, shift);
             }
