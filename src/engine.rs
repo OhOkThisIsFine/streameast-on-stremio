@@ -736,6 +736,19 @@ impl State {
             .any(|s| !view.links.contains_key(&s.name))
         {
             if let Some(end) = self.remember_pts(clips, clips.len(), last) {
+                // A slide can retire several clips before their GETs finish.
+                // Keep the previous encoder clock only up to the first cut.
+                if !self.awaiting_cut {
+                    let reference = &clips[last.unwrap_or(0)];
+                    for item in &clips[last.map_or(0, |i| i + 1)..] {
+                        if item.discontinuity != reference.discontinuity
+                            || self.relinked.contains(&item.name)
+                        {
+                            break;
+                        }
+                        self.estimate(item, self.shift);
+                    }
+                }
                 if adjacent(old.edge(), first) {
                     self.pending_pts.insert(first.name.clone(), end);
                 }
@@ -908,7 +921,13 @@ impl State {
         // Parallel GETs can cross a cut or encoder reset out of order. next_pts
         // belongs to the first unseen clip, not necessarily the one that arrived.
         let pts = timing::first_video(&clip.bytes);
-        if exact.is_some() {
+        // When the GET beyond a replacement wins the race, we cannot
+        // assume it still uses the previous encoder's transport clock.
+        let crosses_relink = exact.is_some()
+            || before[first_unseen..]
+                .iter()
+                .any(|s| self.relinked.contains(&s.name));
+        if crosses_relink {
             self.before_relink.get_or_insert(self.shift);
         } else if let Some(original) = self.before_relink.take()
             && let Some((expected, raw)) = expected.zip(pts)
@@ -917,7 +936,7 @@ impl State {
             // The original encoder resumed. Do not carry a one-off fix into it.
             self.shift = original;
         }
-        if self.awaiting_cut || exact.is_some() {
+        if self.awaiting_cut || crosses_relink {
             self.shift = expected
                 .zip(pts)
                 .map_or(0, |(expected, raw)| delta(expected, raw));
