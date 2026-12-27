@@ -1101,23 +1101,35 @@ impl Engine {
             let source = ending.or(s.view.as_ref())?;
             let last = ending.map(View::edge).or_else(|| s.last_played(source));
             let item = if let Some(last) = last {
-                let next = if last.sequence.is_some() && view.edge().sequence.is_some() {
+                if last.sequence.is_some() && view.edge().sequence.is_some() {
                     let first = view
                         .window
                         .segments
                         .iter()
                         .find(|clip| clip.sequence > last.sequence)?;
-                    (ending.is_none() || adjacent(last, first)).then_some(first)?
+                    (first.can_follow(last) && (ending.is_none() || adjacent(last, first)))
+                        .then_some(first)?
                 } else if view
                     .contains_segment(last, source.links.get(&last.name).map(String::as_str))
                 {
-                    view.window.following(&last.name)?
+                    view.window
+                        .following(&last.name)
+                        .filter(|next| next.can_follow(last))?
                 } else {
-                    // A dated slide can remove the anchor but retain its exact successor.
+                    // A live mirror can slide past the successor. Without sequence
+                    // numbers, only dates in the same period prove a forward gap.
                     let first = &view.window.segments[0];
-                    adjacent(last, first).then_some(first)?
-                };
-                next.can_follow(last).then_some(next)?
+                    let slid = ending.is_none()
+                        && view.window.live
+                        && last.sequence.is_none()
+                        && first.sequence.is_none()
+                        && first.discontinuity == last.discontinuity
+                        && last
+                            .clock
+                            .zip(first.clock)
+                            .is_some_and(|(t, next)| next > t + last.duration);
+                    (adjacent(last, first) || slid).then_some(first)?
+                }
             } else if s.last.is_empty() && !s.awaiting_cut {
                 view.start_segment()
             } else {

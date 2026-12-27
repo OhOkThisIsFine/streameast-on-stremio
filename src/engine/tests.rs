@@ -87,7 +87,7 @@ impl Loader for Feeds {
                 body += &format!("#EXTINF:{DURATION},\n{n}.ts\n");
             }
             if primary && self.ended.load(Ordering::Relaxed) {
-                body += "#EXT-X-ENDLIST\n";
+                body += "#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-ENDLIST\n";
             }
             return Ok(body.into_bytes());
         }
@@ -1094,6 +1094,7 @@ fn a_sliding_mirror_does_not_skip_the_final_primary_clip() {
     assert!(!engine.playlist().unwrap().contains("#EXT-X-ENDLIST"));
     let page = engine.playlist().unwrap();
     assert!(!page.contains("#EXT-X-ENDLIST"));
+    assert!(!page.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
     assert_eq!(engine.state.lock().unwrap().peers[0].url, PRIMARY);
     let clip = engine.segment(page.lines().last().unwrap()).unwrap();
     assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
@@ -2568,6 +2569,42 @@ fn a_numbered_mirror_can_lose_dates_after_taking_over_an_unnumbered_feed() {
 }
 
 #[test]
+fn a_live_unnumbered_mirror_can_slide_past_the_next_clip() {
+    for (clockless, break_at, accepted) in [
+        (false, None, true),
+        (true, None, false),
+        (false, Some(4), false),
+    ] {
+        let feeds = Arc::new(Sliding {
+            clockless,
+            break_at,
+            b: 4.into(),
+            ..Sliding::default()
+        });
+        let engine = feeds.playing();
+        engine.state.lock().unwrap().peers[0].backups =
+            broadcast(PRIMARY, &[SECONDARY]).backups.into();
+        feeds.fail.store(true, Ordering::Relaxed);
+        let page = engine.playlist();
+        assert_eq!(
+            page.is_ok(),
+            accepted,
+            "clockless={clockless} break_at={break_at:?}"
+        );
+        if let Ok(page) = page {
+            let first = page.lines().find(|line| line.ends_with(".ts")).unwrap();
+            assert!(
+                engine.state.lock().unwrap().view.as_ref().unwrap().links[first].ends_with("/4.ts")
+            );
+            assert!(!engine.segment(first).unwrap().is_empty());
+            feeds.b.store(5, Ordering::Relaxed);
+            let next = engine.playlist().unwrap();
+            assert_ne!(next, page);
+        }
+    }
+}
+
+#[test]
 fn a_mirror_can_continue_across_a_later_stream_break() {
     for (numbered_primary, numbered_backup) in
         [(false, false), (true, false), (false, true), (true, true)]
@@ -3124,6 +3161,7 @@ fn an_ended_reload_keeps_the_final_clip_before_a_verified_continuation() {
         for n in [101, 102] {
             let page = e.playlist().unwrap();
             assert!(!page.contains("#EXT-X-ENDLIST"));
+            assert!(!page.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
             let clip = e.segment(page.lines().last().unwrap()).unwrap();
             assert_eq!(timing::first_video(&clip), Some(n * TICKS));
         }
@@ -3136,7 +3174,9 @@ fn an_ended_reload_with_no_newer_footage_remains_terminal() {
     let (feeds, e) = playing_with_verified_peer(101);
     feeds.edge.store(101, Ordering::Relaxed);
     feeds.ended.store(true, Ordering::Relaxed);
-    assert!(e.playlist().unwrap().contains("#EXT-X-ENDLIST"));
+    let page = e.playlist().unwrap();
+    assert!(page.contains("#EXT-X-ENDLIST"));
+    assert!(page.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
 }
 
 #[test]

@@ -140,7 +140,8 @@ impl View {
         let body = self
             .body
             .split_inclusive('\n')
-            .filter(|line| line.trim() != "#EXT-X-ENDLIST")
+            // A VOD playlist also tells the player it need not poll again.
+            .filter(|line| !matches!(line.trim(), "#EXT-X-ENDLIST" | "#EXT-X-PLAYLIST-TYPE:VOD"))
             .collect();
         self.rewritten(body)
     }
