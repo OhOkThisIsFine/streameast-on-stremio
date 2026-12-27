@@ -516,12 +516,39 @@ impl State {
             false
         });
     }
-    fn remember_pts(&mut self, mut pts: i64, segments: &[Segment]) -> i64 {
-        for item in segments {
+    // Resolve the clock before a delivery, or at the end of a retiring window.
+    // A prior slide can have removed the anchor but left a timed prefix.
+    fn remember_pts(
+        &mut self,
+        segments: &[Segment],
+        end: usize,
+        previous: Option<usize>,
+    ) -> Option<i64> {
+        let mut pts = self.next_pts?;
+        if previous.is_none() {
+            if let Some(&known) = self.pending_pts.get(&segments[0].name) {
+                pts = known;
+            } else if !self.awaiting_cut
+                && !self
+                    .predecessor
+                    .as_ref()
+                    .is_some_and(|p| adjacent(p, &segments[0]))
+            {
+                return None;
+            }
+        }
+        for item in &segments[previous.map_or(0, |i| i + 1)..end] {
             self.pending_pts.insert(item.name.clone(), pts);
             pts = advance(pts, item);
         }
-        pts
+        Some(pts)
+    }
+
+    fn clear_live_timing(&mut self) {
+        self.pending_pts
+            .retain(|name, _| self.retired.contains_key(name));
+        self.shifts
+            .retain(|name, _| self.retired.contains_key(name));
     }
 
     fn publish(&mut self, view: View) -> String {
@@ -530,25 +557,21 @@ impl State {
         if let Some(old) = self.view.take() {
             // Preserve the clock of outstanding URLs before a slide or
             // handoff removes the anchor needed to calculate it.
-            if !view.links.contains_key(&self.last)
-                && let Some(pts) = self.next_pts
-            {
+            if !view.links.contains_key(&self.last) {
                 let clips = &old.window.segments;
-                if let Some(last) = clips.iter().rposition(|s| s.name == self.last) {
-                    self.remember_pts(pts, &clips[last + 1..]);
-                } else if self.predecessor.is_some() || self.awaiting_cut {
-                    self.remember_pts(pts, clips);
+                let last = clips.iter().rposition(|s| s.name == self.last);
+                let first = &view.window.segments[0];
+                if let Some(end) = self.remember_pts(clips, clips.len(), last)
+                    && adjacent(old.edge(), first)
+                {
+                    self.pending_pts.insert(first.name.clone(), end);
                 }
             }
-            // The last delivery can fall just outside a sliding window.
-            // Keep its timing only when the new first clip is adjacent.
+            // Keep the last delivery's program date for replay checks across
+            // gaps. Only adjacent clips inherit its decoder clock directly.
             self.predecessor = self
                 .last_played(&old)
-                .filter(|last| {
-                    last.sequence
-                        .and_then(|n| n.checked_add(1))
-                        .is_some_and(|n| view.window.segments[0].sequence == Some(n))
-                })
+                .filter(|last| !view.links.contains_key(&last.name))
                 .cloned();
             for (name, url) in old.links {
                 if !view.links.contains_key(&name)
@@ -589,7 +612,11 @@ impl State {
         let index = segments.iter().position(|s| s.name == item.name).unwrap();
         let before = &segments[..index];
         let previous = before.iter().rposition(|s| s.name == self.last);
-        let predecessor = self.predecessor.take();
+        let expected = self.remember_pts(segments, index, previous);
+        let predecessor = self
+            .predecessor
+            .take()
+            .filter(|p| adjacent(p, &segments[0]));
         let prior = previous.map(|i| &before[i]).or(predecessor.as_ref());
         let first_unseen = previous.map_or(0, |i| i + 1);
         let follows = prior.is_some() && first_unseen == index;
@@ -599,12 +626,8 @@ impl State {
         }
         // Parallel GETs can cross a cut or encoder reset out of order. next_pts
         // belongs to the first unseen clip, not necessarily the one that arrived.
-        let expected = self
-            .next_pts
-            .filter(|_| prior.is_some() || self.awaiting_cut)
-            .map(|pts| self.remember_pts(pts, &before[first_unseen..]));
         let pts = timing::first_video(&clip.bytes);
-        if self.awaiting_cut {
+        if self.awaiting_cut || (prior.is_none() && expected.is_some()) {
             self.shift = expected
                 .zip(pts)
                 .map_or(0, |(expected, raw)| delta(expected, raw));
@@ -742,6 +765,7 @@ impl Engine {
             s.last_media = None;
             s.last_access = None;
             s.used.clear();
+            s.clear_live_timing();
             s.clear_failures();
             s.shift = 0;
             s.awaiting_cut = false;
@@ -914,25 +938,26 @@ impl Engine {
         let request = ending.map_or(MirrorRequest::Playlist, MirrorRequest::Continuation);
         let (view, _) = self.mirror(i, request, |view| {
             let s = self.state.lock().unwrap();
-            let item = if let Some(end) = ending {
-                // The original can finish its own tail. Only the first clip
-                // beyond that tail needs to be playable on the mirror.
-                let next = end.edge().sequence?.checked_add(1)?;
-                view.window
-                    .segments
-                    .iter()
-                    .find(|clip| clip.sequence == Some(next) && clip.can_follow(end.edge()))?
-            } else if s.last.is_empty() {
-                view.start_segment()
-            } else if let Some(last) = s.last_played(s.view.as_ref()?) {
-                let next = if view.window.contains_segment(last) {
-                    view.window.following(&s.last)?
+            // Finish an advertised tail before switching. A live slide can
+            // lose the anchor or its date and still have the exact successor.
+            let last = ending
+                .map(View::edge)
+                .or_else(|| s.last_played(s.view.as_ref()?));
+            let item = if let Some(last) = last {
+                let next = if last.sequence.is_some() {
+                    let first = view
+                        .window
+                        .segments
+                        .iter()
+                        .find(|clip| clip.sequence > last.sequence)?;
+                    (ending.is_none() || adjacent(last, first)).then_some(first)?
                 } else {
-                    // A slide can remove the anchor but leave its successor.
-                    let first = view.window.segments.first()?;
-                    (first.sequence? > last.sequence?).then_some(first)?
+                    (ending.is_none() && view.window.contains_segment(last)).then_some(())?;
+                    view.window.following(&last.name)?
                 };
                 next.can_follow(last).then_some(next)?
+            } else if s.last.is_empty() && !s.awaiting_cut {
+                view.start_segment()
             } else {
                 view.window.segments.first()?
             };
@@ -1026,15 +1051,23 @@ impl Engine {
             let Some(result) = validate(&replacement) else {
                 continue;
             };
+            // If the request cannot change playback, another mirror could
+            // only repeat a successful download.
+            if check {
+                return Some((replacement, result));
+            }
             selected = Some((backup, url, loaded, splice, replacement, result, current));
             if current {
                 break;
             }
+            if missing.is_some() {
+                let s = self.state.lock().unwrap();
+                if obsolete(&s) || s.peers[i].ended() {
+                    break;
+                }
+            }
         }
         let (backup, url, loaded, splice, replacement, result, current) = selected?;
-        if check {
-            return Some((replacement, result));
-        }
         let mut s = self.state.lock().unwrap();
         let stale = obsolete(&s);
         if stale || (missing.is_some() && (!current || s.peers[i].ended())) {
@@ -1615,8 +1648,14 @@ impl Engine {
         // An end marker is valid unless another feed can continue exactly
         // where playback stopped. Never make an emergency cut past it.
         let ending = cause == "ended";
-        let next_clip = |last: Option<&Segment>| {
-            successor(last.filter(|_| !ending).unwrap_or_else(|| old.edge()))
+        let next_clip = |last: Option<&Segment>, awaiting_cut: bool| {
+            if awaiting_cut && !ending {
+                // A second failure before the first GET must not replay an
+                // earlier broadcast behind a fresh local timestamp.
+                old.window.segments[0].clone()
+            } else {
+                successor(last.filter(|_| !ending).unwrap_or_else(|| old.edge()))
+            }
         };
         let mut order: Vec<usize>;
         let mut ready = HashMap::new();
@@ -1645,7 +1684,7 @@ impl Engine {
             });
             // A known exact successor can go straight to validation even when
             // an unrelated playlist would have answered the network race first.
-            let after = next_clip(s.last_played(old));
+            let after = next_clip(s.last_played(old), s.awaiting_cut);
             for &idx in &order {
                 let peer = &s.peers[idx];
                 if let (Some(view), Some(proof), Some(checked)) =
@@ -1660,12 +1699,9 @@ impl Engine {
                 }
             }
         }
-        let probe: Vec<_> = order
-            .iter()
-            .copied()
-            .filter(|i| !ready.contains_key(i))
-            .collect();
-        let rx = self.race(&probe);
+        let (mut cached, probe): (Vec<_>, Vec<_>) =
+            order.iter().copied().partition(|i| ready.contains_key(i));
+        let mut rx = self.race(&probe);
         // Only resolve standby mirrors once the ordinary candidates have
         // failed. They must pass the same cut and media checks as a primary.
         let mut mirrors = order.iter().flat_map(|&i| {
@@ -1677,6 +1713,12 @@ impl Engine {
             if ready.is_empty() {
                 if let Ok((i, result)) = rx.recv() {
                     ready.insert(i, Some(result));
+                } else if !cached.is_empty() {
+                    // A cached successor can have an expired media URL. Give
+                    // each skipped playlist its normal lookup before mirrors.
+                    rx = self.race(&cached);
+                    cached.clear();
+                    continue;
                 } else {
                     let Some((i, option)) = mirrors.next() else {
                         break;
@@ -1693,7 +1735,7 @@ impl Engine {
                 let Some(result) = ready.remove(&j) else {
                     continue;
                 };
-                let (fresh, proof, last, next_pts, shift, floor, cursor) = {
+                let (fresh, proof, last, awaiting_cut, next_pts, shift, floor, cursor) = {
                     let mut s = self.state.lock().unwrap();
                     if let Some(result) = result {
                         let Ok(loaded) = result else {
@@ -1735,13 +1777,14 @@ impl Engine {
                         fresh.clone(),
                         p.evidence.clone(),
                         last,
+                        s.awaiting_cut,
                         s.next_pts,
                         s.shift,
                         s.peers[j].departed,
                         s.cursor(),
                     )
                 };
-                let after = next_clip(last.as_ref());
+                let after = next_clip(last.as_ref(), awaiting_cut);
                 let mut start = proof
                     .as_ref()
                     .and_then(|e| e.locate_in(&old.window.segments, &after, &fresh.window, false));
@@ -1765,12 +1808,10 @@ impl Engine {
                         .as_ref()?
                         .locate_in(&old.window.segments, &after, &fresh.window, true)
                 });
-                if start.is_none()
-                    && let Some(last) = &last
-                {
+                if start.is_none() && (last.is_some() || awaiting_cut) {
                     // The next unseen action starts at the end of the last delivery.
                     // Count withheld clips as well as the visible tail.
-                    let unseen = old.unseen_after(&last.name);
+                    let unseen = old.unseen_after(last.as_ref().map_or("", |s| &s.name));
                     start = cut_position(&after, proof.as_ref(), &fresh.window, unseen);
                     if start.is_none() {
                         // Passing None to Switch::new would start from an older
@@ -1891,6 +1932,7 @@ impl Engine {
                 self.buffer
                     .retain(&[&local.links[&local.window.segments[0].name]]);
                 let body = s.publish(local);
+                s.clear_live_timing();
                 s.last.clear();
                 s.predecessor = None;
                 s.awaiting_cut = s.last_delivery.is_some();
@@ -1899,6 +1941,12 @@ impl Engine {
         }
         bail!("no advancing source")
     }
+}
+
+fn adjacent(last: &Segment, next: &Segment) -> bool {
+    last.sequence
+        .and_then(|n| n.checked_add(1))
+        .is_some_and(|n| next.sequence == Some(n))
 }
 
 fn successor(anchor: &Segment) -> Segment {

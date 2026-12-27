@@ -8,7 +8,7 @@ On desktop, opening a live card starts a background lookup. Each desktop player 
 
 On all devices, a successful schedule refresh clears idle lookup results. Reopening a saved link for a listed game then uses the latest mirrors. Active games, previously advertised segments that have yet to expire and lookups in progress keep their players.
 
-**Watch Live** points to the local helper. Playback waits for a playable feed. Later results become backups. If none work, reopen the game after the feed goes live.
+**Watch Live** points to the local helper. Playback waits for a playable feed. Later results become backups. During discovery or when several broadcasts are listed, the helper looks for a live playlist. If discovery finds just one broadcast, a finished playlist can play when its live mirrors are unavailable. If none work, reopen the game after the feed goes live.
 
 The helper groups matching paths, numbers and labels, removes duplicate playlists and tries other mirrors for the same server. It uses the first rendition of a master playlist. After a [Windows build](development.md#windows-build), run `target\windows-payload\streameast.exe` with Node.js 26 on PATH. Use `--mirror URL` to prefer a listed mirror or `--port PORT` to change the local port. Install the address it prints.
 
@@ -18,7 +18,7 @@ The helper ranks feeds by playable buffer and response time. It checks the first
 
 An aligned backup can replace a stalled segment. A failed segment stops triggering a switch once the player receives it or advances past it. When returning to an earlier feed, the helper can use clips that were advertised but never delivered.
 
-If the main addresses of the alternate feeds fail, the helper checks their mirrors before giving up on a switch. If no alternate feed can take over, the helper can try another mirror of the current feed. It checks the next clip, or the first available one if the playlist has moved past the last clip played. A live mirror that falls behind can catch up on a later check.
+The helper can switch immediately to a verified backup. If the cached clip URL fails, the helper can reload the backup playlist for a fresh URL. It checks alternate feeds before their mirrors. If no alternate feed can take over, the helper can try another mirror of the current feed. It checks the next clip, or the first available one if the playlist has moved past the last clip played. A live mirror that falls behind can catch up on a later check.
 
 When switching mirrors, the helper keeps the previous links for matching clips until those clips expire. It can return to a previous playlist for new footage if the mirror stalls or a clip fails. A finished recording or a mirror that has fallen behind can supply a matching clip while the player stays on the live feed.
 
@@ -44,8 +44,8 @@ The Windows installer stages a separate worker and private Node runtime for each
 
 Since 2.1.0, the worker keeps the same local playback URL and transfers the feed, playlist, clocks and cached segments to a compatible replacement through private process pipes. If playback advances during transfer, it retries with fresh state. The current stream stays with its worker if the transfer fails or a rollback target cannot handle HTTP HEAD requests without advancing playback. The launcher itself updates on the next desktop start.
 
-Once the game and its previously advertised segments expire, the helper releases the replacement playback process. Reopening the same playlist URL starts a fresh source lookup.
+The helper waits for active playlist and media reads to finish before expiring playback. A new session starts with a fresh playback clock. Once the game and its previously advertised segments expire, the helper releases the replacement playback process. Reopening the same playlist URL starts a fresh source lookup.
 
 In diagnostics, `playback[].engineVersion` identifies the code serving the game. The top-level version belongs to the catalog worker. `updating` indicates a transfer in progress. `liveUpdates` and `rejectedUpdates` count accepted and rejected transfers.
 
-Setup updates compatible Stremio shortcuts in your Start menu, on the desktop and on the taskbar. If Stremio replaces them, rerun setup or open **StreamEast for Stremio** from the Start menu. Launching the original executable directly skips the helper.
+Setup updates compatible Stremio shortcuts in your Start menu, on the desktop and on the taskbar. A custom executable that shares only the launcher name prefix keeps its shortcut during repair and uninstall. If Stremio replaces the managed shortcuts, rerun setup or open **StreamEast for Stremio** from the Start menu. Launching the original executable directly skips the helper.

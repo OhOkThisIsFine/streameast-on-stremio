@@ -173,6 +173,16 @@ try {
     }
     Write-Output 'Failed staging and replacement preserved the working fallback.'
 
+    # A replacement can share the launcher's directory, prefix and length without a digest.
+    $desktop = Join-Path $sandbox 'Desktop\Stremio.lnk'
+    $custom = Join-Path $app ('streameast-launcher-' + ('z' * 64) + '.exe')
+    New-Item -ItemType File -Path $custom | Out-Null
+    $link = $shell.CreateShortcut($desktop)
+    $link.TargetPath = $custom
+    $link.Arguments = ''
+    $link.Save()
+    $originals.Desktop = Get-FixtureHash $desktop
+
     # A new unquoted registration supersedes the deleted default installation.
     $moved = Join-Path $sandbox 'Moved\stremio-shell-ng.exe'
     New-Item -ItemType Directory -Path "$sandbox/Moved" | Out-Null
@@ -184,13 +194,7 @@ try {
         throw 'Setup did not follow the moved player.'
     }
 
-    # Uninstall must respect a shortcut that the user has since replaced.
-    $desktop = Join-Path $sandbox 'Desktop\Stremio.lnk'
-    $link = $shell.CreateShortcut($desktop)
-    $link.TargetPath = Join-Path $sandbox 'another-app.exe'
-    $link.Arguments = ''
-    $link.Save()
-    $originals.Desktop = Get-FixtureHash $desktop
+    if ((Get-FixtureHash $desktop) -ne $originals.Desktop) { throw 'Repair replaced a user shortcut.' }
     [IO.File]::WriteAllText("$app/update.exe", 'interrupted')
     Invoke-FixtureSetup (Join-Path $app 'unins000.exe')
     if ((Test-Path -LiteralPath "$app/update.exe") -or (Test-Path -LiteralPath "$release/version.txt")) {

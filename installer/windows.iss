@@ -1,4 +1,5 @@
-#define Launcher "streameast-launcher-" + LauncherHash + ".exe"
+#define LauncherPrefix "streameast-launcher-"
+#define Launcher LauncherPrefix + LauncherHash + ".exe"
 #define ReleaseDir "releases\" + WorkerHash
 
 [Setup]
@@ -167,7 +168,7 @@ begin
   if not Result then DeleteFile(Staged);
 end;
 
-function InstalledWorker(Key: String): Boolean;
+function IsDigest(Key: String): Boolean;
 var
   I: Integer;
 begin
@@ -175,7 +176,20 @@ begin
   if Length(Key) <> 64 then Exit;
   for I := 1 to Length(Key) do
     if Pos(Key[I], '0123456789abcdef') = 0 then Exit;
-  Result := not NeedsFile('releases\' + Key + '\streameast.exe', Key);
+  Result := True;
+end;
+
+function InstalledWorker(Key: String): Boolean;
+begin
+  Result := IsDigest(Key) and not NeedsFile('releases\' + Key + '\streameast.exe', Key);
+end;
+
+function IsLauncher(Name: String): Boolean;
+var
+  Key: String;
+begin
+  Key := Copy(Lowercase(Name), Length('{#LauncherPrefix}') + 1, 64);
+  Result := IsDigest(Key) and (CompareText(Name, '{#LauncherPrefix}' + Key + '.exe') = 0);
 end;
 
 // The launcher can outlive a manual switch between x64 and ARM64.
@@ -305,7 +319,7 @@ begin
   Link := Shell.CreateShortcut(Path);
   Target := Link.TargetPath;
   Managed := ((CompareText(ExtractFileDir(Target), Root) = 0) and
-              (Pos('streameast-launcher-', Lowercase(ExtractFileName(Target))) = 1)) or
+              IsLauncher(ExtractFileName(Target))) or
              (Pos('"' + Root + '\launcher.py" ', String(Link.Arguments)) = 1);
   if Restore then begin
     if Managed and FileExists(Backup) and FileCopy(Backup, Path, False) then DeleteFile(Backup);

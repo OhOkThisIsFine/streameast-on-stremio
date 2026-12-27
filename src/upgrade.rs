@@ -175,7 +175,11 @@ impl Playback {
     }
 
     pub fn active(&self) -> bool {
-        match &*self.engine() {
+        let current = self.current.lock().unwrap();
+        if current.progress.requests != 0 {
+            return true;
+        }
+        match &*current.engine {
             Backend::Local(e) => e.active(),
             // Older workers' ACTIVE reply ignores previously advertised clips.
             // Their expiry deadline includes those clips as well as playback.
@@ -188,30 +192,27 @@ impl Playback {
         serde_json::from_slice(&reply).ok()?
     }
 
-    // Report the owner together with its deadline so a concurrent handoff
-    // cannot pair one engine's expiry with a different engine's process.
+    // Keep the idle check and expiry atomic with request registration and
+    // handoff. EXPIRE only prunes local state and returns the next deadline.
     pub fn expire(&self) -> (Option<Duration>, bool) {
-        loop {
-            let engine = self.engine();
-            let next = match &*engine {
-                Backend::Local(e) => {
-                    e.expire();
-                    e.expires_in()
-                }
-                Backend::Child(e) => Self::remote_expiry(e),
-            };
-            let mut current = self.current.lock().unwrap();
-            if !Arc::ptr_eq(&engine, &current.engine) {
-                // The owner changed while expiry ran. Schedule from the new one.
-                continue;
-            }
-            if next.is_none() {
-                // We are about to sleep indefinitely. An older snapshot must
-                // not reinstall a live session after this point.
-                current.progress.revision += 1;
-            }
-            return (next, matches!(&*engine, Backend::Child(_)));
+        let mut current = self.current.lock().unwrap();
+        let migrated = matches!(&*current.engine, Backend::Child(_));
+        if current.progress.requests != 0 {
+            // The server wakes expiry again after each media request.
+            return (None, migrated);
         }
+        let next = match &*current.engine {
+            Backend::Local(e) => {
+                e.expire();
+                e.expires_in()
+            }
+            Backend::Child(e) => Self::remote_expiry(e),
+        };
+        if next.is_none() {
+            // An older snapshot must not reinstall a live session after expiry.
+            current.progress.revision += 1;
+        }
+        (next, migrated)
     }
 
     pub fn status(&self) -> Value {
@@ -322,4 +323,60 @@ impl Playback {
         current.progress.updates += 1;
         Ok(())
     }
+}
+
+#[test]
+fn expiry_preserves_the_clock_during_a_segment_read() {
+    use crate::{buffer::Loader, catalog::SOCKET_TIMEOUT, provider::Broadcast, timing};
+    use std::sync::{atomic::AtomicBool, mpsc};
+
+    struct Feed(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+    impl Loader for Feed {
+        fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+            if url.ends_with(".m3u8") {
+                let tick = 1.0 / timing::HZ as f64;
+                return Ok(format!(
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n\
+                     #EXTINF:{tick},\n0.ts\n#EXTINF:{tick},\n1.ts\n#EXTINF:{tick},\n2.ts\n"
+                )
+                .into_bytes());
+            }
+            if url.ends_with("/2.ts") {
+                self.0.send(())?;
+                self.1.lock().unwrap().recv_timeout(SOCKET_TIMEOUT)?;
+            }
+            // The encoder restarts every segment at PTS zero.
+            let mut packet = vec![
+                0x47, 0x41, 0, 0x10, 0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1,
+            ];
+            packet.resize(timing::PACKET, 0);
+            Ok(packet)
+        }
+    }
+
+    let (started, reading) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let feed = Broadcast {
+        name: "Live".into(),
+        url: "https://hs.embedse.com/live.m3u8".into(),
+        backups: vec![],
+    };
+    let engine = Engine::new(vec![feed], Arc::new(Feed(started, Mutex::new(wait))));
+    let playback = Playback::new(engine.clone(), None);
+    let page = playback.playlist().unwrap();
+    let mut names = page.lines().filter(|line| line.ends_with(".ts"));
+    playback.segment(names.next().unwrap()).unwrap();
+    // Segment 1 is prefetched. Only a player request can start segment 2.
+    let last = names.next_back().unwrap();
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| playback.segment(last).unwrap());
+        reading.recv_timeout(SOCKET_TIMEOUT).unwrap();
+        thread::sleep(engine.expires_in().unwrap());
+        playback.expire();
+        release.send(()).unwrap();
+        assert_eq!(timing::first_video(&pending.join().unwrap()), Some(2));
+    });
+    thread::sleep(engine.expires_in().unwrap());
+    playback.expire();
+    assert!(!playback.active());
 }

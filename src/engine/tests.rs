@@ -237,6 +237,32 @@ fn a_late_request_cannot_move_playback_to_a_mirror() {
 }
 
 #[test]
+fn a_late_clip_needs_only_one_working_mirror() {
+    for head in [true, false] {
+        let (feeds, engine) = playing_with_mirror();
+        engine.state.lock().unwrap().peers[0].backups =
+            broadcast(PRIMARY, &[SECONDARY, "https://hs.embedse.com/c/list.m3u8"])
+                .backups
+                .into();
+        feeds.edge.store(102, Ordering::Relaxed);
+        feeds.backup.store(101, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        let mut names = page.lines().rev().filter(|s| s.ends_with(".ts"));
+        let newest = names.next().unwrap();
+        let older = names.next().unwrap();
+        if !head {
+            engine.segment(newest).unwrap();
+        }
+        engine.buffer.retain(&[]);
+        feeds.missing_clip.store(true, Ordering::Relaxed);
+        let clip = engine.read_segment(older, !head).unwrap();
+        assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
+        assert_eq!(feeds.backup_pages.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.state.lock().unwrap().peers[0].url, PRIMARY);
+    }
+}
+
+#[test]
 fn newer_delivery_supersedes_an_earlier_failure() {
     let (feeds, engine) = playing();
     feeds.edge.store(102, Ordering::Relaxed);
@@ -526,6 +552,21 @@ fn retired_links_keep_the_channel_alive_after_the_playback_cursor_expires() {
     engine.expire();
     assert!(!engine.active());
     assert!(engine.segment(first).is_err());
+}
+
+#[test]
+fn reopening_an_expired_url_discards_pending_timestamps() {
+    let (feeds, engine) = playing_with(&[PRIMARY]);
+    feeds.reset_at.store(101, Ordering::Relaxed);
+    feeds.edge.store(102, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    engine.segment(page.lines().last().unwrap()).unwrap();
+    engine.state.lock().unwrap().last_access = Some(Instant::now() - interval(17.0 * DURATION));
+    engine.expire();
+    feeds.edge.store(103, Ordering::Relaxed);
+    let reopened = engine.playlist().unwrap();
+    assert_eq!(reopened.lines().last(), page.lines().last());
+    assert_reverse_timestamps(&engine, &reopened, 1);
 }
 
 #[test]
@@ -825,6 +866,14 @@ fn a_mirror_successor_must_respect_known_program_dates() {
             if url.ends_with(".ts") {
                 return Ok(packet(TICKS));
             }
+            if url == SECONDARY && self.start.is_empty() {
+                // A mirror can omit program dates while still listing the last clip.
+                return Ok(
+                    b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:100\n\
+                    #EXTINF:4,\n100.ts\n#EXTINF:4,\n101.ts\n"
+                        .to_vec(),
+                );
+            }
             let (seq, start, end) = if url == PRIMARY {
                 (
                     100,
@@ -853,6 +902,7 @@ fn a_mirror_successor_must_respect_known_program_dates() {
         ("08", false, false),
         ("04", false, true),
         ("04.001", false, true),
+        ("", false, true),
         ("00", true, true),
     ] {
         for ended in [true, false] {
@@ -1302,6 +1352,45 @@ fn an_unplayed_successor_keeps_its_clock_when_retired() {
 }
 
 #[test]
+fn a_slide_before_delivery_keeps_distinct_timestamps_across_the_boundary() {
+    for (cut, edge) in [(true, 101), (true, 102), (false, 101), (false, 102)] {
+        let (feeds, engine) = if cut {
+            playing_with_verified_peer(edge)
+        } else {
+            playing_with(&[PRIMARY])
+        };
+        if cut {
+            feeds.ended.store(true, Ordering::Relaxed);
+        } else {
+            feeds.reset_at.store(101, Ordering::Relaxed);
+            feeds.edge.store(edge, Ordering::Relaxed);
+        }
+        let page = engine.playlist().unwrap();
+        let late = page
+            .lines()
+            .rev()
+            .filter(|l| l.ends_with(".ts"))
+            .nth((edge - 101) as usize)
+            .unwrap();
+        // Slide the first unplayed clip out. The new window starts at 102.
+        feeds.backup.store(116, Ordering::Relaxed);
+        feeds.edge.store(118, Ordering::Relaxed);
+        let next = engine.playlist().unwrap();
+        let first = next.lines().find(|l| l.ends_with(".ts")).unwrap();
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), feeds).unwrap();
+        for (name, n) in [(first, 102), (late, 101)].repeat(2) {
+            let clip = engine.segment(name).unwrap();
+            assert_eq!(
+                timing::first_video(&clip),
+                Some(n * TICKS),
+                "cut={cut} edge={edge}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_slide_preserves_the_clock_only_for_a_known_successor() {
     for (edge, expected) in [(117, 101), (118, 1)] {
         let (feeds, engine) = playing_with(&[PRIMARY]);
@@ -1655,6 +1744,54 @@ fn aligned_backup_several_segments_behind_must_catch_up_before_cut() {
 }
 
 #[test]
+fn losing_the_delivery_anchor_does_not_permit_old_dated_footage() {
+    struct Dated(AtomicBool);
+    impl Loader for Dated {
+        fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+            if url.ends_with(".ts") {
+                return Ok(packet(TICKS));
+            }
+            let (seq, time) = match url {
+                PRIMARY if self.0.load(Ordering::Relaxed) => (102, "08"),
+                SECONDARY => (101, "04"),
+                _ => (100, "00"),
+            };
+            Ok(format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{seq}\n\
+                #EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:{time}Z\n#EXTINF:4,\n{seq}.ts\n"
+            )
+            .into_bytes())
+        }
+    }
+    for switch in [true, false] {
+        let loader = Arc::new(Dated(false.into()));
+        let e = Engine::new(vec![broadcast(PRIMARY, &[])], loader.clone());
+        let first = e.playlist().unwrap();
+        e.segment(first.lines().last().unwrap()).unwrap();
+        let view = || e.state.lock().unwrap().view.clone().unwrap();
+        let add = |url| {
+            e.state
+                .lock()
+                .unwrap()
+                .peers
+                .push(Peer::new(broadcast(url, &[])))
+        };
+        if switch {
+            add(SECONDARY);
+            e.handoff(0, &view(), "playlist").unwrap();
+        } else {
+            loader.0.store(true, Ordering::Relaxed);
+            e.playlist().unwrap();
+        }
+        add("https://hs.embedse.com/old/list.m3u8");
+        assert!(
+            e.handoff(usize::from(switch), &view(), "playlist").is_err(),
+            "switch={switch}"
+        );
+    }
+}
+
+#[test]
 fn dated_window_rejects_replay_and_uses_first_available_after_a_gap() {
     let mut next = successor(&Segment {
         name: "last".into(),
@@ -1887,6 +2024,25 @@ fn a_real_end_is_preserved_when_an_exact_successor_is_unavailable() {
         assert!(e.playlist().unwrap().contains("#EXT-X-ENDLIST"));
         assert_eq!(e.status()["activeSource"], 1);
     }
+}
+
+#[test]
+fn a_cached_successor_with_an_expired_url_can_be_refreshed() {
+    let (feeds, e) = playing_with_verified_peer(101);
+    {
+        let mut s = e.state.lock().unwrap();
+        let cached = s.peers[1].raw.as_mut().unwrap();
+        cached.links.insert(
+            cached.edge().name.clone(),
+            "https://hs.embedse.com/offline/101.ts".into(),
+        );
+    }
+    let reads = feeds.backup_pages.load(Ordering::Relaxed);
+    feeds.ended.store(true, Ordering::Relaxed);
+    let page = e.playlist().unwrap();
+    assert!(!page.contains("#EXT-X-ENDLIST"));
+    assert_eq!(feeds.backup_pages.load(Ordering::Relaxed), reads + 1);
+    assert_eq!(e.status()["seamlessSwitches"], 1);
 }
 
 #[test]
