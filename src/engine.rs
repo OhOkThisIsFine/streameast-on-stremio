@@ -1091,9 +1091,8 @@ impl Engine {
             let s = self.state.lock().unwrap();
             // Finish an advertised tail before switching. A live slide can
             // lose the anchor or its date and still have the exact successor.
-            let last = ending
-                .map(View::edge)
-                .or_else(|| s.last_played(s.view.as_ref()?));
+            let source = ending.or(s.view.as_ref())?;
+            let last = ending.map(View::edge).or_else(|| s.last_played(source));
             let item = if let Some(last) = last {
                 let next = if last.sequence.is_some() && view.edge().sequence.is_some() {
                     let first = view
@@ -1102,7 +1101,9 @@ impl Engine {
                         .iter()
                         .find(|clip| clip.sequence > last.sequence)?;
                     (ending.is_none() || adjacent(last, first)).then_some(first)?
-                } else if view.window.contains_segment(last) {
+                } else if view
+                    .contains_segment(last, source.links.get(&last.name).map(String::as_str))
+                {
                     view.window.following(&last.name)?
                 } else {
                     // A dated slide can remove the anchor but retain its exact successor.
@@ -1187,6 +1188,9 @@ impl Engine {
                 }
             }
             let mut splice = s.splice.clone();
+            let starting = s.active == Some(i)
+                && s.last.is_empty()
+                && matches!(request, MirrorRequest::Playlist);
             drop(s);
             let mut current = loaded.view.window.live && !behind;
             let replacement = if let Some(switch) = &mut splice {
@@ -1202,14 +1206,12 @@ impl Engine {
                     continue;
                 };
                 local
+            } else if starting {
+                // Validate and publish the same startup reserve as a normal reload.
+                loaded.view.clone().startup()
             } else {
                 loaded.view.clone()
             };
-            // Compare in the player's timeline. A trimmed cut has a local
-            // name and duration that never existed upstream.
-            if missing.is_some_and(|item| !replacement.window.contains_segment(item)) {
-                continue;
-            }
             // Finish the requested media read before changing the active peer.
             let Some(result) = validate(&replacement) else {
                 continue;
@@ -1301,7 +1303,13 @@ impl Engine {
             };
             if let Some(seg) = failed
                 && self
-                    .mirror_clip(i, seg, interval(previous.window.target), true)
+                    .mirror_clip(
+                        i,
+                        seg,
+                        &previous.links[&seg.name],
+                        interval(previous.window.target),
+                        true,
+                    )
                     .is_some()
             {
                 self.state
@@ -1438,7 +1446,9 @@ impl Engine {
             if !defer && let Ok(body) = self.handoff(i, &previous, "liveEdge") {
                 return Ok(body);
             }
-            if !defer && let Some((mirror, _)) = self.mirror_clip(i, &item, plan.timeout, true) {
+            if !defer
+                && let Some((mirror, _)) = self.mirror_clip(i, &item, &plan.url, plan.timeout, true)
+            {
                 if mirror.window.live && mirror.edge().sequence >= next.edge().sequence {
                     next.refresh_links(&mirror, &mut self.state.lock().unwrap().fallback_links);
                 }
@@ -1621,7 +1631,7 @@ impl Engine {
         {
             return Some(clip);
         }
-        if let Some((_, clip)) = self.mirror_clip(i, item, timeout, deliver) {
+        if let Some((_, clip)) = self.mirror_clip(i, item, original, timeout, deliver) {
             return Some(clip);
         }
         if deliver {
@@ -1633,6 +1643,7 @@ impl Engine {
         &self,
         i: usize,
         item: &Segment,
+        original: &str,
         timeout: Duration,
         deliver: bool,
     ) -> Option<(View, Clip)> {
@@ -1642,6 +1653,11 @@ impl Engine {
             MirrorRequest::Check(item)
         };
         self.mirror(i, request, |view| {
+            // Compare in the player's timeline. An isolated unnumbered
+            // rescue still needs matching dates on both sides.
+            if !view.contains_segment(item, item.sequence.is_some().then_some(original)) {
+                return None;
+            }
             self.buffer
                 .fetch(&view.links[&item.name], None, timeout)
                 .ok()

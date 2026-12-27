@@ -898,6 +898,21 @@ fn playing_with_mirror_and_peer(offline_peer: bool) -> (Arc<Feeds>, Arc<Engine>)
 }
 
 #[test]
+fn a_playlist_mirror_keeps_the_startup_reserve_until_the_first_get() {
+    let feeds = test_feeds();
+    let e = Engine::new(vec![broadcast(PRIMARY, &[SECONDARY])], feeds.clone());
+    e.playlist().unwrap();
+    assert_eq!(e.status()["lastSequence"], 99);
+    feeds.fail.store(true, Ordering::Relaxed);
+    let mirror = e.playlist().unwrap();
+    assert_eq!(e.status()["lastSequence"], 99);
+    assert_eq!(e.playlist().unwrap(), mirror);
+    e.segment(mirror.lines().last().unwrap()).unwrap();
+    e.playlist().unwrap();
+    assert_eq!(e.status()["lastSequence"], 100);
+}
+
+#[test]
 fn a_live_mirror_can_advance_after_the_first_stall_check() {
     let (feeds, engine) = playing_with_mirror();
     late(&engine, 0.0);
@@ -2083,6 +2098,8 @@ struct Sliding {
     numbered_primary: bool,
     numbered_backup: bool,
     clockless: bool,
+    backup_clockless: Option<bool>,
+    signed: bool,
     expand: bool,
     rotate: bool,
     reset: bool,
@@ -2095,6 +2112,10 @@ impl Loader for Sliding {
         Some(backup.name.clone().into())
     }
     fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+        if url.ends_with("/1.ts?sig=expired") {
+            bail!("old signature expired");
+        }
+        let url = url.split('?').next().unwrap();
         if url.ends_with(".ts") {
             let n: i64 = url
                 .rsplit('/')
@@ -2114,20 +2135,30 @@ impl Loader for Sliding {
         if (main && self.numbered_primary) || (!main && self.numbered_backup) {
             page += &format!("#EXT-X-MEDIA-SEQUENCE:{}\n", 100 + start);
         }
-        if !self.clockless {
+        let clockless = if main {
+            self.clockless
+        } else {
+            self.backup_clockless.unwrap_or(self.clockless)
+        };
+        if !clockless {
             page += &format!(
                 "#EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:{:02}Z\n",
                 start * 4
             );
         }
         let count = if self.expand && start == 0 { 5 } else { 3 };
+        let signature = match (self.signed, main) {
+            (false, _) => "",
+            (true, true) => "?sig=expired",
+            (true, false) => "?sig=fresh",
+        };
         for n in start..start + count {
             let host = if self.rotate && start == 2 && n == 2 {
                 "cdn"
             } else {
                 "hs"
             };
-            page += &format!("#EXTINF:4,\nhttps://{host}.embedse.com/shared/{n}.ts\n");
+            page += &format!("#EXTINF:4,\nhttps://{host}.embedse.com/shared/{n}.ts{signature}\n");
         }
         if main && self.ended.load(Ordering::Relaxed) {
             page += "#EXT-X-ENDLIST\n";
@@ -2327,6 +2358,57 @@ fn a_verified_unnumbered_feed_continues_after_the_final_unread_clip() {
         assert_eq!(timing::first_video(&bytes), Some(n * 4 * timing::HZ));
     }
     assert_eq!(e.status()["seamlessSwitches"], 1);
+}
+
+#[test]
+fn an_unnumbered_mirror_can_continue_across_a_date_tag_change() {
+    for clockless in [true, false] {
+        for start in [1, 3] {
+            let feeds = Arc::new(Sliding {
+                clockless,
+                backup_clockless: Some(!clockless),
+                b: start.into(),
+                ..Sliding::default()
+            });
+            let engine = feeds.playing();
+            engine.state.lock().unwrap().peers[0].backups =
+                broadcast(PRIMARY, &[SECONDARY]).backups.into();
+            feeds.ended.store(true, Ordering::Relaxed);
+            let page = engine.playlist().unwrap();
+            // Only an actual overlap can establish continuity with one clock.
+            assert_eq!(page.contains("#EXT-X-ENDLIST"), start == 3);
+            if start == 1 {
+                let next = engine.segment(page.lines().last().unwrap()).unwrap();
+                assert_eq!(timing::first_video(&next), Some(12 * timing::HZ));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_numbered_mirror_can_refresh_a_signed_link_across_a_date_tag_change() {
+    for clockless in [true, false] {
+        let feeds = Arc::new(Sliding {
+            numbered_primary: true,
+            numbered_backup: true,
+            clockless,
+            backup_clockless: Some(!clockless),
+            signed: true,
+            ..Sliding::default()
+        });
+        let engine = Engine::new(vec![broadcast(PRIMARY, &[SECONDARY])], feeds);
+        let page = engine.playlist().unwrap();
+        let name = page
+            .lines()
+            .filter(|line| line.ends_with(".ts"))
+            .nth(1)
+            .unwrap();
+        let clip = engine.segment(name).unwrap();
+        assert_eq!(timing::first_video(&clip), Some(4 * timing::HZ));
+        assert!(
+            engine.state.lock().unwrap().view.as_ref().unwrap().links[name].ends_with("?sig=fresh")
+        );
+    }
 }
 
 #[test]

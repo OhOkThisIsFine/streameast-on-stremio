@@ -188,13 +188,21 @@ impl View {
                 .sum::<f64>()
     }
 
+    pub(crate) fn contains_segment(&self, item: &Segment, original: Option<&str>) -> bool {
+        self.window.get(&item.name).is_some_and(|clip| {
+            clip.same_timing(item)
+                || original
+                    .is_some_and(|url| same_reload_clip(clip, &self.links[&item.name], item, url))
+        })
+    }
+
     pub(crate) fn refresh_links(
         &mut self,
         mirror: &View,
         originals: &mut HashMap<String, Vec<String>>,
     ) {
         for item in &self.window.segments {
-            if mirror.window.contains_segment(item)
+            if mirror.contains_segment(item, Some(&self.links[&item.name]))
                 && self.links[&item.name] != mirror.links[&item.name]
                 && let Some(old) = self
                     .links

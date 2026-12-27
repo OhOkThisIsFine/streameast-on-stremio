@@ -69,10 +69,6 @@ impl Window {
         self.segments.iter().find(|s| s.name == name)
     }
 
-    pub(crate) fn contains_segment(&self, item: &Segment) -> bool {
-        self.get(&item.name).is_some_and(|s| s.same_timing(item))
-    }
-
     pub fn following(&self, name: &str) -> Option<&Segment> {
         let mut segments = self.segments.iter();
         segments.find(|s| s.name == name)?;
