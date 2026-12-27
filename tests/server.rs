@@ -355,6 +355,9 @@ fn lazy_upcoming_checks_keep_the_url_without_holding_a_player() {
     let upcoming = "/stream/tv/streameast:mlb:game-2.json";
     let response = local.json(upcoming);
     assert_eq!(local.json(upcoming), response);
+    let lookup = &local.json("/diagnostics.json")["lookups"][0];
+    let first = lookup["firstSourceSeconds"].as_f64().unwrap();
+    assert!(first <= lookup["allSourcesSeconds"].as_f64().unwrap());
     assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
     let path = response["streams"][0]["url"]
         .as_str()

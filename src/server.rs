@@ -428,6 +428,9 @@ impl Lookup {
         let mut s = self.state.lock().unwrap();
         s.failed = result.is_err();
         let choices = result.unwrap_or_default();
+        if !choices.is_empty() {
+            s.first.get_or_insert_with(|| began.elapsed().as_secs_f64());
+        }
         if app.lazy_live_sources && !s.requested && !choices.is_empty() {
             // An upcoming selection only needs proof of availability. Keep
             // that result and the saved URL, and reopen readers on playback.
@@ -440,7 +443,6 @@ impl Lookup {
                 Engine::new(choices, app.loader.clone()),
                 app.installed.clone(),
             ));
-            s.first.get_or_insert_with(|| began.elapsed().as_secs_f64());
         } else if let Some(engine) = &s.engine {
             engine.finish_discovery(choices);
         }

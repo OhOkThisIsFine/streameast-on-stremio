@@ -3683,6 +3683,27 @@ fn relinked_playlist() -> (Arc<Relinked>, Arc<Engine>, String) {
 }
 
 #[test]
+fn unchanged_clips_keep_their_measured_spacing_in_either_order() {
+    // One frame beyond the rounded duration at 25 fps, not a clock reset.
+    let second = 4 * timing::HZ + timing::HZ / 25;
+    for order in [[0, 1], [1, 0]] {
+        let source = Arc::new(Relinked(
+            Mutex::new(
+                "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n#EXTINF:4,\n101.ts\n".into(),
+            ),
+            second,
+        ));
+        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source);
+        let page = engine.playlist().unwrap();
+        let links: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+        for i in order.into_iter().chain([0, 1]) {
+            let clip = engine.segment(links[i]).unwrap();
+            assert_eq!(timing::first_video(&clip), Some([0, second][i]));
+        }
+    }
+}
+
+#[test]
 fn a_new_link_for_the_last_sequence_preserves_the_decoder_clock() {
     let source = Arc::new(Relinked(
         Mutex::new(

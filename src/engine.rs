@@ -255,6 +255,10 @@ struct State {
     // A replacement link can have a different raw timestamp and need a new shift.
     #[cfg_attr(feature = "desktop", serde(default))]
     pending_pts: HashMap<String, i64>,
+    // Only a replacement link has to agree exactly with another URL for
+    // the same clip. Ordinary duration estimates can be rounded.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    relinked: HashSet<String>,
     // Before the first video timestamp, older URLs have only a position
     // relative to the beginning of the current playlist.
     #[cfg_attr(feature = "desktop", serde(default))]
@@ -690,6 +694,7 @@ impl State {
                 if prior.name == moved.name || !same_position(prior, moved) {
                     continue;
                 }
+                self.relinked.insert(moved.name.clone());
                 if prior.name == self.last {
                     self.last.clone_from(&moved.name);
                     self.used.insert(moved.name.clone());
@@ -735,6 +740,7 @@ impl State {
         // A speculative successor may never have been published.
         self.standby_links
             .retain(|name, _| view.links.contains_key(name) || self.retired.contains_key(name));
+        self.relinked.retain(|s| view.links.contains_key(s));
         self.used.retain(|s| view.links.contains_key(s));
         let body = view.player_body();
         self.view = Some(view);
@@ -806,9 +812,12 @@ impl State {
         let index = segments.iter().position(|s| s.name == item.name).unwrap();
         let before = &segments[..index];
         let previous = before.iter().rposition(|s| s.name == self.last);
-        let anchored = self.pending_pts.get(&item.name).copied();
-        // A previously advertised time must also match the old link on replay.
-        let expected = anchored.or(self.remember_pts(segments, index, previous));
+        let exact = self
+            .pending_pts
+            .get(&item.name)
+            .copied()
+            .filter(|_| self.relinked.contains(&item.name));
+        let expected = exact.or(self.remember_pts(segments, index, previous));
         let predecessor = self
             .predecessor
             .take()
@@ -823,7 +832,7 @@ impl State {
         // Parallel GETs can cross a cut or encoder reset out of order. next_pts
         // belongs to the first unseen clip, not necessarily the one that arrived.
         let pts = timing::first_video(&clip.bytes);
-        if self.awaiting_cut || anchored.is_some() || (prior.is_none() && expected.is_some()) {
+        if self.awaiting_cut || exact.is_some() || (prior.is_none() && expected.is_some()) {
             self.shift = expected
                 .zip(pts)
                 .map_or(0, |(expected, raw)| delta(expected, raw));
@@ -1620,14 +1629,14 @@ impl Engine {
                 .take_while(|seg| seg.discontinuity == item.discontinuity)
                 .filter(|seg| s.used.contains(&seg.name))
                 .find_map(|seg| s.shifts.get(&seg.name).copied());
-            // A pending time is also used by the old URL on replay. Without
-            // one, correct only a missing shift or a whole-clip reset.
+            // Match the old URL on replay. For unchanged links, correct
+            // only a missing shift or a whole-clip reset.
             let projected = s.next_pts.map(|pts| span.iter().fold(pts, rewind));
             let anchored = s.pending_pts.get(name).copied();
             let expected = anchored.or(projected);
             let pts = timing::first_video(&clip.bytes);
             let offset = if let (Some(expected), Some(raw)) = (expected, pts)
-                && (anchored.is_some()
+                && (s.relinked.contains(name)
                     || offset.is_none_or(|shift| {
                         delta(expected, raw + shift).abs() >= duration_ticks(&item)
                     })) {
