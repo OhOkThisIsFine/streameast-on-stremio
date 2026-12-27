@@ -4397,6 +4397,21 @@ fn rounding_for_a_retired_clip_includes_newly_listed_durations() {
     }
 }
 
+#[test]
+fn a_retired_clock_survives_the_next_slide_across_a_discontinuity() {
+    // 101 measures the new encoder after it retires. The next slide must
+    // carry that clock beyond 102 to clips absent from the first playlist.
+    for offset in [4, -4] {
+        let raw = [0, 0, 40, 80 + offset, 120 + offset].map(|t| t * timing::HZ / 10);
+        for [a, b, c] in THREE_GET_ORDERS {
+            let order = [0, 1, a + 2, b + 2, c + 2];
+            for start in 3..=5 {
+                check_cut(1, raw, order, &[(1, 2), (2, start)], 3);
+            }
+        }
+    }
+}
+
 fn check_discontinuity<const N: usize>(cut: usize, raw: [i64; N], orders: &[[usize; N]]) {
     for &order in orders {
         for first in 0..=order.len() {

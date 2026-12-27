@@ -1084,15 +1084,18 @@ impl State {
                 if successor.is_some() {
                     self.pending_pts.insert(first.name.clone(), end);
                 }
-                let played = self.last_played(old);
-                let period = played
+                let remaining = &clips[last.map_or(0, |i| i + 1)..];
+                let next = remaining.first().unwrap_or(first);
+                // A retired response can measure a new period without moving
+                // the cursor. Only an adjacent predecessor still anchors it.
+                let prior = self
+                    .last_played(old)
+                    .filter(|p| last.is_some() || adjacent(p, next));
+                let period = prior
                     .map(|clip| clip.discontinuity)
-                    .or_else(|| self.estimates.get(&clips[0].name).map(|e| e.period))
-                    .or_else(|| self.awaiting_cut.then_some(clips[0].discontinuity));
+                    .or_else(|| self.estimates.get(&next.name).map(|e| e.period))
+                    .or_else(|| self.awaiting_cut.then_some(next.discontinuity));
                 if let Some(period) = period {
-                    let remaining = &clips[last.map_or(0, |i| i + 1)..];
-                    let next = remaining.first().unwrap_or(first);
-                    let prior = played.filter(|p| last.is_some() || adjacent(p, next));
                     self.estimate_period(
                         remaining.iter().chain(successor),
                         period,
