@@ -980,9 +980,12 @@ impl Engine {
         let view = view.startup();
         let first = view.start_segment();
         let url = &view.links[&first.name];
-        self.buffer.retain(&[url]);
         match self.buffer.fetch(url, None, interval(view.window.target)) {
-            Ok(clip) => Some((index, view, clip)),
+            Ok(clip) => {
+                // A failed live mirror must leave the validated recording cached.
+                self.buffer.retain(&[url]);
+                Some((index, view, clip))
+            }
             Err(_) => {
                 let mut s = self.state.lock().unwrap();
                 s.counters.rejected += 1;
@@ -1997,10 +2000,12 @@ impl Engine {
                     seamless = false;
                 }
                 let previous = old.for_switch();
+                let project =
+                    |cut: &Switch| fresh.rewritten(cut.project(&fresh.body, &fresh.window)?);
                 let attempt = || -> Result<(Switch, View, Clip)> {
                     let mut switch =
                         Switch::new(Some(&previous.window), &fresh.window, start, seamless)?;
-                    let mut local = fresh.rewritten(switch.rewrite(&fresh.body)?)?;
+                    let mut local = project(&switch)?;
                     let first = &local.links[&local.window.segments[0].name];
                     let clip = self
                         .buffer
@@ -2009,7 +2014,7 @@ impl Engine {
                         && !next_pts.is_some_and(|pts| timing::continues(&clip.bytes, shift, pts))
                     {
                         switch = Switch::new(Some(&previous.window), &fresh.window, start, false)?;
-                        local = fresh.rewritten(switch.rewrite(&fresh.body)?)?;
+                        local = project(&switch)?;
                     }
                     Ok((switch, local, clip))
                 };
@@ -2033,8 +2038,7 @@ impl Engine {
                     let mut candidate = switch.clone();
                     let adjusted = candidate
                         .trim_start(trim.seconds)
-                        .and_then(|_| candidate.rewrite(&fresh.body))
-                        .and_then(|body| fresh.rewritten(body));
+                        .and_then(|_| project(&candidate));
                     if let Ok(view) = adjusted {
                         clip.bytes = trim.bytes;
                         removed = Some(trim.seconds);

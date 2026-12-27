@@ -723,6 +723,29 @@ impl Loader for Mirrors {
 }
 
 #[test]
+fn a_failed_live_mirror_keeps_the_recordings_validated_first_clip() {
+    let recording = "https://hs.embedse.com/ended/a/list.m3u8";
+    let broken = "https://hs.embedse.com/broken/list.m3u8";
+    let loader = Arc::new(Mirrors {
+        offline: false.into(),
+        wait_for_probe: None,
+    });
+    let engine = Engine::new(
+        vec![broadcast(
+            "https://hs.embedse.com/broken/primary/list.m3u8",
+            &[recording, broken],
+        )],
+        loader.clone(),
+    );
+    let page = engine.playlist().unwrap();
+    assert!(page.contains("#EXT-X-ENDLIST"));
+    // The recording was playable during validation but has since gone offline.
+    loader.offline.store(true, Ordering::Relaxed);
+    let first = page.lines().find(|line| line.ends_with(".ts")).unwrap();
+    engine.segment(first).unwrap();
+}
+
+#[test]
 fn live_mirrors_take_priority_over_finished_playlists() {
     let ended = "https://hs.embedse.com/ended/list.m3u8";
     let incomplete = "https://hs.embedse.com/ended/missing-first/list.m3u8";
