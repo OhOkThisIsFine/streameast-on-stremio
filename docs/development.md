@@ -53,7 +53,7 @@ To disable desktop checks, create an empty `manual-updates.txt` in the correspon
 | Linux | `$XDG_CACHE_HOME/streameast` or `~/.cache/streameast` |
 | macOS | `~/Library/Caches/local.streameast.helper` |
 
-Windows enables checks for release installations through a per-worker version file. Automatic setup rechecks the selected worker, including its architecture, so a running launcher cannot undo a manual update, architecture switch or uninstall. If setup fails, the launcher keeps `update.exe` and reuses it only if it still matches the signed release on the next check. [Playback handoff](playback.md#updates) remains independent.
+Windows reads the version file and executable architecture of the selected worker, not the launcher, because an older shortcut can still start a different architecture. Automatic setup rechecks the selected worker, including its architecture, so a running launcher cannot undo a manual update, architecture switch or uninstall. If setup fails, the launcher keeps `update.exe` and reuses it only if it still matches the signed release on the next check. [Playback handoff](playback.md#updates) remains independent.
 
 The Linux desktop entry starts the check and uses Zenity for confirmation and polkit to authorize apt. The Mac app rechecks the disk image and stages the verified app on the destination volume before replacing the bundle.
 

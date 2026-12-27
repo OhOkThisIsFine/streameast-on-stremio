@@ -36,19 +36,37 @@ struct Asset {
     signature: String,
 }
 
+#[cfg(unix)]
 fn filename() -> Result<String> {
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         _ => anyhow::bail!("Unsupported architecture"),
     };
-    #[cfg(windows)]
-    let name = format!("StreamEast-Windows-{arch}.exe");
     #[cfg(target_os = "linux")]
     let name = format!("StreamEast-Linux-{arch}.deb");
     #[cfg(target_os = "macos")]
     let name = format!("StreamEast-macOS-{arch}.dmg");
     Ok(name)
+}
+
+#[cfg(windows)]
+fn windows_filename(mut worker: impl Read + io::Seek) -> Result<String> {
+    // A retained shortcut can launch a different architecture. Match the
+    // selected worker's COFF Machine field, just as automatic setup does.
+    let mut pointer = [0; 4];
+    worker.seek(io::SeekFrom::Start(0x3c))?;
+    worker.read_exact(&mut pointer)?;
+    worker.seek(io::SeekFrom::Start(u32::from_le_bytes(pointer).into()))?;
+    let mut header = [0; 6];
+    worker.read_exact(&mut header)?;
+    ensure!(&header[..4] == b"PE\0\0", "Invalid Windows worker");
+    let arch = match u16::from_le_bytes([header[4], header[5]]) {
+        0x8664 => "x64",
+        0xaa64 => "arm64",
+        _ => anyhow::bail!("Unsupported worker architecture"),
+    };
+    Ok(format!("StreamEast-Windows-{arch}.exe"))
 }
 
 impl Feed {
@@ -193,11 +211,13 @@ fn check(root: &Path, after: &mut Version) -> Result<bool> {
     #[cfg(windows)]
     let worker = streameast::upgrade::selection(root, "current.txt").context("Missing worker")?;
     #[cfg(windows)]
-    {
-        *after = Version::parse(
-            fs::read_to_string(root.join("releases").join(&worker).join("version.txt"))?.trim(),
-        )?;
-    }
+    let name = {
+        let release = root.join("releases").join(&worker);
+        *after = Version::parse(fs::read_to_string(release.join("version.txt"))?.trim())?;
+        windows_filename(File::open(release.join("streameast.exe"))?)?
+    };
+    #[cfg(unix)]
+    let name = filename()?;
 
     let client = Client::builder().https_only(true).timeout(None).build()?;
     let feed: Feed = serde_json::from_reader(
@@ -208,7 +228,6 @@ fn check(root: &Path, after: &mut Version) -> Result<bool> {
             .send()?
             .error_for_status()?,
     )?;
-    let name = filename()?;
     let Some(asset) = feed.newer(after, &name, PUBLIC_KEY)? else {
         return Ok(false);
     };
@@ -320,6 +339,27 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_update_targets_the_selected_worker() {
+        let mut image = [0u8; 0x86];
+        image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        image[0x80..0x84].copy_from_slice(b"PE\0\0");
+        for (machine, arch) in [(0x8664u16, "x64"), (0xaa64, "arm64")] {
+            image[0x84..].copy_from_slice(&machine.to_le_bytes());
+            assert_eq!(
+                windows_filename(io::Cursor::new(image)).unwrap(),
+                format!("StreamEast-Windows-{arch}.exe")
+            );
+        }
+        image[0x80] = 0;
+        assert!(windows_filename(io::Cursor::new(image)).is_err());
+        image[0x80] = b'P';
+        image[0x84..].fill(0);
+        assert!(windows_filename(io::Cursor::new(image)).is_err());
+        assert!(windows_filename(io::Cursor::new(&image[..0x84])).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn only_newer_stable_signed_packages_for_the_target_are_accepted() {
         // The test runs in the GUI-subsystem launcher without a parent console.
         let output = std::process::Command::new("pwsh")
@@ -335,7 +375,7 @@ mod tests {
         let stdout = String::from_utf8(output.stdout).unwrap();
         let (key, json) = stdout.split_once('\n').unwrap();
         let mut feed: Feed = serde_json::from_str(json).unwrap();
-        let name = filename().unwrap();
+        let name = windows_filename(File::open(std::env::current_exe().unwrap()).unwrap()).unwrap();
         let old = Version::new(2, 5, 9);
         assert_eq!(feed.files.len(), 7);
         for target in feed.files.keys() {
