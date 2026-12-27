@@ -834,22 +834,35 @@ impl State {
     // The first response on either side of a slide can reveal an unmarked
     // encoder reset. Offer that correction to its pending neighbours without
     // letting a retired GET move the live cursor or change a served clip.
-    fn complete_estimates(&mut self, period: u64, clock: Option<(i64, i64)>) {
+    fn complete_estimates(&mut self, period: u64, clock: Option<(i64, i64)>, skipped: &[Segment]) {
+        // New clips between the previous window and this GET do not have
+        // estimates yet, but their durations still count for retired URLs.
+        let backward = skipped
+            .iter()
+            .rev()
+            .take_while(|s| s.discontinuity == period && !self.estimates.contains_key(&s.name))
+            .fold(Span::EMPTY, Span::through);
         let mut clips = Vec::new();
         for (name, e) in &mut self.estimates {
             if !e.waiting || e.period != period {
                 continue;
             }
-            e.waiting = false;
-            let Some((time, shift)) = clock else { continue };
-            if e.shift != Some(shift) && e.original.is_none() {
+            let Some((time, shift)) = clock else {
+                e.waiting = false;
+                continue;
+            };
+            let new_clock = e.shift != Some(shift) && e.original.is_none();
+            if new_clock {
                 e.replace_shift(shift);
-                if let Some(&start) = self.pending_pts.get(name) {
-                    clips.push((delta(start, time), e));
-                }
+            }
+            // At startup even the first live GET can be on the far side of
+            // a reset. A late GET can still supply the other clock.
+            e.waiting = e.original.is_none() && e.pending_replacement.is_none();
+            if new_clock && let Some(&start) = self.pending_pts.get(name) {
+                clips.push((delta(start, time), e));
             }
         }
-        Estimate::measure_spans(clips, Span::EMPTY);
+        Estimate::measure_spans(clips, backward);
     }
 
     fn estimate_earlier(
@@ -879,12 +892,13 @@ impl State {
             // A reset with no discontinuity tag could be on either side
             // of the skipped clip. Keep both measured clocks until its GET.
             backward = backward.through(earlier);
+            let original = self.before_relink.or(prior).filter(|&old| old != shift);
             self.estimate(
                 earlier,
                 Some(shift),
-                self.before_relink.or(prior),
+                original,
                 unmeasured,
-                false,
+                original.is_none() && unmeasured.is_none(),
                 backward,
             );
             following = earlier;
@@ -897,9 +911,7 @@ impl State {
                 .take_while(|s| s.discontinuity == next.discontinuity)
             {
                 if let Some(e) = self.estimates.get_mut(&item.name) {
-                    if let Some((original, span)) = &mut e.original
-                        && Some(*original) != e.shift
-                    {
+                    if let Some((_, span)) = &mut e.original {
                         *span = forward;
                     } else {
                         e.span = forward;
@@ -1188,7 +1200,7 @@ impl State {
                 && e.waiting
                 && (e.pending_replacement.is_some() || Some(shift) != e.shift)
             {
-                self.complete_estimates(e.period, Some((time, shift)));
+                self.complete_estimates(e.period, Some((time, shift)), &[]);
             }
         }
         self.estimates.remove(name);
@@ -1310,7 +1322,7 @@ impl State {
         let following = pts
             .filter(|_| !crosses_relink && exact.is_none())
             .map(|raw| ((raw + shift) & timing::MASK, shift));
-        self.complete_estimates(item.discontinuity, following);
+        self.complete_estimates(item.discontinuity, following, skipped);
         self.estimate_earlier(skipped, item, shift, earlier_shift, span);
         if pts.is_some() && !self.relinked.contains(&item.name) {
             self.before_relink = None;

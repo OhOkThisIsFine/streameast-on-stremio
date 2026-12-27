@@ -3683,7 +3683,7 @@ impl Loader for Relinked {
 
 impl Relinked {
     fn with_times<const N: usize>(playlist: String, raw: [i64; N]) -> Arc<Self> {
-        let names = ["100.ts", "101.ts", "102.ts", "103.ts"];
+        let names = ["100.ts", "101.ts", "102.ts", "103.ts", "104.ts"];
         Arc::new(Self(
             Mutex::new(playlist),
             names[..N].iter().copied().zip(raw).collect(),
@@ -4035,6 +4035,22 @@ fn a_retired_startup_anchor_leaves_room_for_the_next_clock() {
     });
 }
 
+#[test]
+fn a_startup_reset_can_be_measured_backwards() {
+    for spacing in [36, 44] {
+        let raw = [200, 200 + spacing, 120].map(|t| t * timing::HZ / 10);
+        for order in [[2, 0, 1], [2, 1, 0]] {
+            let shift = (4 + 4 * order[1] as i64) * timing::HZ - raw[order[1]];
+            let expected = [raw[0] + shift, raw[1] + shift, raw[2]];
+            for start in 101..=103 {
+                for slide in 0..=order.len() {
+                    check_slide(raw, expected, "4", order, start, slide);
+                }
+            }
+        }
+    }
+}
+
 fn check_spacing(raw: [i64; 3], middle: &str, expected: impl Fn([usize; 3]) -> [i64; 3]) {
     for order in THREE_GET_ORDERS {
         for start in 101..=103 {
@@ -4246,45 +4262,74 @@ fn rounding_after_a_cut_starts_at_the_measured_clip_in_that_period() {
     }
 }
 
-fn check_discontinuity<const N: usize>(cut: usize, raw: [i64; N], orders: &[[usize; N]]) {
-    for &order in orders {
-        for first in 0..=order.len() {
-            for second in first..=order.len() {
-                check_cut(cut, raw, order, [first, second]);
+#[test]
+fn rounding_for_a_retired_clip_includes_newly_listed_durations() {
+    // Only 101 and 102 were in the original window. Reading 104 first
+    // must also count the duration of 103 when estimating 101.
+    for spacing in [44, 36] {
+        let raw = [0, 0, spacing, 2 * spacing, 3 * spacing].map(|t| t * timing::HZ / 10);
+        for [a, b, c] in THREE_GET_ORDERS {
+            let [x, y, z] = [a + 1, b + 1, c + 1];
+            for order in [
+                [0, 4, x, y, z],
+                [0, x, 4, y, z],
+                [0, x, y, 4, z],
+                [0, x, y, z, 4],
+            ] {
+                check_cut(1, raw, order, &[(1, 2)], 3);
+                check_cut(1, raw, order, &[(1, 1), (1, 2)], 3);
             }
         }
     }
 }
 
-fn check_cut<const N: usize>(cut: usize, raw: [i64; N], order: [usize; N], slides: [usize; 2]) {
+fn check_discontinuity<const N: usize>(cut: usize, raw: [i64; N], orders: &[[usize; N]]) {
+    for &order in orders {
+        for first in 0..=order.len() {
+            for second in first..=order.len() {
+                check_cut(cut, raw, order, &[(first, 1), (second, 2)], N);
+            }
+        }
+    }
+}
+
+fn check_cut<const N: usize>(
+    cut: usize,
+    raw: [i64; N],
+    order: [usize; N],
+    slides: &[(usize, usize)],
+    width: usize,
+) {
     let source = Relinked::with_times(String::new(), raw);
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
     #[cfg(feature = "desktop")]
     let mut engine = engine;
-    let playlist = |engine: &Arc<Engine>, start: usize| {
+    let publish = |engine: &Arc<Engine>, start: usize, names: &mut Vec<String>| {
         let period = usize::from(start >= cut);
         let mut body = format!(
             "#EXT-X-MEDIA-SEQUENCE:{}\n#EXT-X-DISCONTINUITY-SEQUENCE:{period}\n",
             100 + start
         );
-        for i in start..start + N {
+        for i in start..start + width {
             if i == cut && i > start {
                 body.push_str("#EXT-X-DISCONTINUITY\n");
             }
             body.push_str(&format!("#EXTINF:4,\n{}.ts\n", 100 + i));
         }
         *source.0.lock().unwrap() = body;
-        engine.playlist().unwrap()
+        let page = engine.playlist().unwrap();
+        let links = page.lines().filter(|s| s.ends_with(".ts"));
+        names.extend(links.skip(names.len() - start).map(str::to_owned));
     };
-    let page = playlist(&engine, 0);
-    let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+    let mut names = Vec::new();
+    publish(&engine, 0, &mut names);
     // The first response in each period establishes that encoder's shift.
     let origin = raw[order[0]] - order[0] as i64 * 4 * timing::HZ;
     let mut shifts = [None; 2];
     for (read, &i) in order.iter().chain(&order).enumerate() {
-        for (slide, after) in slides.into_iter().enumerate() {
+        for &(after, start) in slides {
             if read == after {
-                playlist(&engine, slide + 1);
+                publish(&engine, start, &mut names);
                 #[cfg(feature = "desktop")]
                 {
                     engine =
@@ -4292,7 +4337,7 @@ fn check_cut<const N: usize>(cut: usize, raw: [i64; N], order: [usize; N], slide
                 }
             }
         }
-        let clip = engine.segment(names[i]).unwrap();
+        let clip = engine.segment(&names[i]).unwrap();
         let shift = *shifts[usize::from(i >= cut)]
             .get_or_insert(origin + i as i64 * 4 * timing::HZ - raw[i]);
         assert_eq!(
