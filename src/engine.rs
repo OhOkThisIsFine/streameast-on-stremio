@@ -1446,8 +1446,11 @@ impl Engine {
             if !defer && let Ok(body) = self.handoff(i, &previous, "liveEdge") {
                 return Ok(body);
             }
+            // The plan may have tried a standby first. A mirror must match
+            // the clip advertised by the active playlist.
             if !defer
-                && let Some((mirror, _)) = self.mirror_clip(i, &item, &plan.url, plan.timeout, true)
+                && let Some((mirror, _)) =
+                    self.mirror_clip(i, &item, &next.links[&item.name], plan.timeout, true)
             {
                 if mirror.window.live && mirror.edge().sequence >= next.edge().sequence {
                     next.refresh_links(&mirror, &mut self.state.lock().unwrap().fallback_links);

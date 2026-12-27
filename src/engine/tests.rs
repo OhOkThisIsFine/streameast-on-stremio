@@ -94,6 +94,9 @@ impl Loader for Feeds {
             }
         }
         let n: i64 = url
+            .split('?')
+            .next()
+            .unwrap()
             .rsplit('/')
             .next()
             .unwrap()
@@ -1862,6 +1865,41 @@ fn unmodified_segments_share_storage_and_retiming_preserves_the_original() {
     assert_eq!(shift, TICKS);
     assert_eq!(timing::first_video(&adjusted), Some(2 * TICKS));
     assert_eq!(timing::first_video(&data), Some(TICKS));
+}
+
+#[test]
+fn a_preferred_standby_does_not_change_the_identity_of_a_live_mirror_clip() {
+    struct Signed;
+    impl provider::PlaylistReader for Signed {
+        fn read(&self, _: &str, _: bool) -> Result<Vec<u8>> {
+            Ok(format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:101\n\
+                 #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:04Z\n#EXTINF:{DURATION},\n101.ts?sig=fresh\n"
+            ).into_bytes())
+        }
+    }
+    let (feeds, engine) = playing_with_verified_peer(101);
+    {
+        let mut s = engine.state.lock().unwrap();
+        s.preferred = Some(1);
+        s.peers[0].previous.push(provider::PlaylistUrl {
+            reader: Some(Arc::new(Signed)),
+            .."https://hs.embedse.com/a/other.m3u8".into()
+        });
+        let peer = &mut s.peers[1];
+        peer.url = "https://hs.embedse.com/offline/list.m3u8".into();
+        let raw = peer.raw.as_mut().unwrap();
+        raw.links.insert(
+            raw.edge().name.clone(),
+            "https://hs.embedse.com/offline/101.ts".into(),
+        );
+    }
+    feeds.edge.store(101, Ordering::Relaxed);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    assert_eq!(engine.status()["lastSequence"], 101);
+    let clip = engine.segment(page.lines().last().unwrap()).unwrap();
+    assert_eq!(timing::first_video(&clip), Some(101 * TICKS));
 }
 
 #[test]
