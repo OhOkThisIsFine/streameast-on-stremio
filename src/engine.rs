@@ -704,18 +704,34 @@ impl State {
         }
     }
 
+    // Carry the previous clock up to the first discontinuity. This also
+    // covers a delayed GET before a cut when the next period arrives first.
+    fn estimate_period<'a>(
+        &mut self,
+        clips: impl Iterator<Item = &'a Segment>,
+        period: u64,
+        mut unmeasured: bool,
+    ) {
+        for item in clips.take_while(|item| item.discontinuity == period) {
+            unmeasured |= self.relinked.contains(&item.name);
+            self.estimate(item, self.shift, unmeasured);
+        }
+    }
+
     fn estimate_earlier(&mut self, clips: &[Segment], next: &Segment, mut shift: i64) {
         // Walk backwards on the measured clock, returning to the original
         // encoder only on the far side of the replacement, not before it.
         let mut following = next;
+        let mut unmeasured = false;
         for earlier in clips.iter().rev() {
             if earlier.discontinuity != following.discontinuity {
                 break;
             }
             if self.relinked.contains(&following.name) {
                 shift = self.before_relink.unwrap_or(shift);
+                unmeasured = true;
             }
-            self.estimate(earlier, shift, false);
+            self.estimate(earlier, shift, unmeasured);
             following = earlier;
         }
     }
@@ -729,8 +745,15 @@ impl State {
         // the clock. Durations on a continuous feed are estimates only.
         let first = &view.window.segments[0];
         if end > 0 && clips[end - 1].discontinuity == first.discontinuity {
-            self.estimate(first, 0, false);
-            self.estimate_earlier(&clips[..end], first, 0);
+            // Either side of a replacement may supply the first timestamp,
+            // even after both links have left the window.
+            let unmeasured = self.unmeasured_relink(&clips[0], None)
+                || clips[..end].iter().any(|c| self.relinked.contains(&c.name));
+            self.estimate_period(
+                std::iter::once(first).chain(clips[..end].iter().rev()),
+                first.discontinuity,
+                unmeasured,
+            );
         }
         // Replaced links can fall on either side of the new window start.
         let mut offset = -elapsed & timing::MASK;
@@ -749,10 +772,10 @@ impl State {
         }
     }
 
-    // A replay of a moved cursor does not measure a live shift. Once a
-    // successor plays, an estimate behind that cursor is no longer relevant.
+    // A replacement's own timestamp cannot tell us which encoder supplies
+    // its successor, even when this is the first response at startup.
     fn unmeasured_relink(&self, first: &Segment, last: Option<usize>) -> bool {
-        (self.relinked.contains(&self.last) && !self.shifts.contains_key(&self.last))
+        self.relinked.contains(&self.last)
             || last.is_none()
                 && self
                     .estimates
@@ -776,17 +799,13 @@ impl State {
                     self.pending_pts.insert(first.name.clone(), end);
                 }
                 if !self.awaiting_cut {
-                    // A slide does not measure a new clock. Project the last
-                    // played period only as far as the first discontinuity.
                     let period = self.last_played(old).unwrap_or(&clips[0]).discontinuity;
-                    let mut unmeasured = self.unmeasured_relink(&clips[0], last);
-                    for item in clips[last.map_or(0, |i| i + 1)..].iter().chain(successor) {
-                        if item.discontinuity != period {
-                            break;
-                        }
-                        unmeasured |= self.relinked.contains(&item.name);
-                        self.estimate(item, self.shift, unmeasured);
-                    }
+                    let remaining = &clips[last.map_or(0, |i| i + 1)..];
+                    self.estimate_period(
+                        remaining.iter().chain(successor),
+                        period,
+                        self.unmeasured_relink(&clips[0], last),
+                    );
                 }
             } else if self.last.is_empty() {
                 if let Some(start) =
@@ -960,15 +979,20 @@ impl State {
         // belongs to the first unseen clip, not necessarily the one that arrived.
         let pts = timing::first_video(&clip.bytes);
         let first = &segments[0];
-        let crosses_relink = self.unmeasured_relink(first, previous)
-            || before[first_unseen..]
-                .iter()
-                .any(|s| self.relinked.contains(&s.name));
+        let skipped = &before[first_unseen..];
+        let unmeasured = self.unmeasured_relink(first, previous);
+        let crosses_relink = unmeasured || skipped.iter().any(|s| self.relinked.contains(&s.name));
         // Only the replacement itself must agree exactly with the old URL.
         // If its successor arrived first, its clock may still be continuous.
         let reference = prior.or_else(|| {
             (crosses_relink || self.estimates.contains_key(&first.name)).then_some(first)
         });
+        if !self.awaiting_cut
+            && let Some(anchor) = reference
+            && anchor.discontinuity != item.discontinuity
+        {
+            self.estimate_period(skipped.iter(), anchor.discontinuity, unmeasured);
+        }
         if crosses_relink || exact.is_some() {
             self.before_relink.get_or_insert(self.shift);
         }
@@ -1016,7 +1040,7 @@ impl State {
         }
         // Capture the following clock while the skipped clips are still in
         // the playlist. Never borrow a correction across a cut or a new link.
-        self.estimate_earlier(&before[first_unseen..], item, shift);
+        self.estimate_earlier(skipped, item, shift);
         self.next_pts = pts.map(|t| advance(t + shift, item));
         self.record_timing(&item.name, pts, shift);
         if let Some(last) = self.last_delivery
