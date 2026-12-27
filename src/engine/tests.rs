@@ -1210,6 +1210,29 @@ fn a_single_clip_rescue_preserves_the_rest_of_the_ending_feed() {
 }
 
 #[test]
+fn every_trailing_mirror_download_expires_after_a_playlist_retry() {
+    let (feeds, engine) = playing_with(&[PRIMARY]);
+    let third = "https://hs.embedse.com/c/list.m3u8";
+    engine.state.lock().unwrap().peers[0].backups =
+        broadcast(PRIMARY, &[SECONDARY, third]).backups.into();
+    feeds.edge.store(102, Ordering::Relaxed);
+    feeds.missing_clip.store(true, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let next = page
+        .lines()
+        .rev()
+        .filter(|s| s.ends_with(".ts"))
+        .nth(1)
+        .unwrap();
+    assert!(engine.segment(next).is_err());
+    // Both mirrors now have 101, but neither can take over at 102.
+    // The primary slides past the cursor during the playlist retry.
+    feeds.backup.store(101, Ordering::Relaxed);
+    assert_rescue_expires(&feeds, &engine, next);
+    assert_eq!(feeds.backup_clips.load(Ordering::Relaxed), 3);
+}
+
+#[test]
 fn a_trailing_mirror_can_supply_one_clip_without_rewinding_the_playlist() {
     for preflight in [false, true] {
         let (feeds, engine) = playing_with_mirror_and_peer(preflight);

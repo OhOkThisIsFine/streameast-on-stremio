@@ -1944,9 +1944,19 @@ impl Engine {
             let Some(result) = validate(&replacement, &loaded.view) else {
                 continue;
             };
-            // If the request cannot change playback, another mirror could
-            // only repeat a successful download.
-            selected = Some((backup, url, loaded, splice, replacement, result, current));
+            // A current mirror may supersede an earlier rescue. The first
+            // download still belongs to this clip and must expire with it.
+            let prior =
+                selected.replace((backup, url, loaded, splice, replacement, result, current));
+            if let Some(item) = missing
+                && let Some((_, _, _, _, earlier, ..)) = prior
+            {
+                remember_link(
+                    &mut self.state.lock().unwrap().fallback_links,
+                    &item.name,
+                    earlier.links[&item.name].clone(),
+                );
+            }
             if check || current {
                 break;
             }
