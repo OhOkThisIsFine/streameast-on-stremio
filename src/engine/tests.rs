@@ -3757,7 +3757,7 @@ fn any_first_response_can_anchor_a_replacement_before_playback() {
     }
 }
 
-fn check_startup(order: [usize; 3], slide: usize, first: u64) {
+fn startup_links(middle: i64) -> (Arc<Relinked>, Arc<Engine>, String, String) {
     let page = "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
         #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:14Z\n\
         #EXTINF:4,\n101.ts\n#EXTINF:4,\n102.ts\n";
@@ -3766,7 +3766,7 @@ fn check_startup(order: [usize; 3], slide: usize, first: u64) {
         vec![
             ("100.ts", 10 * timing::HZ),
             ("cdn.embedse.com/101.ts", 11 * timing::HZ),
-            ("101.ts", 14 * timing::HZ),
+            ("101.ts", middle),
             ("102.ts", 18 * timing::HZ),
         ],
     ));
@@ -3774,8 +3774,50 @@ fn check_startup(order: [usize; 3], slide: usize, first: u64) {
     let page = engine.playlist().unwrap();
     let old = page.lines().filter(|s| s.ends_with(".ts")).nth(1).unwrap();
     let page = source.replace_middle(&engine, 100, 103, "");
+    assert_ne!(
+        old,
+        page.lines().filter(|s| s.ends_with(".ts")).nth(1).unwrap()
+    );
+    (source, engine, old.to_owned(), page)
+}
+
+#[test]
+fn an_original_link_can_measure_the_startup_clock_before_its_replacement() {
+    for spacing in [44, 36] {
+        for start in 100..=103 {
+            for slide in 0..=3 {
+                for order in [[0, 1], [1, 0]] {
+                    let middle = (100 + spacing) * timing::HZ / 10;
+                    let (source, engine, old, page) = startup_links(middle);
+                    let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+                    let [a, b] = order.map(|i| (names[i], [10 * timing::HZ, middle][i]));
+                    let links = [(old.as_str(), middle), a, b];
+                    let check = |engine: &Arc<Engine>, &(link, expected): &(&str, i64)| {
+                        let data = engine.segment(link).unwrap();
+                        assert_eq!(
+                            timing::first_video(&data),
+                            Some(expected),
+                            "{order:?} {link} spacing={spacing} start={start} slide={slide}"
+                        );
+                    };
+                    for link in &links[..slide] {
+                        check(&engine, link);
+                    }
+                    source.replace_middle(&engine, start, start + 3, "");
+                    #[cfg(feature = "desktop")]
+                    let engine = Engine::restore(&engine.checkpoint().unwrap(), source).unwrap();
+                    for link in links[slide..].iter().chain(&links) {
+                        check(&engine, link);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_startup(order: [usize; 3], slide: usize, first: u64) {
+    let (source, engine, old, page) = startup_links(14 * timing::HZ);
     let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
-    assert_ne!(old, names[1]);
     let read =
         |engine: &Arc<Engine>, name| timing::first_video(&engine.segment(name).unwrap()).unwrap();
     // Any clock origin works, but the spacing and both links must agree.
@@ -3798,7 +3840,7 @@ fn check_startup(order: [usize; 3], slide: usize, first: u64) {
     for &i in order[slide..].iter().chain(&order) {
         check(&engine, i);
     }
-    assert_eq!(read(&engine, old), start.unwrap() + 4 * timing::HZ);
+    assert_eq!(read(&engine, &old), start.unwrap() + 4 * timing::HZ);
 }
 
 #[test]
@@ -3900,32 +3942,46 @@ fn a_pending_clip_can_use_the_next_correction_even_after_a_slide() {
 
 #[test]
 fn a_measured_successor_settles_the_replacement_clock() {
-    let source = Arc::new(Relinked(
-        Mutex::new(
-            "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
+    for start in 100..=104 {
+        for sign in [1, -1] {
+            let source = Arc::new(Relinked(
+                Mutex::new(
+                    "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
              #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:12Z\n#EXTINF:4,\n101.ts\n"
-                .into(),
-        ),
-        vec![
-            ("cdn.embedse.com/101.ts", 36 * timing::HZ / 10),
-            ("102.ts", 76 * timing::HZ / 10),
-            ("103.ts", 12 * timing::HZ),
-        ],
-    ));
-    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
-    let first = engine.playlist().unwrap();
-    let mut original = first.lines().filter(|s| s.ends_with(".ts"));
-    engine.segment(original.next().unwrap()).unwrap();
-    let page = source.replace_middle(&engine, 100, 103, "");
-    let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
-    assert_ne!(original.next().unwrap(), names[1]);
-    for (i, ticks) in [(1, 40), (2, 80), (3, 124)] {
-        let clip = engine.segment(names[i]).unwrap();
-        assert_eq!(
-            timing::first_video(&clip),
-            Some(ticks * timing::HZ / 10),
-            "{i}"
-        );
+                        .into(),
+                ),
+                vec![
+                    ("cdn.embedse.com/101.ts", (40 - 4 * sign) * timing::HZ / 10),
+                    ("102.ts", (80 - 4 * sign) * timing::HZ / 10),
+                    ("103.ts", 12 * timing::HZ),
+                ],
+            ));
+            let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+            let first = engine.playlist().unwrap();
+            let mut original = first.lines().filter(|s| s.ends_with(".ts"));
+            engine.segment(original.next().unwrap()).unwrap();
+            let page = source.replace_middle(&engine, 100, 103, "");
+            let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+            assert_ne!(original.next().unwrap(), names[1]);
+            #[cfg(feature = "desktop")]
+            let mut engine = engine;
+            for (i, ticks) in [(1, 40), (2, 80), (3, 120 + 4 * sign)] {
+                if i == 2 && start > 100 {
+                    source.replace_middle(&engine, start, start + 3, "");
+                }
+                #[cfg(feature = "desktop")]
+                {
+                    engine =
+                        Engine::restore(&engine.checkpoint().unwrap(), source.clone()).unwrap();
+                }
+                let clip = engine.segment(names[i]).unwrap();
+                assert_eq!(
+                    timing::first_video(&clip),
+                    Some(ticks * timing::HZ / 10),
+                    "{i} start={start} sign={sign}"
+                );
+            }
+        }
     }
 }
 

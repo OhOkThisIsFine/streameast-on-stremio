@@ -871,6 +871,22 @@ impl State {
         };
         let origin = self.pending_pts.get(anchor).copied().unwrap_or(time);
         let (lower, upper) = self.measured_neighbors(origin);
+        // A retired successor settles the replacement just like a live GET.
+        // Earlier positions still need the clock from before the replacement.
+        let settled = self
+            .estimates
+            .get(anchor)
+            .and_then(|e| e.pending_replacement.clone())
+            .filter(|name| {
+                self.pending_pts
+                    .get(name)
+                    .is_some_and(|&t| delta(origin, t) > 0)
+            });
+        if settled.as_ref() == Some(&self.last) {
+            self.relinked.remove(&self.last);
+            self.before_relink = None;
+            self.shift = shift;
+        }
         // New clips between the previous window and this GET do not have
         // estimates yet, but their durations still count for retired URLs.
         let backward = skipped
@@ -889,6 +905,11 @@ impl State {
             let offset = delta(*start, origin);
             if offset <= lower || offset >= upper {
                 continue;
+            }
+            if offset >= 0 && settled.is_some() && e.pending_replacement == settled {
+                e.pending_replacement = None;
+                e.original = None;
+                e.shift = Some(shift);
             }
             let new_clock = e.shift != Some(shift) && e.original.is_none();
             if new_clock {
@@ -973,6 +994,11 @@ impl State {
             *offset = (*offset - elapsed) & timing::MASK;
         }
         let first = &view.window.segments[0];
+        // An unchanged prefix can still precede a replaced URL. Its original
+        // link may provide the first timestamp, even without a window slide.
+        if end == 0 && !self.estimates.contains_key(&first.name) {
+            self.estimate(first, None, None, None, true, Span::EMPTY);
+        }
         // A slide can retire a whole period before any response arrives.
         // Each period needs its own positions. Only the one supplying the
         // first response will have a known clock at startup.
@@ -1003,9 +1029,10 @@ impl State {
     }
 
     fn resolve_startup(&mut self, start: i64, period: Option<u64>, offset: i64, backward: Span) {
-        // Estimates made before any GET completes are only valid in the
-        // period that supplied the first clock. Across a cut, use the
-        // projected time until a response measures the new shift.
+        // Links for the same position only supplied their period. Both
+        // receive the exact same time, not two independent estimates.
+        self.estimates
+            .retain(|name, e| e.waiting || !self.startup_offsets.contains_key(name));
         let first = self.view.as_ref().map(|v| &v.window.segments[0].name);
         let clips = self
             .estimates
@@ -1016,6 +1043,8 @@ impl State {
                 } else {
                     delta(*self.startup_offsets.get(name)?, 0)
                 };
+                // Across a cut only the position is known until a GET
+                // measures that period's clock.
                 e.shift = (Some(e.period) == period).then_some(self.shift);
                 e.original = None;
                 Some((position - offset, e))
@@ -1088,8 +1117,17 @@ impl State {
                 if prior.name == moved.name || !same_position(prior, moved) {
                     continue;
                 }
-                self.estimates.remove(&prior.name);
                 self.estimates.remove(&moved.name);
+                if let Some(&offset) = self.startup_offsets.get(&prior.name) {
+                    // Either link can supply the first timestamp after both
+                    // retire. Retain the period but never round either link.
+                    self.startup_offsets.insert(moved.name.clone(), offset);
+                    for link in [prior, moved] {
+                        self.estimate(link, None, None, None, false, Span::EMPTY);
+                    }
+                } else {
+                    self.estimates.remove(&prior.name);
+                }
                 self.relinked.insert(moved.name.clone());
                 if prior.name == self.last {
                     self.last.clone_from(&moved.name);
@@ -1100,8 +1138,6 @@ impl State {
                     }
                 } else if let Some(&pts) = self.pending_pts.get(&prior.name) {
                     self.pending_pts.insert(moved.name.clone(), pts);
-                } else if let Some(&offset) = self.startup_offsets.get(&prior.name) {
-                    self.startup_offsets.insert(moved.name.clone(), offset);
                 }
             }
         }
@@ -1178,7 +1214,19 @@ impl State {
                 self.pending_pts
                     .insert(view.window.segments[0].name.clone(), start);
                 let period = self.estimates.get(name).map(|e| e.period);
-                self.resolve_startup(start, period, delta(offset, 0), Span::EMPTY);
+                // The first estimate includes its own duration. Count only
+                // the intervening clips if our anchor is later in this view.
+                let position = delta(offset, 0);
+                let backward = view
+                    .window
+                    .segments
+                    .iter()
+                    .skip(1)
+                    .take_while(|s| {
+                        position > 0 && self.startup_offsets.get(&s.name) != Some(&offset)
+                    })
+                    .fold(Span::EMPTY, Span::through);
+                self.resolve_startup(start, period, position, backward);
             }
             let shift = self.replay_shift(name, None, pts);
             if pts.is_some() && self.estimates.contains_key(name) {
