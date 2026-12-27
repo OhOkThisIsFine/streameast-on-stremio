@@ -1126,18 +1126,16 @@ impl State {
                 let prior = self
                     .last_played(old)
                     .filter(|p| last.is_some() || adjacent(p, next));
-                let period = prior
-                    .map(|clip| clip.discontinuity)
-                    .or_else(|| self.estimates.get(&next.name).map(|e| e.period))
-                    .or_else(|| self.awaiting_cut.then_some(next.discontinuity));
-                if let Some(period) = period {
-                    self.estimate_period(
-                        remaining.iter().chain(successor),
-                        period,
-                        self.pending_replacement(&clips[0], last),
-                        self.span_to(next, prior),
-                    );
-                }
+                // A replacement at the window start has an exact timestamp
+                // rather than an estimate. Its successors still need a clock,
+                // even if a retired GET timed the window before the first live GET.
+                let period = prior.map_or(next.discontinuity, |clip| clip.discontinuity);
+                self.estimate_period(
+                    remaining.iter().chain(successor),
+                    period,
+                    self.pending_replacement(&clips[0], last),
+                    self.span_to(next, prior),
+                );
             } else if self.last.is_empty() {
                 if let Some(start) =
                     overlap.or_else(|| adjacent(old.edge(), first).then_some(clips.len()))

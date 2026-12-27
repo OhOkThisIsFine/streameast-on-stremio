@@ -3802,6 +3802,10 @@ fn any_first_response_can_anchor_a_replacement_before_playback() {
     }
 }
 
+fn segment_links(page: &str) -> Vec<&str> {
+    page.lines().filter(|s| s.ends_with(".ts")).collect()
+}
+
 fn startup_links(middle: i64) -> (Arc<Relinked>, Arc<Engine>, String, String) {
     let page = "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
         #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:14Z\n\
@@ -3817,12 +3821,9 @@ fn startup_links(middle: i64) -> (Arc<Relinked>, Arc<Engine>, String, String) {
     ));
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
     let page = engine.playlist().unwrap();
-    let old = page.lines().filter(|s| s.ends_with(".ts")).nth(1).unwrap();
+    let old = segment_links(&page)[1];
     let page = source.replace_middle(&engine, 100, 103, "");
-    assert_ne!(
-        old,
-        page.lines().filter(|s| s.ends_with(".ts")).nth(1).unwrap()
-    );
+    assert_ne!(old, segment_links(&page)[1]);
     (source, engine, old.to_owned(), page)
 }
 
@@ -3834,7 +3835,7 @@ fn an_original_link_can_measure_the_startup_clock_before_its_replacement() {
                 for order in [[0, 1], [1, 0]] {
                     let middle = (100 + spacing) * timing::HZ / 10;
                     let (source, engine, old, page) = startup_links(middle);
-                    let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+                    let names = segment_links(&page);
                     let [a, b] = order.map(|i| (names[i], [10 * timing::HZ, middle][i]));
                     let links = [(old.as_str(), middle), a, b];
                     let check = |engine: &Arc<Engine>, &(link, expected): &(&str, i64)| {
@@ -3862,7 +3863,7 @@ fn an_original_link_can_measure_the_startup_clock_before_its_replacement() {
 
 fn check_startup(order: [usize; 3], slide: usize, first: u64) {
     let (source, engine, old, page) = startup_links(14 * timing::HZ);
-    let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+    let names = segment_links(&page);
     let read =
         |engine: &Arc<Engine>, name| timing::first_video(&engine.segment(name).unwrap()).unwrap();
     // Any clock origin works, but the spacing and both links must agree.
@@ -3880,6 +3881,45 @@ fn check_startup(order: [usize; 3], slide: usize, first: u64) {
         source.replace_middle(engine, first, first + 3, "");
     });
     assert_eq!(read(&engine, &old), start.unwrap() + 4 * timing::HZ);
+}
+
+#[test]
+fn a_retired_startup_anchor_keeps_spacing_after_a_skipped_replacement() {
+    for spacing in [44, 36] {
+        for order in [[0, 1, 2], [0, 2, 1]] {
+            for start in 102..=104 {
+                for slide in 0..=order.len() {
+                    let times = [0, 40, 80, 80 + spacing].map(|t| t * timing::HZ / 10);
+                    let source = Relinked::with_times(
+                        "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
+                         #EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:04Z\n\
+                         #EXTINF:4,\n101.ts\n#EXTINF:4,\n102.ts\n"
+                            .into(),
+                        times,
+                    );
+                    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+                    let old = engine.playlist().unwrap();
+                    let page = source.replace_middle(&engine, 101, 103, "");
+                    let original = segment_links(&old);
+                    let current = segment_links(&page);
+                    assert_ne!(original[1], current[0]);
+                    // 100 supplies the clock. Skip the replacement at 101.
+                    let names = [original[0], current[1], current[2]];
+                    let check = |engine: &Arc<Engine>, i: usize| {
+                        let clip = engine.segment(names[i]).unwrap();
+                        assert_eq!(
+                            timing::first_video(&clip),
+                            Some([times[0], times[2], times[3]][i]),
+                            "{order:?} spacing={spacing} start={start} slide={slide} i={i}"
+                        );
+                    };
+                    source.check_across_slide(engine, order, slide, check, |source, engine| {
+                        source.replace_middle(engine, start, start + 2, "");
+                    });
+                }
+            }
+        }
+    }
 }
 
 #[test]
