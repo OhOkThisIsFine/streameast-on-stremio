@@ -590,9 +590,6 @@ impl State {
             *available = (*available).max(span);
         }
         self.used.retain(|s| view.links.contains_key(s));
-        if self.last_access.is_none() {
-            self.last_access = Some(now);
-        }
         let body = view.body.clone();
         self.view = Some(view);
         body
@@ -1107,6 +1104,14 @@ impl Engine {
     }
     pub fn playlist(self: &Arc<Self>) -> Result<String> {
         let _guard = self.reload.lock().unwrap();
+        let body = self.load_playlist()?;
+        // A player can still be polling during a stall. Even a cached page
+        // promises its URLs for another window after this request finishes.
+        self.state.lock().unwrap().last_access = Some(Instant::now());
+        Ok(body)
+    }
+
+    fn load_playlist(self: &Arc<Self>) -> Result<String> {
         let (current, pending, old) = {
             let s = self.state.lock().unwrap();
             (s.active, s.pending, s.view.clone())
@@ -1916,7 +1921,6 @@ impl Engine {
                 s.counters.shortfall = None;
                 s.counters.gap = None;
                 s.last_media = None;
-                s.last_access = Some(Instant::now());
                 s.clear_failures();
                 s.preferred = None;
                 s.generation += 1;

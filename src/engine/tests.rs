@@ -2188,6 +2188,22 @@ fn same_source_pts_reset_is_corrected_and_repeat_reads_are_stable() {
     assert_eq!(e.status()["emergencySwitches"], 0);
 }
 #[test]
+fn a_successful_reload_keeps_the_returned_playlist_available() {
+    for cached in [false, true] {
+        let (feeds, e) = playing();
+        feeds.fail.store(cached, Ordering::Relaxed);
+        // A request in progress prevents expiry. A returned playlist, even
+        // an unchanged one, must still be usable after the request completes.
+        e.state.lock().unwrap().last_access = Some(Instant::now() - interval(17.0 * DURATION));
+        let page = e.playlist().unwrap();
+        e.expire();
+        assert!(e.active(), "cached={cached}");
+        feeds.fail.store(false, Ordering::Relaxed);
+        assert!(!e.segment(page.lines().last().unwrap()).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn regressions_stay_hidden_and_idle_data_expires() {
     let (feeds, e) = playing();
     feeds.edge.store(99, Ordering::Relaxed);

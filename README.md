@@ -59,7 +59,8 @@ Select **Copy URL & open Addons → Add addon**. Enter `http://127.0.0.1:7000/ma
 **Only see Sync Add-ons?** Update Stremio if you’re on [1.13.0](https://github.com/Stremio/stremio-bugs/issues/2967#issuecomment-7186613193). For setup on another device, use the [same Stremio account and profile](https://stremio.zendesk.com/hc/en-us/articles/41722785066642-Which-Supporter-features-work-on-my-device) as the TV. Run the helper there too, since `127.0.0.1` points to that device.
 
 - **Android phone** — Tap **Open in Stremio Web**, sign in and select **Install**.
-- **Computer** — Check that the helper shows port `7000`. If it uses another port, use the phone or install directly on the TV. Otherwise, in Stremio Desktop open **Add-ons → Add add-on**, paste the HTTP URL above and select **Install**.
+- **Windows or Linux** — In Stremio Desktop, open **Add-ons → Add add-on**, paste the HTTP URL above and select **Install**.
+- **Mac** — Select **StreamEast → Copy Add-on URL** in the menu bar. Paste it into **Add-ons → Add add-on** in Stremio Desktop. If the address matches the TV URL above, select **Install**. If the port differs, use the phone or install directly on the TV.
 
 On the TV, select **Sync Add-ons** or restart Stremio. You can now stop the phone or computer helper.
 

@@ -44,7 +44,7 @@ The Windows installer stages a separate worker and private Node runtime for each
 
 Since 2.1.0, the worker keeps the same local playback URL and transfers the feed, playlist, clocks and cached segments to a compatible replacement through private process pipes. If playback advances during transfer, it retries with fresh state. The current stream stays with its worker if the transfer fails or a rollback target cannot handle HTTP HEAD requests without advancing playback. The launcher itself updates on the next desktop start.
 
-The helper waits for active playlist and media reads to finish before expiring playback. A new session starts with a fresh playback clock. Once the game and its previously advertised segments expire, the helper releases the replacement playback process. Reopening the same playlist URL starts a fresh source lookup.
+The helper waits for active playlist and media reads to finish before expiring playback. Each successful playlist response keeps the session available for another playlist window, even if the stream has stalled. A new session starts with a fresh playback clock. Once the game and its previously advertised segments expire, the helper releases the replacement playback process. Reopening the same playlist URL starts a fresh source lookup.
 
 In diagnostics, `playback[].engineVersion` identifies the code serving the game. The top-level version belongs to the catalog worker. `updating` indicates a transfer in progress. `liveUpdates` and `rejectedUpdates` count accepted and rejected transfers.
 
