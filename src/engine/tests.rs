@@ -3689,6 +3689,8 @@ fn numbered_playlist(last_pts: i64) -> (Arc<Relinked>, Arc<Engine>, String) {
             ("101.ts", last_pts),
             ("original-102.ts", 8 * timing::HZ),
             ("original-103.ts", 12 * timing::HZ),
+            ("rounded-102.ts", 8 * timing::HZ + timing::HZ / 25),
+            ("rounded-103.ts", 12 * timing::HZ + timing::HZ / 25),
             ("continued-102.ts", 5 * timing::HZ),
             ("continued-103.ts", 9 * timing::HZ),
         ],
@@ -3762,7 +3764,7 @@ fn a_replacement_can_return_to_the_original_stream_or_continue() {
     for order in THREE_GET_ORDERS {
         for slide in 0..=order.len() {
             for start in 101..=104 {
-                for encoder in ["original", "continued"] {
+                for encoder in ["original", "continued", "rounded"] {
                     for replay in [false, true] {
                         check_replacement(order, slide, start, encoder, replay);
                     }
@@ -3805,9 +3807,15 @@ fn check_replacement(order: [usize; 3], slide: usize, start: u64, encoder: &str,
         .collect();
     assert_ne!(old, names[0]);
     let check = |engine: &Arc<Engine>, i: usize| {
+        // The original encoder can resume one frame after the rounded EXTINF.
+        let spacing = if encoder == "rounded" && i > 0 {
+            timing::HZ / 25
+        } else {
+            0
+        };
         assert_eq!(
             read(engine, names[i]),
-            (i as i64 + 1) * 4 * timing::HZ,
+            (i as i64 + 1) * 4 * timing::HZ + spacing,
             "{encoder} {order:?} slide={slide} start={start} replay={replay} i={i}"
         );
     };
@@ -3880,6 +3888,46 @@ fn a_new_link_for_the_last_sequence_preserves_the_decoder_clock() {
     assert_eq!(read(moved), 0);
     assert_eq!(read(old), 0);
     assert_eq!(read(names.next().unwrap()), 8 * timing::HZ);
+}
+
+#[test]
+fn a_discontinuity_survives_multiple_slides_before_the_next_read() {
+    for order in [[1, 0], [0, 1]] {
+        let source = Arc::new(Relinked(
+            Mutex::new(
+                "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
+                #EXT-X-DISCONTINUITY\n#EXTINF:4,\n101.ts\n#EXTINF:4,\n102.ts\n"
+                    .into(),
+            ),
+            vec![("101.ts", timing::HZ), ("102.ts", 5 * timing::HZ)],
+        ));
+        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+        let page = engine.playlist().unwrap();
+        let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+        assert_eq!(
+            timing::first_video(&engine.segment(names[0]).unwrap()),
+            Some(0)
+        );
+        for start in [101, 102] {
+            let mut body =
+                format!("#EXT-X-MEDIA-SEQUENCE:{start}\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n");
+            for n in start..start + 3 {
+                body.push_str(&format!("#EXTINF:4,\n{n}.ts\n"));
+            }
+            *source.0.lock().unwrap() = body;
+            engine.playlist().unwrap();
+        }
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), source).unwrap();
+        for i in order {
+            let clip = engine.segment(names[i + 1]).unwrap();
+            assert_eq!(
+                timing::first_video(&clip),
+                Some([4, 8][i] * timing::HZ),
+                "{order:?} i={i}"
+            );
+        }
+    }
 }
 
 #[test]
