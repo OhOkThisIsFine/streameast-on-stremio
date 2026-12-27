@@ -2077,6 +2077,35 @@ impl Sliding {
 }
 
 #[test]
+fn a_slide_retains_the_clock_before_the_first_completed_get() {
+    for slide in [false, true] {
+        let feeds = Arc::new(Sliding {
+            numbered_primary: true,
+            reset: true,
+            ..Sliding::default()
+        });
+        // The encoder restarts at clip 3. Its GET finishes before clip 2.
+        feeds.a.store(2, Ordering::Relaxed);
+        let e = Engine::new(vec![broadcast(PRIMARY, &[])], feeds.clone());
+        let page = e.playlist().unwrap();
+        let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+        assert_eq!(timing::first_video(&e.segment(names[1]).unwrap()), Some(0));
+        if slide {
+            feeds.a.store(3, Ordering::Relaxed);
+            e.playlist().unwrap();
+            assert!(e.state.lock().unwrap().retired.contains_key(names[0]));
+        }
+        let first = e.segment(names[0]).unwrap();
+        assert_eq!(
+            timing::first_video(&first),
+            Some((-4 * timing::HZ) & timing::MASK)
+        );
+        assert_eq!(e.segment(names[0]).unwrap(), first);
+        assert_eq!(e.state.lock().unwrap().last, names[1]);
+    }
+}
+
+#[test]
 fn a_dated_reload_does_not_repeat_clips_before_a_discontinuity() {
     struct Break(AtomicBool);
     impl Loader for Break {

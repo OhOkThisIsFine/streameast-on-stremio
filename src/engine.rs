@@ -310,6 +310,10 @@ fn advance(pts: i64, segment: &Segment) -> i64 {
     (pts + (duration_ticks(segment) & timing::MASK)) & timing::MASK
 }
 
+fn rewind(pts: i64, segment: &Segment) -> i64 {
+    (pts - duration_ticks(segment)) & timing::MASK
+}
+
 fn delta(expected: i64, raw: i64) -> i64 {
     let half = (timing::MASK + 1) / 2;
     ((expected - raw + half) & timing::MASK) - half
@@ -688,6 +692,22 @@ impl State {
         }
         let (output, shift) = shifted(&clip.bytes, self.shift);
         self.shift = shift;
+        // At startup a later GET can supply the first clock. Record earlier
+        // positions now, while the playlist still contains their durations.
+        if expected.is_none()
+            && let Some(raw) = pts
+        {
+            let mut start = (raw + shift) & timing::MASK;
+            for earlier in before.iter().rev() {
+                if self.shifts.contains_key(&earlier.name)
+                    || self.pending_pts.contains_key(&earlier.name)
+                {
+                    break;
+                }
+                start = rewind(start, earlier);
+                self.pending_pts.insert(earlier.name.clone(), start);
+            }
+        }
         self.next_pts = pts.map(|t| advance(t + shift, item));
         self.pending_pts.remove(&item.name);
         self.shifts.insert(item.name.clone(), shift);
@@ -1427,11 +1447,11 @@ impl Engine {
                 .take_while(|seg| seg.discontinuity == item.discontinuity)
                 .filter(|seg| s.used.contains(&seg.name))
                 .find_map(|seg| s.shifts.get(&seg.name).copied());
-            let expected = s.pending_pts.get(name).copied().or_else(|| {
-                Some(span.iter().fold(s.next_pts?, |pts, segment| {
-                    (pts - duration_ticks(segment)) & timing::MASK
-                }))
-            });
+            let expected = s
+                .pending_pts
+                .get(name)
+                .copied()
+                .or_else(|| Some(span.iter().fold(s.next_pts?, rewind)));
             // Without a shift from this continuity period, even a small
             // clock reset needs correction. Zero is a valid measured shift.
             let offset = if let (Some(expected), Some(raw)) =
