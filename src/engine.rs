@@ -170,6 +170,14 @@ impl Peer {
     fn verified(&self) -> bool {
         self.evidence.as_ref().is_some_and(Evidence::verified)
     }
+    fn matching_clip(&self, main: &View, clip: &Segment) -> Option<&Segment> {
+        self.evidence.as_ref()?.locate_in(
+            &main.window.segments,
+            clip,
+            &self.raw.as_ref()?.window,
+            false,
+        )
+    }
     fn headroom(&self) -> f64 {
         self.raw.as_ref().map_or(f64::NEG_INFINITY, |v| {
             v.window.duration() - 3.0 * v.window.target - self.latency
@@ -395,15 +403,28 @@ impl State {
             .unwrap_or(primary.transfer);
         self.runway() > target / 2.0 + primary.latency + retry.as_secs_f64() + replacement
     }
+    fn has_aligned_backup(&self, current: usize) -> bool {
+        let Some(view) = &self.view else { return false };
+        let last = self.last_played(view);
+        let next = next_live_clip(view, last, self.awaiting_cut);
+        self.peers.iter().enumerate().any(|(i, p)| {
+            if i == current || !p.healthy() {
+                return false;
+            }
+            // A backup aligned right up to the last clip can still supply
+            // its successor after one playlist refresh.
+            p.matching_clip(view, &next).is_some()
+                || last
+                    .and_then(|clip| p.matching_clip(view, clip))
+                    .zip(p.raw.as_ref())
+                    .is_some_and(|(item, raw)| item == raw.edge())
+        })
+    }
     fn defer_error(&mut self, current: usize, target: f64, retry: Duration) -> bool {
         if self.peers.len() > 1
             && !self.pending
             && self.can_retry(current, target, retry)
-            && !self
-                .peers
-                .iter()
-                .enumerate()
-                .any(|(i, p)| i != current && p.healthy() && p.verified())
+            && !self.has_aligned_backup(current)
         {
             self.counters.deferred += 1;
             return true;
@@ -1621,12 +1642,22 @@ impl Engine {
         if s.probing || s.last.is_empty() {
             return;
         }
+        let playing = s
+            .view
+            .as_ref()
+            .and_then(|view| s.last_played(view).map(|last| (view, last)));
         let Some((i, peer)) = s
             .peers
             .iter()
             .enumerate()
             .filter(|(i, p)| {
-                if Some(*i) == s.active || reference.is_none() && !p.verified() {
+                // If the anchor slid out, leave the next probe for a new
+                // comparison on the segment GET, within the sample budget.
+                if Some(*i) == s.active
+                    || reference.is_none()
+                        && !playing
+                            .is_some_and(|(view, last)| p.matching_clip(view, last).is_some())
+                {
                     return false;
                 }
                 let interval = p.raw.as_ref().map_or(0.0, |v| {
@@ -1791,12 +1822,10 @@ impl Engine {
         // where playback stopped. Never make an emergency cut past it.
         let ending = cause == "ended";
         let next_clip = |last: Option<&Segment>, awaiting_cut: bool| {
-            if awaiting_cut && !ending {
-                // A second failure before the first GET must not replay an
-                // earlier broadcast behind a fresh local timestamp.
-                old.window.segments[0].clone()
+            if ending {
+                successor(old.edge())
             } else {
-                successor(last.filter(|_| !ending).unwrap_or_else(|| old.edge()))
+                next_live_clip(old, last, awaiting_cut)
             }
         };
         let mut order: Vec<usize>;
@@ -1829,13 +1858,10 @@ impl Engine {
             let after = next_clip(s.last_played(old), s.awaiting_cut);
             for &idx in &order {
                 let peer = &s.peers[idx];
-                if let (Some(view), Some(proof), Some(checked)) =
-                    (&peer.raw, &peer.evidence, peer.checked)
+                if let (Some(view), Some(checked)) = (&peer.raw, peer.checked)
                     && peer.healthy()
                     && checked.elapsed().as_secs_f64() < view.window.target / 2.0
-                    && proof
-                        .locate_in(&old.window.segments, &after, &view.window, false)
-                        .is_some()
+                    && peer.matching_clip(old, &after).is_some()
                 {
                     ready.insert(idx, None);
                 }
@@ -2088,6 +2114,16 @@ impl Engine {
             }
         }
         bail!("no advancing source")
+    }
+}
+
+fn next_live_clip(old: &View, last: Option<&Segment>, awaiting_cut: bool) -> Segment {
+    if awaiting_cut {
+        // A second failure before the first GET must not replay an
+        // earlier broadcast behind a fresh local timestamp.
+        old.window.segments[0].clone()
+    } else {
+        successor(last.unwrap_or_else(|| old.edge()))
     }
 }
 

@@ -20,12 +20,14 @@ impl Segment {
     }
 
     pub(crate) fn can_follow(&self, last: &Self) -> bool {
+        if self.discontinuity != last.discontinuity {
+            return self.discontinuity > last.discontinuity;
+        }
         let (Some(start), Some(previous)) = (self.clock, last.clock) else {
             return true;
         };
         let expected = previous + last.duration;
-        self.discontinuity != last.discontinuity
-            || Self::same_clock(start, expected)
+        Self::same_clock(start, expected)
             // A sliding window can have already lost the exact successor.
             || (start > expected && self.sequence.zip(last.sequence).is_some_and(|(n, prev)| n.saturating_sub(prev) > 1))
     }

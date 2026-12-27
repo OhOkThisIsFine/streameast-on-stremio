@@ -209,11 +209,7 @@ impl View {
     pub fn stabilize(&mut self, prev: &View) -> bool {
         let reopening = !prev.window.live && self.window.live;
         if let (Some(a), Some(b)) = (prev.edge().sequence, self.edge().sequence) {
-            self.stabilize_numbered(prev);
-            if b < a
-                || (b == a && reopening)
-                || self.edge().discontinuity < prev.edge().discontinuity
-            {
+            if !self.stabilize_numbered(prev) || b < a || (b == a && reopening) {
                 return false;
             }
             let first = prev.window.segments[0].sequence;
@@ -253,17 +249,29 @@ impl View {
         true
     }
 
-    fn stabilize_numbered(&mut self, prev: &View) {
+    fn stabilize_numbered(&mut self, prev: &View) -> bool {
+        let Some(first) = prev.window.segments[0].sequence else {
+            return false;
+        };
+        let mut current = true;
         // Signed URLs and the position of program-date tags can both change on a slide.
         for s in &mut self.window.segments {
-            let Some(old) = prev
-                .window
-                .segments
-                .iter()
-                .find(|o| o.sequence.is_some() && o.sequence == s.sequence)
-            else {
+            let Some(sequence) = s.sequence else {
+                return false;
+            };
+            let Some(index) = sequence.checked_sub(first) else {
                 continue;
             };
+            // A later break can hide a rollback at the actual successor.
+            // Keep matching names for isolated reads even on a stale page.
+            let Some(old) = usize::try_from(index)
+                .ok()
+                .and_then(|i| prev.window.segments.get(i))
+            else {
+                current &= s.discontinuity >= prev.edge().discontinuity;
+                continue;
+            };
+            current &= s.sequence == old.sequence && s.discontinuity == old.discontinuity;
             if old.name == s.name || !s.same_timing(old) {
                 continue;
             }
@@ -279,6 +287,7 @@ impl View {
             s.name = old.name.clone();
             self.links.insert(s.name.clone(), url);
         }
+        current
     }
 
     fn matches_clip(&self, clip: &Segment, prev: &View, old: &Segment) -> bool {

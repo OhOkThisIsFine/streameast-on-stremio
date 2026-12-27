@@ -895,6 +895,7 @@ fn a_mirror_successor_must_respect_known_program_dates() {
         ended: AtomicBool,
         start: &'static str,
         reset: i8,
+        later_break: bool,
     }
     impl Loader for Dated {
         fn resolve(&self, _: &provider::Backup) -> Option<provider::PlaylistUrl> {
@@ -930,8 +931,14 @@ fn a_mirror_successor_must_respect_known_program_dates() {
                 (PRIMARY, -1) => "#EXT-X-DISCONTINUITY-SEQUENCE:1\n",
                 _ => "",
             };
-            Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{seq}\n\
-                {reset}#EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:{start}Z\n#EXTINF:4,\n{seq}.ts\n{end}").into_bytes())
+            let mut page = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{seq}\n\
+                {reset}#EXT-X-PROGRAM-DATE-TIME:2026-12-26T12:00:{start}Z\n#EXTINF:4,\n{seq}.ts\n{end}"
+            );
+            if self.later_break && url == SECONDARY {
+                page += "#EXT-X-DISCONTINUITY\n#EXTINF:4,\n102.ts\n";
+            }
+            Ok(page.into_bytes())
         }
     }
     for (start, reset, accepted) in [
@@ -944,11 +951,12 @@ fn a_mirror_successor_must_respect_known_program_dates() {
         ("00", 1, true),
         ("00", -1, false),
     ] {
-        for ended in [true, false] {
+        for (ended, later_break) in [(true, false), (false, false), (true, true), (false, true)] {
             let loader = Arc::new(Dated {
                 ended: false.into(),
                 start,
                 reset,
+                later_break,
             });
             let engine = Engine::new(vec![broadcast(PRIMARY, &[SECONDARY])], loader.clone());
             let first = engine.playlist().unwrap();
@@ -959,7 +967,7 @@ fn a_mirror_successor_must_respect_known_program_dates() {
             assert_eq!(
                 engine.state.lock().unwrap().peers[0].url == SECONDARY,
                 accepted,
-                "{start} reset {reset} ended {ended}"
+                "{start} reset {reset} ended {ended} later_break {later_break}"
             );
             assert_eq!(page.contains("#EXT-X-ENDLIST"), ended && !accepted);
         }
@@ -2774,6 +2782,41 @@ fn refreshing_an_expired_successor_does_not_wait_for_an_unrelated_probe() {
     let _ = release.send(());
     assert!(result.recv_timeout(SOCKET_TIMEOUT).unwrap().is_ok());
     assert_eq!(e.status()["seamlessSwitches"], 1);
+}
+
+#[test]
+fn unusable_standby_evidence_cannot_suppress_a_primary_retry() {
+    let (feeds, e) = playing_with_verified_peer(100);
+    // Playlist probes keep the standby live, but its 15-clip window
+    // eventually loses the durations between the sample and the edge.
+    for n in 101..=116 {
+        feeds.edge.store(n, Ordering::Relaxed);
+        feeds.backup.store(n, Ordering::Relaxed);
+        let next = Loaded::load(feeds.as_ref(), &SECONDARY.into(), 1);
+        assert!(e.state.lock().unwrap().update_standby(1, next));
+        let page = e.playlist().unwrap();
+        e.segment(page.lines().last().unwrap()).unwrap();
+    }
+    feeds.edge.store(117, Ordering::Relaxed);
+    feeds.backup.store(117, Ordering::Relaxed);
+    {
+        let mut s = e.state.lock().unwrap();
+        s.probing = false;
+        s.peers[1].checked = None;
+    }
+    e.probe(None);
+    {
+        let mut s = e.state.lock().unwrap();
+        assert!(!s.probing && s.peers[1].checked.is_none());
+        s.probing = true;
+    }
+    *feeds.on_primary_playlist.lock().unwrap() = Some(Box::new(|| bail!("one failed read")));
+    e.playlist().unwrap();
+    assert_eq!(e.status()["activeSource"], 1);
+    assert_eq!(e.status()["playlistRecoveries"], 1);
+    feeds.fail.store(true, Ordering::Relaxed);
+    e.playlist().unwrap();
+    assert_eq!(e.status()["activeSource"], 1);
 }
 
 #[test]

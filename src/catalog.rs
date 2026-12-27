@@ -114,15 +114,25 @@ mod desktop {
                 self.sites.permits(&source, &source),
                 "Unexpected page origin"
             );
-            let response = self.http.get(url).send()?.error_for_status()?;
+            let response = self.http.get(url).send()?;
             let destination =
                 origin(response.url()).ok_or_else(|| anyhow::anyhow!("Invalid destination"))?;
             ensure!(
                 self.sites.permits(&source, &destination),
                 "Unexpected page destination"
             );
-            Ok((destination, response.text()?))
+            Ok((destination, page_body(response)?))
         }
+    }
+
+    fn page_body(response: reqwest::blocking::Response) -> Result<String> {
+        // A partial page can contain the schedule heading but omit all cards.
+        ensure!(
+            response.status() == reqwest::StatusCode::OK,
+            "Unexpected page status {}",
+            response.status()
+        );
+        Ok(response.text()?)
     }
 
     pub fn discover(preferred: &str) -> Result<(Vec<String>, Vec<Event>)> {
@@ -309,6 +319,44 @@ mod desktop {
                 games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
                 ["Basketball", "Early", "Late", "Unknown", "Football"]
             );
+        }
+
+        #[test]
+        fn a_partial_page_does_not_count_as_an_empty_schedule() {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/nba-streams/", server.server_addr());
+            let worker = std::thread::spawn(move || {
+                for status in [206, 200] {
+                    let response =
+                        tiny_http::Response::from_string("<div class='se-live-matches'>")
+                            .with_status_code(status);
+                    server
+                        .recv_timeout(SOCKET_TIMEOUT)
+                        .unwrap()
+                        .unwrap()
+                        .respond(response)
+                        .unwrap();
+                }
+            });
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(SOCKET_TIMEOUT)
+                .build()
+                .unwrap();
+            let (_, games) = merge(vec![A.into(), B.into()], vec![], "", |page| {
+                if page == format!("{A}/") || page == format!("{B}/") {
+                    return Ok((page.trim_end_matches('/').into(), NBA.into()));
+                }
+                if page == format!("{A}/nba-streams/") {
+                    return Ok((A.into(), page_body(client.get(&url).send()?)?));
+                }
+                Ok((B.into(), card("final", "Final")))
+            })
+            .unwrap();
+            let empty = page_body(client.get(&url).send().unwrap()).unwrap();
+            assert!(parse_listing(&empty, false).unwrap().1.is_empty());
+            worker.join().unwrap();
+            assert_eq!(games.len(), 1);
         }
 
         #[test]

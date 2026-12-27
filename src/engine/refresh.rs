@@ -29,14 +29,7 @@ impl Engine {
             };
             let peer = &s.peers[i];
             // Leave an already verified alternate's immediate recovery path intact.
-            let retry = playing
-                && previous.window.live
-                && !s.pending
-                && !s
-                    .peers
-                    .iter()
-                    .enumerate()
-                    .any(|(j, p)| i != j && p.healthy() && p.verified());
+            let retry = playing && previous.window.live && !s.pending && !s.has_aligned_backup(i);
             // Waiting for the full deadline is safe only if we could still
             // defer a switch and afford the player's next reload afterwards.
             let delay = if retry && !s.can_retry(i, target, limit) {
