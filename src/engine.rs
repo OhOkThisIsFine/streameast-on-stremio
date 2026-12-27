@@ -825,19 +825,26 @@ impl State {
     // The first response on either side of a slide can reveal an unmarked
     // encoder reset. Offer that correction to its pending neighbours without
     // letting a retired GET move the live cursor or change a served clip.
-    fn complete_estimates(&mut self, period: u64, shift: Option<i64>) {
-        for e in self
-            .estimates
-            .values_mut()
-            .filter(|e| e.waiting && e.period == period)
-        {
-            if e.shift.is_none() {
-                e.shift = shift;
-            } else if e.original.is_none() {
-                e.original = shift;
+    fn complete_estimates(&mut self, period: u64, clock: Option<(i64, i64)>) {
+        let mut clips = Vec::new();
+        for (name, e) in &mut self.estimates {
+            if !e.waiting || e.period != period {
+                continue;
             }
             e.waiting = false;
+            let Some((time, shift)) = clock else { continue };
+            if e.shift.is_none() {
+                // The first measurement sets the origin for this period's
+                // rounding errors, even for clips outside the live window.
+                e.shift = Some(shift);
+                if let Some(&start) = self.pending_pts.get(name) {
+                    clips.push((delta(start, time), e));
+                }
+            } else if e.original.is_none() {
+                e.original = Some(shift);
+            }
         }
+        Estimate::measure_spans(clips, Span::EMPTY);
     }
 
     fn estimate_earlier(
@@ -877,9 +884,9 @@ impl State {
             );
             following = earlier;
         }
-        // When the previous GET already established the clock, remember_pts
-        // projected these starts forwards, not back from the latest GET.
-        if forward.rounding != 0 {
+        // Only a prior GET in the same period can establish a forward
+        // span. Across a cut the latest GET is the measured origin.
+        if prior.is_some() && forward.rounding != 0 {
             for item in clips
                 .iter()
                 .take_while(|s| s.discontinuity == next.discontinuity)
@@ -1147,18 +1154,7 @@ impl State {
                 && !e.unmeasured_relink
                 && Some(shift) != e.shift
             {
-                if e.shift.is_none() {
-                    let clips = self
-                        .estimates
-                        .iter_mut()
-                        .filter(|(_, other)| other.waiting && other.period == e.period)
-                        .filter_map(|(key, other)| {
-                            Some((delta(*self.pending_pts.get(key)?, time), other))
-                        })
-                        .collect();
-                    Estimate::measure_spans(clips, Span::EMPTY);
-                }
-                self.complete_estimates(e.period, Some(shift));
+                self.complete_estimates(e.period, Some((time, shift)));
             }
         }
         self.estimates.remove(name);
@@ -1204,7 +1200,8 @@ impl State {
         let span = expected.map_or(Span::EMPTY, |_| {
             self.span_to(&segments[first_unseen], prior)
         });
-        if !self.awaiting_cut
+        if expected.is_some()
+            && !self.awaiting_cut
             && let Some(anchor) = reference
             && anchor.discontinuity != item.discontinuity
         {
@@ -1272,7 +1269,7 @@ impl State {
         }
         let following = pts
             .filter(|_| !crosses_relink && exact.is_none())
-            .map(|_| shift);
+            .map(|raw| ((raw + shift) & timing::MASK, shift));
         self.complete_estimates(item.discontinuity, following);
         self.estimate_earlier(skipped, item, shift, earlier_shift, span);
         if pts.is_some() && !self.relinked.contains(&item.name) {

@@ -3682,6 +3682,14 @@ impl Loader for Relinked {
 }
 
 impl Relinked {
+    fn with_times<const N: usize>(playlist: String, raw: [i64; N]) -> Arc<Self> {
+        let names = ["100.ts", "101.ts", "102.ts", "103.ts"];
+        Arc::new(Self(
+            Mutex::new(playlist),
+            names[..N].iter().copied().zip(raw).collect(),
+        ))
+    }
+
     fn replace_middle(&self, engine: &Arc<Engine>, first: u64, last: u64, encoder: &str) -> String {
         let mut page = format!("#EXT-X-MEDIA-SEQUENCE:{first}\n");
         let prefix = format!("{encoder}-");
@@ -4032,13 +4040,7 @@ fn check_slide<const N: usize>(
         }
         page
     };
-    let source = Arc::new(Relinked(
-        Mutex::new(playlist(100)),
-        ["100.ts", "101.ts", "102.ts", "103.ts"]
-            .into_iter()
-            .zip(raw)
-            .collect(),
-    ));
+    let source = Relinked::with_times(playlist(100), raw);
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
     let page = engine.playlist().unwrap();
     let links: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
@@ -4201,7 +4203,26 @@ fn a_new_period_keeps_measured_spacing_across_a_slide() {
     check_discontinuity(2, [0, rounded, timing::HZ], &[[2, 0, 1], [2, 1, 0]]);
 }
 
-fn check_discontinuity(cut: usize, raw: [i64; 3], orders: &[[usize; 3]]) {
+#[test]
+fn rounding_after_a_cut_starts_at_the_measured_clip_in_that_period() {
+    // 103 may establish the clock before 101. Count both rounded durations
+    // back to 101, never the single duration from the previous encoder.
+    for spacing in [36, 44] {
+        let raw = [0, 0, spacing, 2 * spacing].map(|t| t * timing::HZ / 10);
+        for [a, b, c] in THREE_GET_ORDERS {
+            let [x, y, z] = [a + 1, b + 1, c + 1];
+            check_discontinuity(
+                1,
+                raw,
+                &[[0, x, y, z], [x, 0, y, z], [x, y, 0, z], [x, y, z, 0]],
+            );
+            // The same clock can arrive late on the other side of a cut.
+            check_discontinuity(3, [0, raw[2], raw[3], 0], &[[3, a, b, c]]);
+        }
+    }
+}
+
+fn check_discontinuity<const N: usize>(cut: usize, raw: [i64; N], orders: &[[usize; N]]) {
     for &order in orders {
         for first in 0..=order.len() {
             for second in first..=order.len() {
@@ -4211,11 +4232,8 @@ fn check_discontinuity(cut: usize, raw: [i64; 3], orders: &[[usize; 3]]) {
     }
 }
 
-fn check_cut(cut: usize, raw: [i64; 3], order: [usize; 3], slides: [usize; 2]) {
-    let source = Arc::new(Relinked(
-        Mutex::new(String::new()),
-        vec![("101.ts", raw[1]), ("102.ts", raw[2])],
-    ));
+fn check_cut<const N: usize>(cut: usize, raw: [i64; N], order: [usize; N], slides: [usize; 2]) {
+    let source = Relinked::with_times(String::new(), raw);
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
     #[cfg(feature = "desktop")]
     let mut engine = engine;
@@ -4225,7 +4243,7 @@ fn check_cut(cut: usize, raw: [i64; 3], order: [usize; 3], slides: [usize; 2]) {
             "#EXT-X-MEDIA-SEQUENCE:{}\n#EXT-X-DISCONTINUITY-SEQUENCE:{period}\n",
             100 + start
         );
-        for i in start..start + 3 {
+        for i in start..start + N {
             if i == cut && i > start {
                 body.push_str("#EXT-X-DISCONTINUITY\n");
             }
@@ -4256,7 +4274,7 @@ fn check_cut(cut: usize, raw: [i64; 3], order: [usize; 3], slides: [usize; 2]) {
         assert_eq!(
             timing::first_video(&clip),
             Some((raw[i] + shift) & timing::MASK),
-            "cut={cut} {order:?} slides={slides:?} i={i} read={read}"
+            "cut={cut} {order:?} slides={slides:?} i={i} read={read} raw={raw:?}"
         );
     }
 }
