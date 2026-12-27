@@ -259,6 +259,12 @@ struct State {
     // the same clip. Ordinary duration estimates can be rounded.
     #[cfg_attr(feature = "desktop", serde(default))]
     relinked: HashSet<String>,
+    // A replacement can be the only clip with a different transport clock.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    before_relink: Option<i64>,
+    // A delayed GET should use the same clock after a playlist slide.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    estimates: HashMap<String, Estimate>,
     // Before the first video timestamp, older URLs have only a position
     // relative to the beginning of the current playlist.
     #[cfg_attr(feature = "desktop", serde(default))]
@@ -292,6 +298,24 @@ struct State {
     preferred: Option<usize>,
     generation: u64,
 }
+
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
+struct Estimate {
+    shift: i64,
+    duration: i64,
+}
+
+impl Estimate {
+    fn offset(self, expected: i64, raw: i64) -> i64 {
+        if delta(expected, raw + self.shift).abs() < self.duration {
+            self.shift
+        } else {
+            delta(expected, raw)
+        }
+    }
+}
+
 enum MirrorRequest<'a> {
     Playlist,
     Continuation(&'a View),
@@ -591,6 +615,7 @@ impl State {
             buffer.evict(url);
             if !self.readers.contains_key(name) {
                 self.shifts.remove(name);
+                self.estimates.remove(name);
                 self.pending_pts.remove(name);
                 self.startup_offsets.remove(name);
             }
@@ -642,17 +667,46 @@ impl State {
 
     fn clear_live_timing(&mut self) {
         self.startup_offsets.clear();
-        let keep = |name: &String, _: &mut i64| {
-            self.retired.contains_key(name) || self.readers.contains_key(name)
-        };
-        self.pending_pts.retain(keep);
-        self.shifts.retain(keep);
+        let keep =
+            |name: &String| self.retired.contains_key(name) || self.readers.contains_key(name);
+        self.pending_pts.retain(|name, _| keep(name));
+        self.shifts.retain(|name, _| keep(name));
+        self.estimates.retain(|name, _| keep(name));
+        self.before_relink = None;
+    }
+
+    fn estimate(&mut self, item: &Segment, shift: i64) {
+        if !self.relinked.contains(&item.name) && !self.shifts.contains_key(&item.name) {
+            self.estimates.insert(
+                item.name.clone(),
+                Estimate {
+                    shift,
+                    duration: duration_ticks(item),
+                },
+            );
+        }
+    }
+
+    fn estimate_earlier(&mut self, clips: &[Segment], next: &Segment, shift: i64) {
+        for earlier in clips.iter().rev() {
+            if earlier.discontinuity != next.discontinuity {
+                break;
+            }
+            self.estimate(earlier, shift);
+        }
     }
 
     fn remember_startup(&mut self, clips: &[Segment], end: usize, view: &View) {
         let elapsed = clips[..end].iter().fold(0, advance);
         for offset in self.startup_offsets.values_mut() {
             *offset = (*offset - elapsed) & timing::MASK;
+        }
+        // Until the first video arrives, either side of a slide can set
+        // the clock. Durations on a continuous feed are estimates only.
+        let first = &view.window.segments[0];
+        if end > 0 && clips[end - 1].discontinuity == first.discontinuity {
+            self.estimate(first, 0);
+            self.estimate_earlier(&clips[..end], first, 0);
         }
         // Replaced links can fall on either side of the new window start.
         let mut offset = -elapsed & timing::MASK;
@@ -702,6 +756,8 @@ impl State {
                 if prior.name == moved.name || !same_position(prior, moved) {
                     continue;
                 }
+                self.estimates.remove(&prior.name);
+                self.estimates.remove(&moved.name);
                 self.relinked.insert(moved.name.clone());
                 if prior.name == self.last {
                     self.last.clone_from(&moved.name);
@@ -780,13 +836,17 @@ impl State {
             .is_some_and(|v| v.links.contains_key(name));
         let replay =
             (source.is_none() || !listed || self.active != source || self.used.contains(name))
-                .then(|| self.replay(name));
+                .then(|| {
+                    let offset = self.replay_shift(name, None);
+                    move |bytes: &Bytes| shifted(bytes, offset(timing::first_video(bytes))).0
+                });
         let readers = self.readers.get_mut(name).unwrap();
         *readers -= 1;
         if *readers == 0 {
             self.readers.remove(name);
             if !listed && !self.retired.contains_key(name) {
                 self.shifts.remove(name);
+                self.estimates.remove(name);
                 self.pending_pts.remove(name);
                 self.startup_offsets.remove(name);
             }
@@ -794,15 +854,22 @@ impl State {
         replay
     }
 
-    // Capture the final timing before pruning.
-    fn replay(&self, name: &str) -> impl FnOnce(&Bytes) -> Bytes + use<> {
-        let expected = self.pending_pts.get(name).copied();
+    // Capture timing before pruning. Only a delivery or a replacement URL
+    // has an exact time. For a late clip on the same clock, keep the measured
+    // spacing unless the difference amounts to a whole segment.
+    fn replay_shift(
+        &self,
+        name: &str,
+        projected: Option<i64>,
+    ) -> impl FnOnce(Option<i64>) -> i64 + use<> {
+        let expected = self.pending_pts.get(name).copied().or(projected);
+        let estimate = self.estimates.get(name).copied();
         let shift = self.shifts.get(name).copied().unwrap_or_default();
-        move |bytes| {
-            let offset = expected
-                .and_then(|pts| timing::first_video(bytes).map(|raw| delta(pts, raw)))
-                .unwrap_or(shift);
-            shifted(bytes, offset).0
+        move |pts| match (expected.zip(pts), estimate) {
+            (Some((expected, raw)), Some(e)) => e.offset(expected, raw),
+            (Some((expected, raw)), None) => delta(expected, raw),
+            (None, Some(e)) => e.shift,
+            (None, None) => shift,
         }
     }
 
@@ -811,6 +878,7 @@ impl State {
             self.pending_pts
                 .insert(name.into(), (raw + shift) & timing::MASK);
         }
+        self.estimates.remove(name);
         self.shifts.insert(name.into(), shift);
     }
 
@@ -840,10 +908,21 @@ impl State {
         // Parallel GETs can cross a cut or encoder reset out of order. next_pts
         // belongs to the first unseen clip, not necessarily the one that arrived.
         let pts = timing::first_video(&clip.bytes);
-        if self.awaiting_cut || exact.is_some() || (prior.is_none() && expected.is_some()) {
+        if exact.is_some() {
+            self.before_relink.get_or_insert(self.shift);
+        } else if let Some(original) = self.before_relink.take()
+            && let Some((expected, raw)) = expected.zip(pts)
+            && delta(expected, raw + original).abs() < delta(expected, raw + self.shift).abs()
+        {
+            // The original encoder resumed. Do not carry a one-off fix into it.
+            self.shift = original;
+        }
+        if self.awaiting_cut || exact.is_some() {
             self.shift = expected
                 .zip(pts)
                 .map_or(0, |(expected, raw)| delta(expected, raw));
+        } else if prior.is_none() && expected.is_some() {
+            self.shift = self.replay_shift(&item.name, expected)(pts);
         } else if let (Some(prior), Some(expected), Some(raw)) = (prior, expected, pts) {
             // Correct whole-segment errors without chasing rounding jitter.
             let error = delta(expected, raw + self.shift);
@@ -871,6 +950,13 @@ impl State {
             }
             self.resolve_startup(start);
         }
+        // Capture the following clock while the skipped clips are still in
+        // the playlist. Never borrow a correction across a cut or a new link.
+        self.estimate_earlier(
+            &before[first_unseen..],
+            item,
+            self.before_relink.unwrap_or(shift),
+        );
         self.next_pts = pts.map(|t| advance(t + shift, item));
         self.record_timing(&item.name, pts, shift);
         if let Some(last) = self.last_delivery
@@ -1629,30 +1715,9 @@ impl Engine {
             return Ok(replay(&clip.bytes));
         }
         if let Some(span) = s.through_cursor(name) {
-            // A reset can fall between two parallel requests. Check the later
-            // adjustment against the output clock without rewinding the cursor.
-            let offset = span
-                .iter()
-                .skip(1)
-                .take_while(|seg| seg.discontinuity == item.discontinuity)
-                .filter(|seg| s.used.contains(&seg.name))
-                .find_map(|seg| s.shifts.get(&seg.name).copied());
-            // Match the old URL on replay. For unchanged links, correct
-            // only a missing shift or a whole-clip reset.
             let projected = s.next_pts.map(|pts| span.iter().fold(pts, rewind));
-            let anchored = s.pending_pts.get(name).copied();
-            let expected = anchored.or(projected);
             let pts = timing::first_video(&clip.bytes);
-            let offset = if let (Some(expected), Some(raw)) = (expected, pts)
-                && (s.relinked.contains(name)
-                    || offset.is_none_or(|shift| {
-                        delta(expected, raw + shift).abs() >= duration_ticks(&item)
-                    })) {
-                delta(expected, raw)
-            } else {
-                offset.unwrap_or_default()
-            };
-            let (output, shift) = shifted(&clip.bytes, offset);
+            let (output, shift) = shifted(&clip.bytes, s.replay_shift(name, projected)(pts));
             s.record_timing(name, pts, shift);
             s.used.insert(name.into());
             s.counters.delivered += clip.bytes.len() as u64;

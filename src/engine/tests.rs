@@ -3659,8 +3659,15 @@ struct Relinked(Mutex<String>, i64);
 impl Loader for Relinked {
     fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
         if url.ends_with(".ts") {
-            // A partial reset is smaller than a full clip.
-            return Ok(packet(if url.ends_with("101.ts") { self.1 } else { 0 }));
+            return Ok(packet(if url.ends_with("101.ts") {
+                self.1
+            } else if url.ends_with("original-102.ts") {
+                8 * timing::HZ
+            } else if url.ends_with("continued-102.ts") {
+                self.1 + 4 * timing::HZ
+            } else {
+                0
+            }));
         }
         let page = self.0.lock().unwrap();
         Ok(format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n{page}").into_bytes())
@@ -3687,19 +3694,63 @@ fn unchanged_clips_keep_their_measured_spacing_in_either_order() {
     // One frame beyond the rounded duration at 25 fps, not a clock reset.
     let second = 4 * timing::HZ + timing::HZ / 25;
     for order in [[0, 1], [1, 0]] {
-        let source = Arc::new(Relinked(
-            Mutex::new(
-                "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n#EXTINF:4,\n101.ts\n".into(),
-            ),
-            second,
-        ));
-        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source);
-        let page = engine.playlist().unwrap();
-        let links: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
-        for i in order.into_iter().chain([0, 1]) {
-            let clip = engine.segment(links[i]).unwrap();
-            assert_eq!(timing::first_video(&clip), Some([0, second][i]));
+        // Reload before, between or after both GETs.
+        for slide in 0..=2 {
+            let source = Arc::new(Relinked(
+                Mutex::new(
+                    "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n#EXTINF:4,\n101.ts\n".into(),
+                ),
+                second,
+            ));
+            let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+            let page = engine.playlist().unwrap();
+            let links: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+            let read = |engine: &Arc<Engine>, i: usize| {
+                let clip = engine.segment(links[i]).unwrap();
+                assert_eq!(
+                    timing::first_video(&clip),
+                    Some([0, second][i]),
+                    "{order:?} slide={slide} i={i}"
+                );
+            };
+            for &i in &order[..slide] {
+                read(&engine, i);
+            }
+            *source.0.lock().unwrap() =
+                "#EXT-X-MEDIA-SEQUENCE:101\n#EXTINF:4,\n101.ts\n#EXTINF:4,\n102.ts\n".into();
+            engine.playlist().unwrap();
+            #[cfg(feature = "desktop")]
+            let engine = Engine::restore(&engine.checkpoint().unwrap(), source).unwrap();
+            for &i in order[slide..].iter().chain(&order) {
+                read(&engine, i);
+            }
         }
+    }
+}
+
+#[test]
+fn a_replacement_can_return_to_the_original_stream_or_continue() {
+    for encoder in ["original", "continued"] {
+        let (source, engine, page) = relinked_playlist();
+        let read = |engine: &Arc<Engine>, name: &str| {
+            timing::first_video(&engine.segment(name).unwrap()).unwrap()
+        };
+        let mut links = page.lines().filter(|s| s.ends_with(".ts"));
+        assert_eq!(read(&engine, links.nth(1).unwrap()), 0);
+        *source.0.lock().unwrap() = format!(
+            "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
+             #EXTINF:4,\nhttps://cdn.embedse.com/101.ts\n#EXTINF:4,\n{encoder}-102.ts\n"
+        );
+        let page = engine.playlist().unwrap();
+        let mut names = page.lines().filter(|s| s.ends_with(".ts"));
+        assert_eq!(read(&engine, names.nth(1).unwrap()), 4 * timing::HZ);
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), source).unwrap();
+        assert_eq!(
+            read(&engine, names.next().unwrap()),
+            8 * timing::HZ,
+            "{encoder}"
+        );
     }
 }
 
