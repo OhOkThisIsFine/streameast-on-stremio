@@ -259,6 +259,10 @@ struct State {
     // A replacement link can have a different raw timestamp and need a new shift.
     #[cfg_attr(feature = "desktop", serde(default))]
     pending_pts: HashMap<String, i64>,
+    // A switch can offer the same positions on an independent clock.
+    // Only retired positions need a tag; the live timeline is untagged.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    retired_timeline: HashMap<String, u64>,
     // Only a replacement link has to agree exactly with another URL for
     // the same clip. Ordinary duration estimates can be rounded.
     #[cfg_attr(feature = "desktop", serde(default))]
@@ -694,6 +698,7 @@ impl State {
                 self.shifts.remove(name);
                 self.estimates.remove(name);
                 self.pending_pts.remove(name);
+                self.retired_timeline.remove(name);
                 self.startup_offsets.remove(name);
             }
             // Downloads can also be cached under a mirror or standby URL.
@@ -739,23 +744,28 @@ impl State {
     // but it cannot move a shared link or jump over a fixed position.
     fn projected_time(&self, item: &Segment, projected: i64) -> i64 {
         if let Some(&old) = self.pending_pts.get(&item.name)
-            && (self.relinked.contains(&item.name) || !self.preserves_order(old, projected))
+            && (self.relinked.contains(&item.name)
+                || !self.preserves_order(&item.name, old, projected))
         {
             return old;
         }
         projected
     }
 
-    fn clear_live_timing(&mut self) {
+    fn advance_timeline(&mut self) {
         self.startup_offsets.clear();
         let keep =
             |name: &String| self.retired.contains_key(name) || self.readers.contains_key(name);
         self.pending_pts.retain(|name, _| keep(name));
         self.shifts.retain(|name, _| keep(name));
-        self.estimates.retain(|name, e| {
-            e.waiting = false;
-            keep(name)
-        });
+        self.estimates.retain(|name, _| keep(name));
+        self.retired_timeline.retain(|name, _| keep(name));
+        for name in self.pending_pts.keys() {
+            self.retired_timeline
+                .entry(name.clone())
+                .or_insert(self.generation);
+        }
+        self.generation += 1;
         self.before_relink = None;
         self.relinked.clear();
     }
@@ -835,18 +845,25 @@ impl State {
         }
     }
 
+    fn timeline_positions(&self, anchor: &str) -> impl Iterator<Item = (&String, i64)> {
+        let timeline = self.retired_timeline.get(anchor);
+        self.pending_pts.iter().filter_map(move |(name, &pts)| {
+            (self.retired_timeline.get(name) == timeline).then_some((name, pts))
+        })
+    }
+
     // Served timestamps and the time shared by two links for the same
     // clip are fixed, even if both links have already left the playlist.
-    fn fixed_neighbors(&self, origin: i64) -> (i64, i64) {
+    fn fixed_neighbors(&self, anchor: &str, origin: i64) -> (i64, i64) {
         let (mut lower, mut upper) = (i64::MIN, i64::MAX);
-        for (name, pts) in &self.pending_pts {
+        for (name, pts) in self.timeline_positions(anchor) {
             let fixed = self.shifts.contains_key(name)
                 || self.relinked.contains(name)
                 || self.retired.contains_key(name) && !self.estimates.contains_key(name);
             if !fixed {
                 continue;
             }
-            let offset = delta(*pts, origin);
+            let offset = delta(pts, origin);
             if offset < 0 {
                 lower = lower.max(offset);
             } else {
@@ -859,11 +876,11 @@ impl State {
     // A correction can fit before the next pending clip, or it can move
     // the remaining clips together. In the latter case the last pending
     // clip must still fit before the next fixed timestamp.
-    fn pending_space(&self, origin: i64, upper: i64) -> (i64, i64) {
+    fn pending_space(&self, anchor: &str, origin: i64, upper: i64) -> (i64, i64) {
         let mut first = upper;
         let mut last = 0;
-        for name in self.estimates.keys() {
-            if let Some(&pts) = self.pending_pts.get(name) {
+        for (name, pts) in self.timeline_positions(anchor) {
+            if self.estimates.contains_key(name) {
                 let offset = delta(pts, origin);
                 if offset > 0 && offset < upper {
                     first = first.min(offset);
@@ -874,7 +891,7 @@ impl State {
         (first, upper - last)
     }
 
-    fn preserves_order(&self, expected: i64, time: i64) -> bool {
+    fn preserves_order(&self, anchor: &str, expected: i64, time: i64) -> bool {
         let offset = delta(time, expected);
         if offset == 0 {
             return true;
@@ -882,13 +899,13 @@ impl State {
         // Only successors can move together. Even an unmeasured predecessor
         // needs its slot when the new clock would move this clip backwards.
         if offset < 0 {
-            return self.pending_pts.values().all(|&pts| {
+            return self.timeline_positions(anchor).all(|(_, pts)| {
                 let distance = delta(pts, expected);
                 distance >= 0 || distance < offset
             });
         }
-        let (_, upper) = self.fixed_neighbors(expected);
-        let (next, room) = self.pending_space(expected, upper);
+        let (_, upper) = self.fixed_neighbors(anchor, expected);
+        let (next, room) = self.pending_space(anchor, expected, upper);
         offset < next.max(room)
     }
 
@@ -905,18 +922,22 @@ impl State {
         if self.estimates.is_empty() {
             return;
         }
+        let timeline = self.retired_timeline.get(anchor);
         let Some((time, shift)) = clock else {
             // A GET crossing a replacement settles its pending successors,
             // not the earlier clips. Those can still measure each other.
-            for e in self.estimates.values_mut() {
-                if e.period == period && e.pending_replacement.is_some() {
+            for (name, e) in &mut self.estimates {
+                if self.retired_timeline.get(name) == timeline
+                    && e.period == period
+                    && e.pending_replacement.is_some()
+                {
                     e.waiting = false;
                 }
             }
             return;
         };
         let origin = self.pending_pts.get(anchor).copied().unwrap_or(time);
-        let (lower, upper) = self.fixed_neighbors(origin);
+        let (lower, upper) = self.fixed_neighbors(anchor, origin);
         // A retired successor settles the replacement just like a live GET.
         // Earlier positions still need the clock from before the replacement.
         let settled = self
@@ -942,7 +963,7 @@ impl State {
             .fold(Span::EMPTY, Span::through);
         let mut clips = Vec::new();
         for (name, e) in &mut self.estimates {
-            if !e.waiting || e.period != period {
+            if !e.waiting || e.period != period || self.retired_timeline.get(name) != timeline {
                 continue;
             }
             let Some(start) = self.pending_pts.get(name) else {
@@ -1201,6 +1222,7 @@ impl State {
         let duration = view.window.duration();
         for item in &view.window.segments {
             self.retired.remove(&item.name);
+            self.retired_timeline.remove(&item.name);
             let span = interval(duration + item.duration);
             let available = self.availability.entry(item.name.clone()).or_default();
             *available = (*available).max(span);
@@ -1296,6 +1318,7 @@ impl State {
                 self.shifts.remove(name);
                 self.estimates.remove(name);
                 self.pending_pts.remove(name);
+                self.retired_timeline.remove(name);
                 self.startup_offsets.remove(name);
             }
         }
@@ -1311,7 +1334,7 @@ impl State {
         match (expected.zip(pts), estimate) {
             (Some((expected, raw)), estimate) => estimate
                 .and_then(|e| e.span.matching_shift(expected, raw, e.shift?, e.original))
-                .filter(|&shift| self.preserves_order(expected, raw + shift))
+                .filter(|&shift| self.preserves_order(name, expected, raw + shift))
                 .unwrap_or_else(|| delta(expected, raw)),
             (None, Some(e)) => e.shift.unwrap_or_default(),
             (None, None) => self.shifts.get(name).copied().unwrap_or_default(),
@@ -1333,10 +1356,14 @@ impl State {
     // rounding origin. Only move a different clock if the previous clip
     // would otherwise overtake it. Fixed timestamps never move.
     fn adjust_pending(&mut self, name: &str, origin: i64, time: i64, shift: i64) {
-        let (_, upper) = self.fixed_neighbors(origin);
+        let (_, upper) = self.fixed_neighbors(name, origin);
+        let timeline = self.retired_timeline.get(name);
         let period = self.estimates.get(name).map(|e| e.period);
         let mut pending = Vec::new();
         for (key, start) in &mut self.pending_pts {
+            if self.retired_timeline.get(key) != timeline {
+                continue;
+            }
             let Some(e) = self.estimates.get(key) else {
                 continue;
             };
@@ -1467,7 +1494,7 @@ impl State {
                     self.shift,
                     alternate.map(|s| (s, distance)),
                 )
-                && self.preserves_order(expected, raw + shift)
+                && self.preserves_order(&item.name, expected, raw + shift)
             {
                 self.shift = shift;
             } else {
@@ -1630,14 +1657,13 @@ impl Engine {
             s.last_access = None;
             s.delivered_until = None;
             s.used.clear();
-            s.clear_live_timing();
+            s.advance_timeline();
             s.clear_failures();
             s.shift = 0;
             s.awaiting_cut = false;
             s.next_pts = None;
             s.play_until = None;
             s.preferred = None;
-            s.generation += 1;
             for p in &mut s.peers {
                 p.evidence = None;
             }
@@ -2833,7 +2859,6 @@ impl Engine {
                 s.last_media = None;
                 s.clear_failures();
                 s.preferred = None;
-                s.generation += 1;
                 for peer in &mut s.peers {
                     peer.evidence = None;
                     peer.sampled = None;
@@ -2848,7 +2873,7 @@ impl Engine {
                 let body = s.publish(local);
                 // Keep the last delivered time across switches until a new
                 // clip actually reaches the player.
-                s.clear_live_timing();
+                s.advance_timeline();
                 s.last.clear();
                 s.predecessor = None;
                 s.awaiting_cut = s.last_delivery.is_some();

@@ -3791,6 +3791,12 @@ const THREE_GET_ORDERS: [[usize; 3]; 6] = [
     [2, 1, 0],
 ];
 
+fn four_get_orders() -> impl Iterator<Item = [usize; 4]> {
+    THREE_GET_ORDERS
+        .into_iter()
+        .flat_map(|[a, b, c]| [[3, a, b, c], [a, 3, b, c], [a, b, 3, c], [a, b, c, 3]])
+}
+
 #[test]
 fn any_first_response_can_anchor_a_replacement_before_playback() {
     for order in THREE_GET_ORDERS {
@@ -4248,6 +4254,59 @@ fn a_reset_cannot_change_timing_past_a_measured_neighbor() {
 }
 
 #[test]
+fn a_handoff_keeps_pending_measurements_on_their_own_broadcast() {
+    for spacing in [44, 36] {
+        for order in four_get_orders() {
+            let source = Relinked::with_times(
+                "#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\n100.ts\n\
+                 #EXT-X-DISCONTINUITY\n#EXTINF:4,\n101.ts\n#EXTINF:4,\n102.ts\n"
+                    .into(),
+                [0, 0, spacing, 300, 380 - spacing].map(|n| n * timing::HZ / 10),
+            );
+            let engine = Engine::new(
+                vec![broadcast(PRIMARY, &[]), broadcast(SECONDARY, &[])],
+                source.clone(),
+            );
+            let old = engine.playlist().unwrap();
+            let old_links = segment_links(&old);
+            engine.segment(old_links[0]).unwrap();
+            let view = engine.state.lock().unwrap().view.clone().unwrap();
+            *source.0.lock().unwrap() =
+                "#EXT-X-MEDIA-SEQUENCE:103\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n\
+                 #EXTINF:4,\n103.ts\n#EXTINF:4,\n104.ts\n"
+                    .into();
+            let new = engine.handoff(0, &view, "playlist").unwrap();
+            let new_links = segment_links(&new);
+            let names = [old_links[1], old_links[2], new_links[0], new_links[1]];
+            // Both feeds start at 4 s and round in opposite directions.
+            // On each feed the first response anchors that encoder alone.
+            let mut expected = [0; 4];
+            for (feed, step) in [spacing, 80 - spacing].into_iter().enumerate() {
+                let first = order.into_iter().find(|i| i / 2 == feed).unwrap();
+                let start = if first % 2 == 0 { 40 } else { 80 - step };
+                expected[2 * feed] = start;
+                expected[2 * feed + 1] = start + step;
+            }
+            #[cfg(feature = "desktop")]
+            let mut engine = engine;
+            for i in order.into_iter().chain(order) {
+                let clip = engine.segment(names[i]).unwrap();
+                assert_eq!(
+                    timing::first_video(&clip),
+                    Some(expected[i] * timing::HZ / 10),
+                    "{order:?} spacing={spacing} i={i}"
+                );
+                #[cfg(feature = "desktop")]
+                {
+                    engine =
+                        Engine::restore(&engine.checkpoint().unwrap(), source.clone()).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_slide_after_handoff_keeps_the_new_encoder_spacing() {
     let playlist = |i| format!("#EXT-X-MEDIA-SEQUENCE:{i}\n#EXTINF:4,\n{i}.ts\n");
     for (spacing, order) in [44, 36]
@@ -4483,16 +4542,14 @@ fn a_reset_cannot_reverse_pending_clips() {
         ([0, 44, 84, 82], ["4", "4", "0.2", "4"]),
     ] {
         let raw = raw.map(|t| t * timing::HZ / 10);
-        for [a, b, c] in THREE_GET_ORDERS {
-            for order in [[3, a, b, c], [a, 3, b, c], [a, b, 3, c], [a, b, c, 3]] {
-                for start in 101..=104 {
-                    for slide in 0..=order.len() {
-                        let times = read_slide(raw, durations, order, start, slide);
-                        assert!(
-                            times.windows(2).all(|t| delta(t[1], t[0]) > 0),
-                            "{order:?} start={start} slide={slide} raw={raw:?} times={times:?}"
-                        );
-                    }
+        for order in four_get_orders() {
+            for start in 101..=104 {
+                for slide in 0..=order.len() {
+                    let times = read_slide(raw, durations, order, start, slide);
+                    assert!(
+                        times.windows(2).all(|t| delta(t[1], t[0]) > 0),
+                        "{order:?} start={start} slide={slide} raw={raw:?} times={times:?}"
+                    );
                 }
             }
         }
