@@ -501,6 +501,7 @@ fn successful_retries_cancel_only_the_recovered_failures() {
     feeds.fail.store(true, Ordering::Relaxed);
     assert!(engine.segment(first).is_err());
     assert!(engine.segment(second).is_err());
+    assert!(engine.state.lock().unwrap().readers.is_empty());
     feeds.fail.store(false, Ordering::Relaxed);
     engine.segment(first).unwrap();
     assert!(engine.state.lock().unwrap().pending);
@@ -596,6 +597,7 @@ fn segment_head_after_expiry_does_not_retain_media_or_restart_playback() {
     engine.state.lock().unwrap().last_access = Some(Instant::now() - interval(17.0 * DURATION));
     engine.expire();
     assert!(!engine.segment_head(name).unwrap().is_empty());
+    assert!(engine.state.lock().unwrap().readers.is_empty());
     engine.expire();
     assert!(!engine.active());
     assert!(engine.expires_in().is_none());
@@ -1359,7 +1361,9 @@ fn an_unplayed_successor_keeps_its_clock_when_retired() {
 
 #[test]
 fn a_retired_read_keeps_its_clock_through_concurrent_pruning() {
-    for delivered in [false, true] {
+    for (delivered, retired_at_start) in
+        [(true, false), (false, false), (false, true), (true, true)]
+    {
         let (feeds, e) = playing_with_verified_peer(101);
         feeds.reset_at.store(101, Ordering::Relaxed);
         feeds.fail.store(true, Ordering::Relaxed);
@@ -1369,18 +1373,31 @@ fn a_retired_read_keeps_its_clock_through_concurrent_pruning() {
             e.segment(name).unwrap();
         }
         feeds.backup.store(116, Ordering::Relaxed);
-        e.playlist().unwrap();
+        if retired_at_start {
+            e.playlist().unwrap();
+        }
         e.buffer.retain(&[]);
         let engine = e.clone();
         let retired = name.to_owned();
         *feeds.on_backup_clip.lock().unwrap() = Some(Box::new(move || {
+            if !retired_at_start {
+                engine.playlist().unwrap();
+            }
             let mut s = engine.state.lock().unwrap();
             s.retired.get_mut(&retired).unwrap().1 = Instant::now();
             s.prune();
         }));
         let bytes = e.segment(name).unwrap();
-        assert_eq!(timing::first_video(&bytes), Some(101 * TICKS));
+        assert_eq!(
+            timing::first_video(&bytes),
+            Some(101 * TICKS),
+            "delivered={delivered}, retired_at_start={retired_at_start}"
+        );
         assert!(e.segment(name).is_err());
+        let s = e.state.lock().unwrap();
+        assert!(s.readers.is_empty());
+        assert!(!s.shifts.contains_key(name));
+        assert!(!s.pending_pts.contains_key(name));
     }
 }
 

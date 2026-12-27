@@ -225,6 +225,9 @@ struct State {
     counters: Counters,
     #[cfg_attr(feature = "desktop", serde(skip))]
     retired: HashMap<String, (String, Instant)>,
+    // Only current GETs can acquire new timing while the download is in flight.
+    #[cfg_attr(feature = "desktop", serde(skip))]
+    readers: HashMap<String, usize>,
     #[cfg_attr(feature = "desktop", serde(default))]
     fallback_links: HashMap<String, Vec<String>>,
     availability: HashMap<String, Duration>,
@@ -526,9 +529,11 @@ impl State {
             if Instant::now() < *end {
                 return true;
             }
-            self.shifts.remove(name);
+            if !self.readers.contains_key(name) {
+                self.shifts.remove(name);
+                self.pending_pts.remove(name);
+            }
             self.fallback_links.remove(name);
-            self.pending_pts.remove(name);
             self.edits.remove(name);
             false
         });
@@ -562,10 +567,11 @@ impl State {
     }
 
     fn clear_live_timing(&mut self) {
-        self.pending_pts
-            .retain(|name, _| self.retired.contains_key(name));
-        self.shifts
-            .retain(|name, _| self.retired.contains_key(name));
+        let keep = |name: &String, _: &mut i64| {
+            self.retired.contains_key(name) || self.readers.contains_key(name)
+        };
+        self.pending_pts.retain(keep);
+        self.shifts.retain(keep);
     }
 
     fn publish(&mut self, view: View) -> String {
@@ -611,8 +617,33 @@ impl State {
         self.view = Some(view);
         body
     }
-    // Capture the clock with the URL. The entry may expire while the
-    // accepted request is downloading, before the raw PTS is available.
+
+    // A slide can assign the clock after a GET starts. Release it only after
+    // the last reader has captured it, even when a download fails.
+    fn finish_read(
+        &mut self,
+        i: usize,
+        name: &str,
+    ) -> Option<impl FnOnce(&Bytes) -> Bytes + use<>> {
+        let listed = self
+            .view
+            .as_ref()
+            .is_some_and(|v| v.links.contains_key(name));
+        let replay = (!listed || self.active != Some(i) || self.used.contains(name))
+            .then(|| self.replay(name));
+        let readers = self.readers.get_mut(name).unwrap();
+        *readers -= 1;
+        if *readers == 0 {
+            self.readers.remove(name);
+            if !listed && !self.retired.contains_key(name) {
+                self.shifts.remove(name);
+                self.pending_pts.remove(name);
+            }
+        }
+        replay
+    }
+
+    // A retired URL already has its final timing. Capture it before pruning.
     fn replay(&self, name: &str) -> impl FnOnce(&Bytes) -> Bytes + use<> {
         let expected = self.pending_pts.get(name).copied();
         let shift = self.shifts.get(name).copied().unwrap_or_default();
@@ -1350,25 +1381,26 @@ impl Engine {
             if s.peers.len() == 1 || s.peers[i].ended() || !view.window.live || s.last.is_empty() {
                 plan.timeout = SOCKET_TIMEOUT;
             }
-            (i, view.links[name].clone(), item, plan, edited)
+            let original = view.links[name].clone();
+            if deliver {
+                *s.readers.entry(name.to_owned()).or_default() += 1;
+            }
+            (i, original, item, plan, edited)
         };
-        let result = edited.map_or_else(|| plan.fetch(&self.buffer), Ok);
-        let clip = match result {
-            Ok(clip) => clip,
-            Err(err) => self
-                .recover_segment(i, &item, &original, plan.timeout, deliver)
-                .ok_or(err)?,
-        };
+        let result = edited
+            .map_or_else(|| plan.fetch(&self.buffer), Ok)
+            .or_else(|err| {
+                self.recover_segment(i, &item, &original, plan.timeout, deliver)
+                    .ok_or(err)
+            });
         // A HEAD response needs the length but sends no footage.
         if !deliver {
-            return Ok(clip.bytes);
+            return Ok(result?.bytes);
         }
         let mut s = self.state.lock().unwrap();
-        if s.active != Some(i)
-            || s.used.contains(name)
-            || !s.view.as_ref().is_some_and(|v| v.links.contains_key(name))
-        {
-            let replay = s.replay(name);
+        let replay = s.finish_read(i, name);
+        let clip = result?;
+        if let Some(replay) = replay {
             drop(s);
             return Ok(replay(&clip.bytes));
         }
