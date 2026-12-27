@@ -2925,8 +2925,12 @@ fn dated_window_rejects_replay_and_uses_first_available_after_a_gap() {
     for (clock, index) in [
         (108.0, None),
         (104.0, None),
+        (103.999, None),
+        (103.998, Some(5)),
         (103.0, Some(5)),
         (96.0, Some(4)),
+        (95.999, Some(4)),
+        (95.998, Some(3)),
         (72.0, Some(0)),
     ] {
         next.clock = Some(clock);

@@ -2225,7 +2225,7 @@ fn cut_position<'a>(
             // one after a gap. If the whole window is old, skip this feed.
             return window.segments.iter().find(|s| s.ends_after(when));
         }
-        if let Some(item) = window.at(when) {
+        if let Some(item) = window.at_cut(when) {
             return Some(item);
         }
     }

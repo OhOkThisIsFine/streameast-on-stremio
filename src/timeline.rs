@@ -50,11 +50,13 @@ impl Segment {
         self.clock.is_some() == other.clock.is_some() && self.compatible_timing(other)
     }
 
-    // Explicit program dates and clocks calculated by adding segment
-    // durations can differ below the playlist's millisecond precision.
+    // A rounded end at the cut is already played, even when the next
+    // segment has not arrived yet.
     pub(crate) fn ends_after(&self, clock: f64) -> bool {
-        self.clock
-            .is_some_and(|start| ((start + self.duration - clock) * 1000.0).round() > 0.0)
+        self.clock.is_some_and(|start| {
+            let end = start + self.duration;
+            end > clock && !Self::same_clock(end, clock)
+        })
     }
 }
 
@@ -81,13 +83,26 @@ impl Window {
         segments.next()
     }
 
-    /// Reject ambiguous matches if a clock repeats after an encoder reset.
     pub fn at(&self, clock: f64) -> Option<&Segment> {
-        let mut matches = self.segments.iter().filter(|s| {
+        self.unique(|s| {
+            s.clock.is_some_and(|start| {
+                ((start - clock) * 1000.0).round() <= 0.0
+                    && ((start + s.duration - clock) * 1000.0).round() > 0.0
+            })
+        })
+    }
+
+    pub(crate) fn at_cut(&self, clock: f64) -> Option<&Segment> {
+        self.unique(|s| {
             s.clock
-                .is_some_and(|start| ((start - clock) * 1000.0).round() <= 0.0)
+                .is_some_and(|start| start <= clock || Segment::same_clock(start, clock))
                 && s.ends_after(clock)
-        });
+        })
+    }
+
+    /// Reject ambiguous matches if a clock repeats after an encoder reset.
+    fn unique(&self, matches: impl Fn(&Segment) -> bool) -> Option<&Segment> {
+        let mut matches = self.segments.iter().filter(|s| matches(s));
         let candidate = matches.next()?;
         matches.next().is_none().then_some(candidate)
     }

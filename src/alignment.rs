@@ -118,11 +118,11 @@ impl Evidence {
             Position::Clock(when) => {
                 // An emergency cut needs the first unseen instant. The
                 // previous duration can span multiple replacement clips.
-                let other = window.at(if emergency {
-                    when
+                let other = if emergency {
+                    window.at_cut(when)
                 } else {
-                    when + segment.duration / 2.0
-                })?;
+                    window.at(when + segment.duration / 2.0)
+                }?;
                 // Program dates in the observed playlists have millisecond precision.
                 if !emergency && ((other.clock? - when) * 1000.0).round_ties_even() != 0.0 {
                     return None;
@@ -324,6 +324,16 @@ mod tests {
         ]);
         assert!(proof.locate(&after, &other, false).is_none());
         assert_eq!(proof.locate(&after, &other, true), Some(&other.segments[1]));
+        // A one-millisecond difference is a boundary for an emergency cut,
+        // not evidence of a precise match for seamless substitution.
+        let a = clip(23, Some(100.0));
+        let proof = identify(&a, b"same", &a, b"same");
+        let next = clip(25, Some(108.0));
+        let mut other = window(vec![a, clip(24, Some(104.001)), clip(25, Some(108.001))]);
+        assert!(proof.locate(&next, &other, false).is_none());
+        assert_eq!(proof.locate(&next, &other, true), Some(&other.segments[2]));
+        other.segments.pop();
+        assert!(proof.locate(&next, &other, true).is_none());
     }
 
     #[test]
