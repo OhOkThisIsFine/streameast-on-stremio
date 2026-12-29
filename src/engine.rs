@@ -3330,12 +3330,18 @@ impl Engine {
                         Switch::new(Some(&previous.window), &fresh.window, start, seamless)?;
                     let mut local = project(&switch)?;
                     let name = &local.window.segments[0].name;
-                    let known = start.and_then(|item| {
-                        let &prior = prior_names.get(&item.name)?;
-                        let s = self.state.lock().unwrap();
+                    let known = prior_names.get(name).and_then(|&prior| {
+                        let mut s = self.state.lock().unwrap();
                         if s.edits.contains_key(prior) || s.edits.contains_key(name) {
                             return None;
                         }
+                        // Observe moves before the first fetch can supply its own
+                        // proof. Use the old names for aligned positions until
+                        // publication, so a rename is not mistaken for a move.
+                        let links = local.links.iter().map(|(item, url)| {
+                            (prior_names.get(item).copied().unwrap_or(item), url)
+                        });
+                        s.observe_links(&self.buffer, links, false);
                         s.share_download(&self.buffer, prior, name, &local.links[name]);
                         Some(prior)
                     });

@@ -2252,6 +2252,37 @@ fn a_verified_handoff_reuses_a_download_from_two_feeds_back() {
 }
 
 #[test]
+fn a_verified_handoff_cannot_use_its_first_download_as_proof() {
+    for (primary, cached) in [("ABD", false), ("ABD", true), ("ABDD", false)] {
+        let (feed, engine, original) = prepare_handoff(primary, "ABDD");
+        let mut clips = original.lines().filter(|line| line.ends_with(".ts"));
+        engine.segment(clips.nth(1).unwrap()).unwrap();
+        let old = clips.next().unwrap();
+        engine.buffer.retain(&[]);
+        if cached {
+            assert_eq!(engine.read_segment(old, false).unwrap().last(), Some(&0));
+        }
+        // The switch starts at 12. Only a *new* assignment of D to 13
+        // requires proof, and that proof must predate the first download.
+        let moved = primary == "ABD";
+        *feed.mirror.lock().unwrap() = (if moved { 13 } else { 10 }, "");
+        let page = engine.playlist();
+        if moved && !cached {
+            assert_ne!(
+                engine.status()["activeSource"],
+                2,
+                "D supplied its own proof"
+            );
+        } else {
+            let page = page.unwrap();
+            assert_eq!(engine.status()["activeSource"], 2);
+            let first = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+            assert_eq!(engine.segment(first).unwrap().last(), Some(&0));
+        }
+    }
+}
+
+#[test]
 fn a_verified_handoff_records_moves_on_the_incoming_playlist() {
     for cached in [false, true] {
         let (feed, engine, original) = prepare_handoff("ABD", "ABED");
