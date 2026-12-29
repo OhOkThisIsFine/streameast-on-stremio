@@ -2219,6 +2219,33 @@ fn a_verified_handoff_reuses_a_late_download_for_the_same_clip() {
 }
 
 #[test]
+fn a_verified_handoff_keeps_the_cached_clip_under_both_names_when_its_url_moves() {
+    for download_original in [true, false] {
+        let (feed, engine, page, replacement) = verified_handoff("ABC", "ABC");
+        let original = page.lines().last().unwrap();
+        let matched = replacement.lines().last().unwrap();
+        let (download, retry) = if download_original {
+            (original, matched)
+        } else {
+            (matched, original)
+        };
+        assert_eq!(engine.segment(download).unwrap().last(), Some(&0));
+        // C used to be 12. Only one name has a copy when C becomes 13.
+        *feed.mirror.lock().unwrap() = (13, "CFG");
+        let next = engine.playlist().unwrap();
+        assert!(!next.contains(matched));
+        feed.deny_c.store(true, Ordering::Relaxed);
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), feed.clone()).unwrap();
+        #[cfg(feature = "desktop")]
+        assert_eq!(engine.segment_head(retry).unwrap().last(), Some(&0));
+        for name in [retry, download] {
+            assert_eq!(engine.segment(name).unwrap().last(), Some(&0), "{name}");
+        }
+    }
+}
+
+#[test]
 fn a_verified_handoff_keeps_only_the_unchanged_urls_of_the_previous_playlist() {
     for (initial, refreshed) in [
         ("ABC", None),

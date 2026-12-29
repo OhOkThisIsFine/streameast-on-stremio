@@ -244,6 +244,13 @@ struct ReadLifetime {
     expected: Mutex<HashSet<[u8; 32]>>,
 }
 
+// A recovery checks a candidate before selecting it and again before
+// delivery. The binding can change between checks, but the bytes cannot.
+struct HashedClip {
+    clip: Clip,
+    digest: [u8; 32],
+}
+
 struct ReadRequest {
     lifetime: Arc<ReadLifetime>,
     generation: u64,
@@ -1435,6 +1442,7 @@ impl State {
             .retain(|link| link.lifetime.strong_count() != 0 && !added.contains_key(&link.url));
         let listed = self.view.iter().flat_map(|old| &old.links);
         let retired = self.retired.iter().map(|(name, (url, _))| (name, url));
+        let mut changes = Vec::new();
         for (name, url) in retired.chain(listed) {
             let moved: Vec<_> = self
                 .known_links(name, url)
@@ -1444,6 +1452,15 @@ impl State {
             if moved.is_empty() {
                 continue;
             }
+            // A completed download can belong to two names after a verified
+            // handoff. Share it before either name loses the binding, so the
+            // order of the listed and retired entries cannot decide eligibility.
+            for link in &moved {
+                self.reuse_download(buffer, name, link);
+            }
+            changes.push((name, moved));
+        }
+        for (name, moved) in changes {
             // HEAD and prefetch can cache a different encoding than the last
             // GET. A job from an already displaced URL cannot vouch for itself
             // when this or another URL moves again.
@@ -2588,10 +2605,26 @@ impl Engine {
         request: Option<&ReadRequest>,
         deliver: bool,
         clip: Clip,
-    ) -> Result<Clip> {
+    ) -> Result<HashedClip> {
         // Compare raw bytes before retiming. A length check can verify a
         // prior delivery but must not pick the content of the first GET.
-        let digest: [u8; 32] = Sha256::digest(&clip.bytes).into();
+        let copy = HashedClip {
+            digest: Sha256::digest(&clip.bytes).into(),
+            clip,
+        };
+        self.validate_copy(name, request, deliver, &copy)?;
+        Ok(copy)
+    }
+
+    fn validate_copy(
+        &self,
+        name: &str,
+        request: Option<&ReadRequest>,
+        deliver: bool,
+        copy: &HashedClip,
+    ) -> Result<()> {
+        let clip = &copy.clip;
+        let digest = copy.digest;
         let mut s = self.state.lock().unwrap();
         let expired = request.filter(|r| r.lifetime.expired.load(Ordering::Relaxed));
         // An aligned mirror may encode or packetize the same video differently.
@@ -2628,7 +2661,7 @@ impl Engine {
                 s.served.entry(name.into()).or_default().insert(digest);
             }
         }
-        Ok(clip)
+        Ok(())
     }
 
     fn read_segment(self: &Arc<Self>, name: &str, deliver: bool) -> Result<Bytes> {
@@ -2644,7 +2677,10 @@ impl Engine {
                     let cached = self.buffer.cached(name);
                     let request = s.begin_read(&plan, deliver);
                     drop(s);
-                    let validate = |clip| self.check_response(name, Some(&request), deliver, clip);
+                    let validate = |clip| {
+                        self.check_response(name, Some(&request), deliver, clip)
+                            .map(|copy| copy.clip)
+                    };
                     let result = match edited {
                         Some(clip) => validate(clip),
                         None => cached
@@ -2687,7 +2723,10 @@ impl Engine {
             let request = s.begin_read(&plan, deliver);
             (i, original, item, plan, edited, request)
         };
-        let validate = |clip| self.check_response(name, Some(&request), deliver, clip);
+        let validate = |clip| {
+            self.check_response(name, Some(&request), deliver, clip)
+                .map(|copy| copy.clip)
+        };
         let result = edited
             .map_or_else(
                 || plan.fetch(&self.buffer, Some(&request.lifetime.expired), validate),
@@ -2743,7 +2782,7 @@ impl Engine {
 
     // Reload is locked during discovery. Reject a recycled copy before it
     // can end the mirror search, but only record delivery for the winner.
-    fn recovery_copy(&self, name: &str, url: &str, timeout: Duration) -> Option<Clip> {
+    fn recovery_copy(&self, name: &str, url: &str, timeout: Duration) -> Option<HashedClip> {
         self.buffer
             .fetch_for(name, None, url, None, timeout, |clip| {
                 self.check_response(name, None, false, clip)
@@ -2792,12 +2831,13 @@ impl Engine {
         if current != original {
             recovered = self.recovery_copy(name, &current, timeout);
         }
-        let clip = recovered.or_else(|| {
+        let winner = recovered.or_else(|| {
             self.mirror_clip(i, item, original, timeout, deliver)
-                .map(|(_, clip)| clip)
+                .map(|(_, copy)| copy)
         });
-        if let Some(clip) = clip {
-            return self.check_response(name, None, deliver, clip).ok();
+        if let Some(copy) = winner {
+            self.validate_copy(name, None, deliver, &copy).ok()?;
+            return Some(copy.clip);
         }
         if deliver {
             self.state.lock().unwrap().segment_failed(i, name);
@@ -2811,7 +2851,7 @@ impl Engine {
         original: &str,
         timeout: Duration,
         deliver: bool,
-    ) -> Option<(View, Clip)> {
+    ) -> Option<(View, HashedClip)> {
         let request = if deliver {
             MirrorRequest::Clip(item)
         } else {

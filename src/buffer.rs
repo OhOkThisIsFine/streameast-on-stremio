@@ -310,15 +310,15 @@ impl Buffer {
     pub(crate) fn fetch_clip(&self, name: &str, url: &str, timeout: Duration) -> Result<Clip> {
         self.fetch_for(name, None, url, None, timeout, Ok)
     }
-    pub(crate) fn fetch_for(
+    pub(crate) fn fetch_for<T>(
         &self,
         name: &str,
         expired: Option<&AtomicBool>,
         url: &str,
         backup: Option<(&str, Duration)>,
         timeout: Duration,
-        validate: impl Fn(Clip) -> Result<Clip>,
-    ) -> Result<Clip> {
+        validate: impl Fn(Clip) -> Result<T>,
+    ) -> Result<T> {
         let start = Instant::now();
         let remaining = || timeout.saturating_sub(start.elapsed());
         let (tx, rx) = mpsc::channel();
