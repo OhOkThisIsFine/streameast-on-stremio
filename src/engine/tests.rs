@@ -1691,6 +1691,30 @@ fn numbered_reuse_preserves_the_old_clip_across_publication_and_idle_expiry() {
             Ok(page.into_bytes())
         }
     }
+    // In playback order the original a.ts has left the media cache before
+    // the upstream URL is reassigned. Never pass off new bytes as a retry.
+    let feed = Arc::new(Rotating(0.into()));
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+    let page = engine.playlist().unwrap();
+    let names = page.lines().filter(|s| s.ends_with(".ts"));
+    let old = names.clone().next().unwrap();
+    for name in names {
+        assert_eq!(engine.segment(name).unwrap().last(), Some(&0));
+    }
+    for shift in [1, 2] {
+        feed.0.store(shift, Ordering::Relaxed);
+        engine.playlist().unwrap();
+    }
+    #[cfg(feature = "desktop")]
+    let engine = Engine::restore(&engine.checkpoint().unwrap(), feed.clone()).unwrap();
+    for deliver in [false, true] {
+        if let Ok(bytes) = engine.read_segment(old, deliver) {
+            assert_eq!(bytes.last(), Some(&0));
+        }
+    }
+    feed.0.store(0, Ordering::Relaxed);
+    assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
+
     for shift in [1, 2, 3] {
         let feed = Arc::new(Rotating(0.into()));
         let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());

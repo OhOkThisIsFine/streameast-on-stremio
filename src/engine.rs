@@ -20,6 +20,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
@@ -251,6 +252,10 @@ struct State {
     // can satisfy a late retry, even after the new owner slides away.
     #[cfg_attr(feature = "desktop", serde(default))]
     reassigned: HashSet<String>,
+    // The player can request the original again after its download has
+    // left the short media cache. Compare the raw bytes before retiming.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    served: HashMap<String, [u8; 32]>,
     // A GET can acquire new timing while the download is in flight.
     #[cfg_attr(feature = "desktop", serde(skip))]
     readers: HashMap<String, usize>,
@@ -752,6 +757,7 @@ impl State {
                 expired.store(true, Ordering::Relaxed);
             }
             self.reassigned.remove(name);
+            self.served.remove(name);
             buffer.evict(name);
             if !self.readers.contains_key(name) {
                 self.shifts.remove(name);
@@ -2338,6 +2344,34 @@ impl Engine {
         self.read_segment(name, false)
     }
 
+    fn check_response(
+        &self,
+        name: &str,
+        expired: &AtomicBool,
+        prior: Option<[u8; 32]>,
+        clip: Clip,
+    ) -> Result<Clip> {
+        // Hash outside the session lock. Keep just the first response's
+        // identity until expiry, not a full playlist window of media.
+        let digest: [u8; 32] = Sha256::digest(&clip.bytes).into();
+        let mut s = self.state.lock().unwrap();
+        let expired = expired.load(Ordering::Relaxed);
+        let expected = if expired {
+            // Pruning releases the record, not the pending retry's obligation.
+            prior
+        } else {
+            let first = *s.served.entry(name.into()).or_insert(digest);
+            s.reassigned.contains(name).then_some(first)
+        };
+        if expected.is_some_and(|first| first != digest) {
+            if !expired {
+                self.buffer.evict(name);
+            }
+            bail!("retired clip URL was reassigned")
+        }
+        Ok(clip)
+    }
+
     fn read_segment(self: &Arc<Self>, name: &str, deliver: bool) -> Result<Bytes> {
         let (i, original, item, plan, edited, expired) = {
             let mut s = self.state.lock().unwrap();
@@ -2348,9 +2382,15 @@ impl Engine {
                 if let Some((url, _)) = s.retired.get(name) {
                     let plan = s.link_plan(name, url, None, SOCKET_TIMEOUT / 2, SOCKET_TIMEOUT);
                     let expired = s.begin_read(name, deliver);
+                    let prior = s
+                        .served
+                        .get(name)
+                        .copied()
+                        .filter(|_| s.reassigned.contains(name));
                     drop(s);
-                    let result =
-                        edited.map_or_else(|| plan.fetch(&self.buffer, Some(&expired)), Ok);
+                    let result = edited
+                        .map_or_else(|| plan.fetch(&self.buffer, Some(&expired)), Ok)
+                        .and_then(|clip| self.check_response(name, &expired, prior, clip));
                     if !deliver {
                         return Ok(result?.bytes);
                     }
@@ -2381,7 +2421,8 @@ impl Engine {
             .or_else(|err| {
                 self.recover_segment(i, &item, &original, plan.timeout, deliver)
                     .ok_or(err)
-            });
+            })
+            .and_then(|clip| self.check_response(name, &expired, None, clip));
         // A HEAD response needs the length but sends no footage.
         if !deliver {
             return Ok(result?.bytes);

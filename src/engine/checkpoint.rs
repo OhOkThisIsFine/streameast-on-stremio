@@ -130,7 +130,11 @@ impl Engine {
         let state = self.state.lock().unwrap();
         drop(reload);
         let mut blobs = Blobs::default();
-        let mut schema = URL_CACHE;
+        let mut schema = if state.reassigned.is_empty() {
+            URL_CACHE
+        } else {
+            SCOPED_CACHE
+        };
         let cache = self
             .buffer
             .completed()
