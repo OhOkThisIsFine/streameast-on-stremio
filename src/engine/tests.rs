@@ -1670,12 +1670,16 @@ fn repeated_uris_keep_distinct_clocks_and_retries_across_a_slide() {
 #[derive(Default)]
 struct Rotating {
     sequence: AtomicU64,
+    not_ready: AtomicBool,
     before_a: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Loader for Rotating {
     fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
         if url.ends_with("/a.ts") {
+            if self.not_ready.load(Ordering::Relaxed) {
+                bail!("successor not ready");
+            }
             let hook = self.before_a.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook();
@@ -1708,6 +1712,36 @@ impl Loader for Rotating {
 }
 
 #[test]
+fn a_withheld_successor_already_owns_its_recycled_url() {
+    let feed = Arc::new(Rotating::default());
+    let engine = Engine::new(
+        vec![broadcast(PRIMARY, &[]), broadcast(SECONDARY, &[])],
+        feed.clone(),
+    );
+    let page = engine.playlist().unwrap();
+    let old = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+    engine.segment(page.lines().last().unwrap()).unwrap();
+    engine.buffer.retain(&[]);
+    feed.sequence.store(1, Ordering::Relaxed);
+    feed.not_ready.store(true, Ordering::Relaxed);
+    assert_eq!(engine.playlist().unwrap(), page);
+    feed.not_ready.store(false, Ordering::Relaxed);
+    assert!(
+        engine.segment(old).is_err(),
+        "served the withheld successor as the old clip"
+    );
+    let fresh = engine.playlist().unwrap();
+    assert_ne!(fresh, page);
+    assert_eq!(
+        engine
+            .segment(fresh.lines().last().unwrap())
+            .unwrap()
+            .last(),
+        Some(&1)
+    );
+}
+
+#[test]
 fn a_new_fallback_alone_can_reassign_a_retired_url() {
     let feed = Arc::new(Rotating::default());
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
@@ -1725,20 +1759,20 @@ fn a_new_fallback_alone_can_reassign_a_retired_url() {
             current,
             PRIMARY.replace("list.m3u8", "a.ts"),
         );
-        s.observe_reuse(&engine.buffer);
+        s.observe_reuse(&engine.buffer, None);
     }
     assert!(engine.segment(old).is_err());
 }
 
 #[test]
 fn a_listed_read_checks_each_mirror_if_its_url_is_reused_during_download() {
-    for expired in [true, false] {
+    for (expired, mirror) in [(true, false), (true, true), (false, true)] {
         let feed = Arc::new(Rotating::default());
         let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
         let page = engine.playlist().unwrap();
         let old = page.lines().find(|s| s.ends_with(".ts")).unwrap();
         engine.buffer.retain(&[]);
-        if !expired {
+        if mirror {
             remember_link(
                 &mut engine.state.lock().unwrap().fallback_links,
                 old,
@@ -1750,7 +1784,9 @@ fn a_listed_read_checks_each_mirror_if_its_url_is_reused_during_download() {
         let rotating = feed.clone();
         *feed.before_a.lock().unwrap() = Some(Box::new(move || {
             if expired {
-                rotating.sequence.store(3, Ordering::Relaxed);
+                rotating
+                    .sequence
+                    .store(if mirror { 1 } else { 3 }, Ordering::Relaxed);
                 paused.playlist().unwrap();
                 let mut s = paused.state.lock().unwrap();
                 s.retired.get_mut(&name).unwrap().1 = Instant::now();
@@ -1774,7 +1810,7 @@ fn a_listed_read_checks_each_mirror_if_its_url_is_reused_during_download() {
             );
         }));
         let result = engine.segment(old);
-        if expired {
+        if !mirror {
             assert!(result.is_err(), "unverified recycled download");
         } else {
             assert_eq!(result.unwrap().last(), Some(&0));
