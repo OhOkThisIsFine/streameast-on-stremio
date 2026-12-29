@@ -1435,9 +1435,11 @@ impl State {
             {
                 continue;
             }
+            // Verified names for one untrimmed clip own the same position.
             // Multiple *new* positions sharing a URL displace every old one.
-            let owner = added.entry(url).or_insert(Some(name));
-            if *owner != Some(name) {
+            let position = self.matched_clips.get(name).unwrap_or(name);
+            let owner = added.entry(url).or_insert(Some(position));
+            if *owner != Some(position) {
                 *owner = None;
             }
         }
@@ -1448,11 +1450,16 @@ impl State {
             .retain(|link| link.lifetime.strong_count() != 0 && !added.contains_key(&link.url));
         let listed = self.view.iter().flat_map(|old| &old.links);
         let retired = self.retired.iter().map(|(name, (url, _))| (name, url));
+        let loses_link = |name: &String, url: &String| {
+            added
+                .get(url)
+                .is_some_and(|owner| *owner != Some(self.matched_clips.get(name).unwrap_or(name)))
+        };
         let mut changes = Vec::new();
         for (name, url) in retired.chain(listed) {
             let moved: Vec<_> = self
                 .known_links(name, url)
-                .filter(|link| added.get(*link).is_some_and(|owner| *owner != Some(name)))
+                .filter(|link| loses_link(name, link))
                 .cloned()
                 .collect();
             if moved.is_empty() {
@@ -1488,17 +1495,20 @@ impl State {
         // Inherited history includes names about to enter the view. Drop
         // displaced claims even for those not yet listed or retired.
         self.prior_links.retain(|name, links| {
-            links.retain(|url| added.get(url).is_none_or(|owner| *owner == Some(name)));
+            links.retain(|url| !loses_link(name, url));
             !links.is_empty()
         });
-        if publishing {
-            for (url, owner) in added {
-                let Some(name) = owner else { continue };
-                let Some(displaced) = self.reassigned.get_mut(name) else {
-                    continue;
-                };
-                if !displaced.contains(url) {
-                    continue;
+        if !publishing {
+            return;
+        }
+        // A published return restores every name at the verified position.
+        // Interrupt each name's older reads and detach its unproven jobs
+        // before allowing new reads to use that URL again.
+        self.reassigned.retain(|name, displaced| {
+            let position = self.matched_clips.get(name).unwrap_or(name);
+            displaced.retain(|url| {
+                if added.get(url) != Some(&Some(position)) {
+                    return true;
                 }
                 let proofs = self.served.get(name);
                 if let Some(pending) = self.pending_reads.get_mut(name) {
@@ -1508,12 +1518,10 @@ impl State {
                     let digest: [u8; 32] = Sha256::digest(&clip.bytes).into();
                     proofs.is_some_and(|set| set.contains(&digest))
                 });
-                displaced.remove(url);
-                if displaced.is_empty() {
-                    self.reassigned.remove(name);
-                }
-            }
-        }
+                false
+            });
+            !displaced.is_empty()
+        });
     }
 
     fn publish(&mut self, view: View, buffer: &Buffer) -> String {

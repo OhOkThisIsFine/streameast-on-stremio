@@ -2278,6 +2278,32 @@ fn a_verified_handoff_keeps_the_cached_clip_under_both_names_when_its_url_moves(
 }
 
 #[test]
+fn a_verified_handoff_restores_a_returned_url_for_both_names() {
+    for original_first in [false, true] {
+        let (feed, engine, page, replacement) = verified_handoff("ABC", "ABC");
+        let original = page.lines().last().unwrap();
+        let matched = replacement.lines().last().unwrap();
+        // C moves to 11 and back to 12 before either name downloads it.
+        for files in ["ACD", "ABC"] {
+            *feed.mirror.lock().unwrap() = (10, files);
+            assert_eq!(engine.playlist().unwrap(), replacement);
+        }
+        let (first, second) = if original_first {
+            (original, matched)
+        } else {
+            (matched, original)
+        };
+        assert_eq!(engine.segment(first).unwrap().last(), Some(&0));
+        feed.deny_c.store(true, Ordering::Relaxed);
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), feed.clone()).unwrap();
+        #[cfg(feature = "desktop")]
+        assert_eq!(engine.segment_head(second).unwrap().last(), Some(&0));
+        assert_eq!(engine.segment(second).unwrap().last(), Some(&0));
+    }
+}
+
+#[test]
 fn a_verified_handoff_keeps_only_the_unchanged_urls_of_the_previous_playlist() {
     for (initial, refreshed) in [
         ("ABC", None),
