@@ -177,10 +177,17 @@ impl Buffer {
     // under a new name. Never promote a rescue from a different origin.
     pub(crate) fn share_clip(&self, from: &str, to: &str, url: &str) {
         let mut jobs = self.cache.lock().unwrap();
+        let key = (to.into(), url.into());
+        if jobs
+            .get(&key)
+            .is_some_and(|job| matches!(&job.slot.lock().unwrap().result, Some(Some(_))))
+        {
+            return;
+        }
         if let Some(job) = jobs.get(&(from.into(), url.into())).cloned()
             && matches!(&job.slot.lock().unwrap().result, Some(Some(clip)) if clip.url == url)
         {
-            jobs.insert((to.into(), url.into()), job);
+            jobs.insert(key, job);
         }
     }
     // Include verified standby downloads, but never turn an old standby

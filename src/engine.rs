@@ -268,6 +268,10 @@ struct State {
     // older mirror might still offer it after a later playlist reuses it.
     #[cfg_attr(feature = "desktop", serde(default))]
     prior_links: HashMap<String, HashSet<String>>,
+    // Local names joined by full, untrimmed feed matches. Only completed
+    // downloads of the same URL can be shared across these names.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    matched_clips: HashMap<String, String>,
     // Keep track of exactly which copies were reassigned. An unaffected
     // mirror can still supply an uncached first read of a retired link.
     #[cfg_attr(feature = "desktop", serde(default))]
@@ -787,6 +791,7 @@ impl State {
             // Playlist polls can outlive a media URL's availability. A later
             // broadcast at this URL needs a fresh job. Readers keep their Arc.
             self.prior_links.remove(name);
+            self.matched_clips.remove(name);
             let served = self.served.remove(name);
             let reassigned = self.reassigned.remove(name);
             if let Some(PendingReads { lifetime, urls }) = self.pending_reads.remove(name) {
@@ -1330,7 +1335,7 @@ impl State {
     // clears the startup reserve. After a switch use the player's timeline.
     fn observe_candidate(&mut self, buffer: &Buffer, raw: &View, local: &View) {
         let complete = if self.splice.is_some() { local } else { raw };
-        self.observe_links(buffer, &complete.links);
+        self.observe_links(buffer, &complete.links, false);
     }
 
     // A link can still be in flight, or turn up on a stale mirror, after
@@ -1354,6 +1359,7 @@ impl State {
         &mut self,
         buffer: &Buffer,
         links: impl IntoIterator<Item = (&'a String, &'a String)>,
+        publishing: bool,
     ) {
         let Some(view) = &self.view else { return };
         // The raw page includes positions held back at startup. Its names
@@ -1361,9 +1367,16 @@ impl State {
         let raw = self.active.and_then(|i| self.peers[i].raw.as_ref());
         let mut added = HashMap::new();
         for (name, url) in links {
-            if view.links.get(name) == Some(url)
-                || self.prior_links.get(name).is_some_and(|v| v.contains(url))
-                || self.reassigned.get(name).is_some_and(|v| v.contains(url))
+            if view.links.get(name) == Some(url) {
+                continue;
+            }
+            if self.reassigned.get(name).is_some_and(|v| v.contains(url)) {
+                // A stale mirror cannot undo a move. Publishing a changed
+                // binding can: D at 13, then 12, then 13 is *two* moves.
+                if !publishing {
+                    continue;
+                }
+            } else if self.prior_links.get(name).is_some_and(|v| v.contains(url))
                 || self
                     .fallback_links
                     .get(name)
@@ -1414,10 +1427,22 @@ impl State {
                 .or_default()
                 .extend(moved);
         }
+        // Inherited history includes names about to enter the view. Drop
+        // displaced claims even for those not yet listed or retired.
+        self.prior_links.retain(|name, links| {
+            links.retain(|url| added.get(url).is_none_or(|owner| *owner == Some(name)));
+            !links.is_empty()
+        });
+        if publishing {
+            self.reassigned.retain(|name, links| {
+                links.retain(|url| added.get(url) != Some(&Some(name)));
+                !links.is_empty()
+            });
+        }
     }
 
     fn publish(&mut self, view: View, buffer: &Buffer) -> String {
-        self.observe_links(buffer, &view.links);
+        self.observe_links(buffer, &view.links, true);
         let now = Instant::now();
         if let Some(old) = self.view.take() {
             self.preserve_timing(&old, &view);
@@ -1457,6 +1482,23 @@ impl State {
         let body = view.player_body();
         self.view = Some(view);
         body
+    }
+
+    fn reuse_download(&self, buffer: &Buffer, name: &str, url: &str) {
+        let Some(position) = self.matched_clips.get(name) else {
+            return;
+        };
+        for (other, matched) in &self.matched_clips {
+            if matched == position
+                && other != name
+                && !self
+                    .reassigned
+                    .get(other)
+                    .is_some_and(|urls| urls.contains(url))
+            {
+                buffer.share_clip(other, name, url);
+            }
+        }
     }
 
     fn begin_read(&mut self, plan: &Plan, deliver: bool) -> Arc<ReadLifetime> {
@@ -2537,6 +2579,7 @@ impl Engine {
             let Some(item) = view.window.get(name).cloned() else {
                 if let Some((url, _)) = s.retired.get(name) {
                     let plan = s.link_plan(name, url, None, SOCKET_TIMEOUT / 2, SOCKET_TIMEOUT);
+                    s.reuse_download(&self.buffer, name, url);
                     let cached = self.buffer.cached(name);
                     let lifetime = s.begin_read(&plan, deliver);
                     drop(s);
@@ -2570,6 +2613,7 @@ impl Engine {
             let live = view.window.live;
             let target = view.window.target;
             let mut plan = s.plan(&item, &original, target);
+            s.reuse_download(&self.buffer, name, &plan.url);
             if s.peers.len() == 1 || s.peers[i].ended() || !live || s.last.is_empty() {
                 plan.timeout = SOCKET_TIMEOUT;
             }
@@ -2619,6 +2663,7 @@ impl Engine {
         }
         s.retain_downloads(&self.buffer, &keep);
         if let Some(p) = ahead {
+            s.reuse_download(&self.buffer, &p.name, &p.url);
             self.buffer.prefetch_for(&p.name, &p.url);
         }
         let compare = view.window.live && !s.edits.contains_key(name);
@@ -2713,7 +2758,7 @@ impl Engine {
             self.state
                 .lock()
                 .unwrap()
-                .observe_links(&self.buffer, [(&item.name, link)]);
+                .observe_links(&self.buffer, [(&item.name, link)], false);
             self.recovery_copy(&item.name, link, timeout)
         })
     }
@@ -3216,6 +3261,14 @@ impl Engine {
                     if let Some(&prior) = prior_names.get(&source.name)
                         && prior != &item.name
                     {
+                        if !s.edits.contains_key(prior) && !s.edits.contains_key(&item.name) {
+                            let position = s
+                                .matched_clips
+                                .entry(prior.clone())
+                                .or_insert_with(|| prior.clone())
+                                .clone();
+                            s.matched_clips.insert(item.name.clone(), position);
+                        }
                         let links: HashSet<_> =
                             s.known_links(prior, &old.links[prior]).cloned().collect();
                         s.prior_links

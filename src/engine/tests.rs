@@ -1852,8 +1852,8 @@ fn appending_a_new_owner_cannot_replace_a_still_listed_clip() {
 // replace all, some or just one of the original links. X is unavailable.
 struct LinkMirror {
     primary: &'static str,
-    mirror: Mutex<&'static str>,
-    mirror_base: u64,
+    mirror: Mutex<(u64, &'static str)>,
+    deny_c: AtomicBool,
     offline: AtomicBool,
 }
 
@@ -1867,12 +1867,17 @@ impl Loader for LinkMirror {
         let (base, files) = match url {
             PRIMARY if offline => bail!("primary playlist offline"),
             PRIMARY => (10, self.primary),
-            SECONDARY => (self.mirror_base, *self.mirror.lock().unwrap()),
+            SECONDARY => *self.mirror.lock().unwrap(),
+            _ if self.deny_c.load(Ordering::Relaxed) && url.ends_with("/C.ts") => bail!("offline"),
             _ if url.ends_with("/X.ts") => bail!("missing media"),
             _ => {
                 let mut clip = packet(0);
-                if self.mirror_base == 12 && offline && url.ends_with("/A.ts") {
-                    *clip.last_mut().unwrap() = 12;
+                let base = self.mirror.lock().unwrap().0;
+                if offline
+                    && ((base == 12 && url.ends_with("/A.ts"))
+                        || (base == 13 && url.ends_with("/D.ts")))
+                {
+                    *clip.last_mut().unwrap() = base as u8;
                 }
                 return Ok(clip);
             }
@@ -1896,8 +1901,8 @@ fn mirror_links(
 ) -> (Arc<LinkMirror>, Arc<Engine>, String) {
     let feed = Arc::new(LinkMirror {
         primary,
-        mirror: Mutex::new(mirror),
-        mirror_base,
+        mirror: Mutex::new((mirror_base, mirror)),
+        deny_c: AtomicBool::new(false),
         offline: AtomicBool::new(false),
     });
     let engine = Engine::new(vec![broadcast(PRIMARY, &[SECONDARY])], feed.clone());
@@ -1966,6 +1971,99 @@ fn a_trailing_mirror_can_reassign_a_still_listed_url() {
     }
 }
 
+fn verified_handoff(
+    primary: &'static str,
+    initial: &'static str,
+) -> (Arc<LinkMirror>, Arc<Engine>, String, String) {
+    let feed = Arc::new(LinkMirror {
+        primary,
+        mirror: Mutex::new((10, initial)),
+        deny_c: AtomicBool::new(false),
+        offline: AtomicBool::new(false),
+    });
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+    let page = engine.playlist().unwrap();
+    let first = page.lines().find(|line| line.ends_with(".ts")).unwrap();
+    let last = page.lines().last().unwrap();
+    let clip = engine.segment(first).unwrap();
+    let mut peer = Peer::new(broadcast(SECONDARY, &[]));
+    peer.commit(Loaded::load(feed.as_ref(), &SECONDARY.into(), 1).unwrap());
+    {
+        let mut s = engine.state.lock().unwrap();
+        let a = &s.view.as_ref().unwrap().window.segments[0];
+        let b = &peer.raw.as_ref().unwrap().window.segments[0];
+        peer.evidence = Some(alignment::identify(a, &clip, b, &clip));
+        assert!(peer.verified());
+        s.peers.push(peer);
+    }
+    assert!(engine.buffer.cached(last).is_empty());
+    feed.offline.store(true, Ordering::Relaxed);
+    let replacement = engine.playlist().unwrap();
+    assert_eq!(engine.status()["activeSource"], 2);
+    assert!(!replacement.contains(last));
+    (feed, engine, page, replacement)
+}
+
+#[test]
+fn a_verified_handoff_does_not_hide_a_second_url_move() {
+    let (feed, engine, _, replacement) = verified_handoff("ABCD", "ABDE");
+    check_second_move(feed, engine, &replacement);
+}
+
+#[test]
+fn ordinary_reloads_do_not_hide_a_second_url_move() {
+    let feed = Arc::new(LinkMirror {
+        primary: "",
+        mirror: Mutex::new((10, "ABCD")),
+        offline: AtomicBool::new(true),
+        deny_c: AtomicBool::new(false),
+    });
+    let engine = Engine::new(vec![broadcast(SECONDARY, &[])], feed.clone());
+    let page = engine.playlist().unwrap();
+    engine
+        .segment(page.lines().find(|s| s.ends_with(".ts")).unwrap())
+        .unwrap();
+    *feed.mirror.lock().unwrap() = (10, "ABDE");
+    let replacement = engine.playlist().unwrap();
+    engine.buffer.retain(&[]);
+    check_second_move(feed, engine, &replacement);
+}
+
+fn check_second_move(feed: Arc<LinkMirror>, engine: Arc<Engine>, replacement: &str) {
+    // D moved from 13 to 12 and now moves back. The replacement's
+    // position 12 has never been downloaded, so it cannot vouch for D.
+    let middle = replacement
+        .lines()
+        .filter(|s| s.ends_with(".ts"))
+        .rev()
+        .nth(1)
+        .unwrap();
+    assert!(engine.buffer.cached(middle).is_empty());
+    #[cfg(feature = "desktop")]
+    let engine = Engine::restore(&engine.checkpoint().unwrap(), feed.clone()).unwrap();
+    *feed.mirror.lock().unwrap() = (13, "DFG");
+    let refreshed = engine.playlist().unwrap();
+    assert!(!refreshed.contains(middle));
+    let current = refreshed.lines().find(|s| s.ends_with(".ts")).unwrap();
+    assert_eq!(engine.segment(current).unwrap().last(), Some(&13));
+    if let Ok(bytes) = engine.segment(middle) {
+        assert_ne!(bytes.last(), Some(&13), "played 13 on the request for 12");
+    }
+}
+
+#[test]
+fn a_verified_handoff_reuses_a_late_download_for_the_same_clip() {
+    let (feed, engine, page, replacement) = verified_handoff("ABC", "ABC");
+    let last = page.lines().last().unwrap();
+    assert_eq!(engine.segment(last).unwrap().last(), Some(&0));
+    feed.deny_c.store(true, Ordering::Relaxed);
+    #[cfg(feature = "desktop")]
+    let engine = Engine::restore(&engine.checkpoint().unwrap(), feed.clone()).unwrap();
+    for name in replacement.lines().filter(|s| s.ends_with(".ts")) {
+        assert_eq!(engine.segment(name).unwrap().last(), Some(&0), "{name}");
+    }
+}
+
 #[test]
 fn a_verified_handoff_keeps_only_the_unchanged_urls_of_the_previous_playlist() {
     for (initial, refreshed) in [
@@ -1974,40 +2072,14 @@ fn a_verified_handoff_keeps_only_the_unchanged_urls_of_the_previous_playlist() {
         ("ABD", Some("ABC")),
         ("ABD", Some("ACD")),
     ] {
-        let feed = Arc::new(LinkMirror {
-            primary: "ABC",
-            mirror: Mutex::new(initial),
-            mirror_base: 10,
-            offline: AtomicBool::new(false),
-        });
-        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
-        let page = engine.playlist().unwrap();
-        let first = page.lines().find(|line| line.ends_with(".ts")).unwrap();
+        let (feed, engine, page, replacement) = verified_handoff("ABC", initial);
         let last = page.lines().last().unwrap();
-        let clip = engine.segment(first).unwrap();
-        let mut peer = Peer::new(broadcast(SECONDARY, &[]));
-        peer.commit(Loaded::load(feed.as_ref(), &SECONDARY.into(), 1).unwrap());
-        {
-            let mut s = engine.state.lock().unwrap();
-            let a = &s.view.as_ref().unwrap().window.segments[0];
-            let b = &peer.raw.as_ref().unwrap().window.segments[0];
-            peer.evidence = Some(alignment::identify(a, &clip, b, &clip));
-            assert!(peer.verified());
-            s.peers.push(peer);
-        }
-        // C has no cached copy. It either keeps position 12 under a new
-        // local name or moves to 11, where it cannot vouch for 12.
-        assert!(engine.buffer.cached(last).is_empty());
-        feed.offline.store(true, Ordering::Relaxed);
-        let replacement = engine.playlist().unwrap();
-        assert_eq!(engine.status()["activeSource"], 2);
-        assert!(!replacement.contains(last));
         // A verified position can also get its old URL back on a later
         // reload, including after a transfer to a new worker.
         #[cfg(feature = "desktop")]
         let engine = Engine::restore(&engine.checkpoint().unwrap(), feed.clone()).unwrap();
         if let Some(page) = refreshed {
-            *feed.mirror.lock().unwrap() = page;
+            *feed.mirror.lock().unwrap() = (10, page);
             assert_eq!(engine.playlist().unwrap(), replacement);
             let s = engine.state.lock().unwrap();
             let view = s.view.as_ref().unwrap();
@@ -2217,7 +2289,7 @@ fn a_new_fallback_alone_can_reassign_a_retired_url() {
     {
         let mut s = engine.state.lock().unwrap();
         let url = PRIMARY.replace("list.m3u8", "a.ts");
-        s.observe_links(&engine.buffer, [(&current.to_owned(), &url)]);
+        s.observe_links(&engine.buffer, [(&current.to_owned(), &url)], false);
         remember_link(&mut s.fallback_links, current, url);
     }
     assert!(engine.segment(old).is_err());
