@@ -1966,6 +1966,44 @@ fn a_trailing_mirror_can_reassign_a_still_listed_url() {
     }
 }
 
+#[test]
+fn a_verified_handoff_keeps_only_the_unchanged_urls_of_the_previous_playlist() {
+    for mirror in ["ABC", "ACD"] {
+        let feed = Arc::new(LinkMirror {
+            primary: "ABC",
+            mirror,
+            mirror_base: 10,
+            offline: AtomicBool::new(false),
+        });
+        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+        let page = engine.playlist().unwrap();
+        let first = page.lines().find(|line| line.ends_with(".ts")).unwrap();
+        let last = page.lines().last().unwrap();
+        let clip = engine.segment(first).unwrap();
+        let mut peer = Peer::new(broadcast(SECONDARY, &[]));
+        peer.commit(Loaded::load(feed.as_ref(), &SECONDARY.into(), 1).unwrap());
+        {
+            let mut s = engine.state.lock().unwrap();
+            let a = &s.view.as_ref().unwrap().window.segments[0];
+            let b = &peer.raw.as_ref().unwrap().window.segments[0];
+            peer.evidence = Some(alignment::identify(a, &clip, b, &clip));
+            assert!(peer.verified());
+            s.peers.push(peer);
+        }
+        // C has no cached copy. It either keeps position 12 under a new
+        // local name or moves to 11, where it cannot vouch for 12.
+        assert!(engine.buffer.cached(last).is_empty());
+        feed.offline.store(true, Ordering::Relaxed);
+        let replacement = engine.playlist().unwrap();
+        assert_eq!(engine.status()["activeSource"], 2);
+        assert!(!replacement.contains(last));
+        assert_eq!(engine.segment(last).is_ok(), mirror == "ABC", "{mirror}");
+        for name in replacement.lines().filter(|line| line.ends_with(".ts")) {
+            engine.segment(name).unwrap();
+        }
+    }
+}
+
 // A and R can each move from position zero to the live edge. The
 // mirrors keep their original page after the primary has advanced.
 struct RetryLinks(Mutex<(u64, &'static str)>);

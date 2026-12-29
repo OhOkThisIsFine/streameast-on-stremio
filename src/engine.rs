@@ -1408,8 +1408,11 @@ impl State {
     }
 
     fn publish(&mut self, view: View, buffer: &Buffer) -> String {
-        // A feed handoff can publish without a preceding playlist reload.
         self.observe_links(buffer, &view.links);
+        self.publish_observed(view)
+    }
+
+    fn publish_observed(&mut self, view: View) -> String {
         let now = Instant::now();
         if let Some(old) = self.view.take() {
             self.preserve_timing(&old, &view);
@@ -3068,6 +3071,19 @@ impl Engine {
                     start = fresh.window.segments.iter().find(|s| s.sequence > Some(n));
                     seamless = false;
                 }
+                // A handoff changes the local filenames, not necessarily the
+                // footage. Only full clip matches can carry a position across
+                // feeds; an approximate cut is not evidence of identity.
+                let mut prior_names = HashMap::new();
+                if let Some(proof) = &proof {
+                    for item in &old.window.segments {
+                        if let Some(next) =
+                            proof.locate_in(&old.window.segments, item, &fresh.window, Match::Clip)
+                        {
+                            prior_names.insert(&next.name, &item.name);
+                        }
+                    }
+                }
                 let previous = old.for_switch();
                 let project =
                     |cut: &Switch| fresh.rewritten(cut.project(&fresh.body, &fresh.window)?);
@@ -3076,14 +3092,8 @@ impl Engine {
                         Switch::new(Some(&previous.window), &fresh.window, start, seamless)?;
                     let mut local = project(&switch)?;
                     let name = &local.window.segments[0].name;
-                    if let (Some(proof), Some(start)) = (&proof, start)
-                        && let Some(known) = old.window.segments.iter().find(|item| {
-                            proof.locate_in(&old.window.segments, item, &fresh.window, Match::Clip)
-                                == Some(start)
-                        })
-                    {
-                        self.buffer
-                            .share_clip(&known.name, name, &local.links[name]);
+                    if let Some(known) = start.and_then(|item| prior_names.get(&item.name)) {
+                        self.buffer.share_clip(known, name, &local.links[name]);
                     }
                     let clip = self.buffer.fetch_clip(
                         name,
@@ -3188,7 +3198,22 @@ impl Engine {
                 } else {
                     s.counters.emergency += 1;
                 }
-                let body = s.publish(local, &self.buffer);
+                // The switched playlist is a suffix. Compare its original
+                // bindings even if trimming gave the first clip a new name.
+                let suffix = fresh
+                    .window
+                    .segments
+                    .iter()
+                    .rev()
+                    .take(local.window.segments.len());
+                s.observe_links(
+                    &self.buffer,
+                    suffix.map(|item| {
+                        let name = prior_names.get(&item.name).copied().unwrap_or(&item.name);
+                        (name, &fresh.links[&item.name])
+                    }),
+                );
+                let body = s.publish_observed(local);
                 let local = s.view.as_ref().unwrap();
                 s.retain_downloads(
                     &self.buffer,
