@@ -1670,13 +1670,24 @@ fn repeated_uris_keep_distinct_clocks_and_retries_across_a_slide() {
 #[derive(Default)]
 struct Rotating {
     sequence: AtomicU64,
+    offline: AtomicBool,
     renewed: AtomicBool,
     not_ready: AtomicBool,
     before_a: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Loader for Rotating {
+    fn resolve(&self, backup: &provider::Backup) -> Option<provider::PlaylistUrl> {
+        Some(backup.name.clone().into())
+    }
+
     fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+        if url == PRIMARY && self.offline.load(Ordering::Relaxed) {
+            bail!("primary playlist offline");
+        }
+        if url.ends_with("/a.ts?sig=new") {
+            return Ok(packet(0));
+        }
         if url.ends_with("/a.ts") {
             if self.not_ready.load(Ordering::Relaxed) {
                 bail!("successor not ready");
@@ -1704,6 +1715,15 @@ impl Loader for Rotating {
             *data.last_mut().unwrap() = seq as u8;
             return Ok(data);
         }
+        if seq == 9 {
+            // Keep position zero listed under a refreshed signature, but
+            // assign its previous URL to a different playback position.
+            return Ok(
+                b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n\
+                #EXTINF:4,\na.ts?sig=new\n#EXTINF:4,\nb.ts\n#EXTINF:4,\nc.ts\n#EXTINF:4,\na.ts\n"
+                    .to_vec(),
+            );
+        }
         let files = match seq {
             0 => "abc",
             1 => "bca",
@@ -1721,7 +1741,7 @@ impl Loader for Rotating {
             } else {
                 ""
             };
-            page += &format!("#EXTINF:4,\n{file}.ts{sig}\n");
+            page += &format!("#EXTINF:4,\n/a/{file}.ts{sig}\n");
         }
         Ok(page.into_bytes())
     }
@@ -1729,16 +1749,49 @@ impl Loader for Rotating {
 
 #[test]
 fn startup_reserve_cannot_hide_a_recycled_url_from_a_late_first_get() {
+    check_startup_reuse(false);
+}
+
+#[test]
+fn mirror_startup_reserve_cannot_hide_a_recycled_url() {
+    check_startup_reuse(true);
+}
+
+fn check_startup_reuse(mirror: bool) {
     let feed = Arc::new(Rotating::default());
-    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[SECONDARY])], feed.clone());
     feed.sequence.store(7, Ordering::Relaxed);
     let page = engine.playlist().unwrap();
     let old = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+    feed.offline.store(mirror, Ordering::Relaxed);
     feed.sequence.store(8, Ordering::Relaxed);
     let next = engine.playlist().unwrap();
     assert_eq!(next.lines().filter(|s| s.ends_with(".ts")).count(), 4);
     assert!(!next.lines().any(|s| s == old));
     assert!(engine.segment(old).is_err(), "served the hidden live edge");
+}
+
+#[test]
+fn a_listed_retry_uses_the_refreshed_link_if_the_old_one_moved() {
+    let feed = Arc::new(Rotating::default());
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+    let page = engine.playlist().unwrap();
+    let old = page
+        .lines()
+        .find(|s| s.ends_with(".ts"))
+        .unwrap()
+        .to_owned();
+    let original = engine.segment(&old).unwrap();
+    engine.buffer.retain(&[]);
+    let paused = engine.clone();
+    let rotating = feed.clone();
+    *feed.before_a.lock().unwrap() = Some(Box::new(move || {
+        rotating.sequence.store(9, Ordering::Relaxed);
+        let next = paused.playlist().unwrap();
+        assert!(next.starts_with(&page));
+        assert_eq!(next.lines().filter(|s| s.ends_with(".ts")).count(), 4);
+    }));
+    assert_eq!(engine.segment(&old).unwrap().last(), original.last());
 }
 
 #[test]

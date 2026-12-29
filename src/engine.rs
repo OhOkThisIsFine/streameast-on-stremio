@@ -1321,31 +1321,35 @@ impl State {
         }
     }
 
+    // The origin can reuse URLs before a successor passes validation or
+    // clears the startup reserve. After a switch use the player's timeline.
+    fn observe_candidate(&mut self, buffer: &Buffer, raw: &View, local: &View) {
+        let complete = if self.splice.is_some() { local } else { raw };
+        self.observe_reuse(buffer, Some(complete));
+    }
+
     fn observe_reuse(&mut self, buffer: &Buffer, candidate: Option<&View>) {
         let Some(view) = candidate.or(self.view.as_ref()) else {
             return;
         };
-        if candidate.is_none() && self.retired.is_empty() && self.late_reads.is_empty() {
-            return;
-        }
-        let current: HashSet<_> = view
-            .links
-            .iter()
-            .flat_map(|(name, url)| {
+        // A refreshed signature can leave a position listed while its old
+        // URL moves elsewhere. Track the owner, or None for shared links.
+        let mut owners = HashMap::new();
+        for (name, url) in &view.links {
+            for link in
                 std::iter::once(url).chain(self.fallback_links.get(name).into_iter().flatten())
-            })
-            .collect();
+            {
+                let owner = owners.entry(link).or_insert(Some(name));
+                if *owner != Some(name) {
+                    *owner = None;
+                }
+            }
+        }
         self.late_reads
-            .retain(|(url, read)| read.strong_count() != 0 && !current.contains(url));
-        // A candidate may already own a URL even when its successor fails
-        // validation and we keep advertising the previous page.
-        let displaced = self
-            .view
-            .iter()
-            .flat_map(|old| &old.links)
-            .filter(|(name, _)| !view.links.contains_key(*name));
+            .retain(|(url, read)| read.strong_count() != 0 && !owners.contains_key(url));
+        let listed = self.view.iter().flat_map(|old| &old.links);
         let retired = self.retired.iter().map(|(name, (url, _))| (name, url));
-        for (name, url) in retired.chain(displaced) {
+        for (name, url) in retired.chain(listed) {
             let copies = std::iter::once(url)
                 .chain(self.fallback_links.get(name).into_iter().flatten())
                 .chain(
@@ -1354,7 +1358,11 @@ impl State {
                         .into_iter()
                         .flat_map(|p| &p.urls),
                 );
-            for link in copies.filter(|link| current.contains(link)) {
+            for link in copies.filter(|link| {
+                // A playlist may intentionally repeat a still-listed URL.
+                view.links.get(name) != Some(*link)
+                    && owners.get(*link).is_some_and(|owner| *owner != Some(name))
+            }) {
                 // Only footage already available before reuse can vouch for
                 // a first read. A later download cannot validate itself.
                 if !self.reassigned.contains_key(name)
@@ -2134,7 +2142,6 @@ impl Engine {
             let starting = s.active == Some(i)
                 && s.last.is_empty()
                 && matches!(request, MirrorRequest::Playlist);
-            drop(s);
             let mut current = loaded.view.window.live && !behind;
             let replacement = if let Some(switch) = &mut splice {
                 let view = loaded.view.for_switch();
@@ -2155,6 +2162,10 @@ impl Engine {
             } else {
                 loaded.view.clone()
             };
+            if s.active == Some(i) && !behind {
+                s.observe_candidate(&self.buffer, &loaded.view, &replacement);
+            }
+            drop(s);
             // Finish the requested media read before changing the active peer.
             // Numbers assigned during a cut are not evidence of upstream adjacency.
             let Some(result) = validate(&replacement, &loaded.view) else {
@@ -2289,15 +2300,8 @@ impl Engine {
                     s.local_view(loaded.view.clone())
                 };
                 if let Ok(candidate) = &next {
-                    // Startup can hide a successor from the player, not from
-                    // the origin. Use the stabilized links before trimming.
-                    let complete = if !regressed && candidate.held_back > 0.0 {
-                        &loaded.view
-                    } else {
-                        candidate
-                    };
-                    s.observe_reuse(&self.buffer, Some(complete));
                     if !regressed {
+                        s.observe_candidate(&self.buffer, &loaded.view, candidate);
                         // A rejected end marker must not block the corrected live page.
                         s.peers[i].commit(loaded);
                         if retried {
