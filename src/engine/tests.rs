@@ -2218,6 +2218,38 @@ fn a_verified_handoff_reuses_a_late_download_for_the_same_clip() {
     }
 }
 
+fn check_handoff_rescue(discover: bool) {
+    let (feed, engine, page, replacement) = verified_handoff("ABC", "ABX");
+    let original = page.lines().last().unwrap();
+    let matched = replacement.lines().last().unwrap();
+    assert_eq!(engine.segment(original).unwrap().last(), Some(&0));
+    feed.deny_c.store(true, Ordering::Relaxed);
+    // Only the original name has C. X fails; the replacement either
+    // knows about C at request time or discovers it on the next mirror.
+    if discover {
+        feed.offline.store(false, Ordering::Relaxed);
+        engine.state.lock().unwrap().peers[1].backups =
+            broadcast(SECONDARY, &[PRIMARY]).backups.into();
+    } else {
+        let mut s = engine.state.lock().unwrap();
+        let url = s.retired[original].0.clone();
+        s.fallback_links.insert(matched.into(), vec![url]);
+    }
+    #[cfg(feature = "desktop")]
+    assert_eq!(engine.segment_head(matched).unwrap().last(), Some(&0));
+    assert_eq!(engine.segment(matched).unwrap().last(), Some(&0));
+}
+
+#[test]
+fn a_verified_handoff_can_recover_a_cached_clip_on_a_discovered_mirror() {
+    check_handoff_rescue(true);
+}
+
+#[test]
+fn a_verified_handoff_can_recover_a_cached_clip_on_a_planned_backup() {
+    check_handoff_rescue(false);
+}
+
 #[test]
 fn a_verified_handoff_keeps_the_cached_clip_under_both_names_when_its_url_moves() {
     for download_original in [true, false] {

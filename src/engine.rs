@@ -520,6 +520,12 @@ struct Plan {
     timeout: Duration,
 }
 impl Plan {
+    fn urls(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.url)
+            .chain(self.backup.iter().map(|(url, _)| url))
+            .chain(&self.earlier)
+    }
+
     fn fetch(
         &self,
         buffer: &Buffer,
@@ -1566,15 +1572,22 @@ impl State {
         }
     }
 
-    fn begin_read(&mut self, plan: &Plan, deliver: bool) -> ReadRequest {
+    fn prefetch(&self, buffer: &Buffer, plan: &Plan) {
+        self.reuse_download(buffer, &plan.name, &plan.url);
+        buffer.prefetch_for(&plan.name, &plan.url);
+    }
+
+    fn begin_read(&mut self, buffer: &Buffer, plan: &Plan, deliver: bool) -> ReadRequest {
+        // The copy under a verified earlier name may be for a backup,
+        // not the first link we try. Sharing never starts a download.
+        for url in plan.urls() {
+            self.reuse_download(buffer, &plan.name, url);
+        }
         if deliver {
             *self.readers.entry(plan.name.clone()).or_default() += 1;
         }
         let pending = self.pending_reads.entry(plan.name.clone()).or_default();
-        for url in std::iter::once(&plan.url)
-            .chain(plan.backup.iter().map(|(url, _)| url))
-            .chain(&plan.earlier)
-        {
+        for url in plan.urls() {
             pending.urls.entry(url.clone()).or_default();
         }
         ReadRequest {
@@ -2586,7 +2599,7 @@ impl Engine {
                 &self.buffer,
                 &[&next.links[&s.last], &plan.url, &next.links[&item.name]],
             );
-            self.buffer.prefetch_for(&plan.name, &plan.url);
+            s.prefetch(&self.buffer, &plan);
         }
         Ok(body)
     }
@@ -2673,9 +2686,8 @@ impl Engine {
             let Some(item) = view.window.get(name).cloned() else {
                 if let Some((url, _)) = s.retired.get(name) {
                     let plan = s.link_plan(name, url, None, SOCKET_TIMEOUT / 2, SOCKET_TIMEOUT);
-                    s.reuse_download(&self.buffer, name, url);
+                    let request = s.begin_read(&self.buffer, &plan, deliver);
                     let cached = self.buffer.cached(name);
-                    let request = s.begin_read(&plan, deliver);
                     drop(s);
                     let validate = |clip| {
                         self.check_response(name, Some(&request), deliver, clip)
@@ -2716,11 +2728,10 @@ impl Engine {
             let live = view.window.live;
             let target = view.window.target;
             let mut plan = s.plan(&item, &original, target);
-            s.reuse_download(&self.buffer, name, &plan.url);
             if s.peers.len() == 1 || s.peers[i].ended() || !live || s.last.is_empty() {
                 plan.timeout = SOCKET_TIMEOUT;
             }
-            let request = s.begin_read(&plan, deliver);
+            let request = s.begin_read(&self.buffer, &plan, deliver);
             (i, original, item, plan, edited, request)
         };
         let validate = |clip| {
@@ -2768,8 +2779,7 @@ impl Engine {
         }
         s.retain_downloads(&self.buffer, &keep);
         if let Some(p) = ahead {
-            s.reuse_download(&self.buffer, &p.name, &p.url);
-            self.buffer.prefetch_for(&p.name, &p.url);
+            s.prefetch(&self.buffer, &p);
         }
         let compare = view.window.live && !s.edits.contains_key(name);
         drop(s);
@@ -2783,6 +2793,10 @@ impl Engine {
     // Reload is locked during discovery. Reject a recycled copy before it
     // can end the mirror search, but only record delivery for the winner.
     fn recovery_copy(&self, name: &str, url: &str, timeout: Duration) -> Option<HashedClip> {
+        self.state
+            .lock()
+            .unwrap()
+            .reuse_download(&self.buffer, name, url);
         self.buffer
             .fetch_for(name, None, url, None, timeout, |clip| {
                 self.check_response(name, None, false, clip)
