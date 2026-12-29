@@ -66,9 +66,9 @@ Since 2.1.0, the worker keeps the same local playback URL and transfers the feed
 
 The helper waits for active playlist and media reads to finish before expiring playback. Each successful playlist response keeps the session available for another playlist window, even if the stream has stalled. If the player and the source have different windows, the longer one sets the session lifetime.
 
-Two playback positions can share an upstream URL without sharing a cached download. If a mirror takes over, the original URL can still serve both positions. A signature refresh alone does not invalidate an in-flight download.
+Two playback positions can share an upstream URL without sharing a cached download. If a mirror replaces one or both links, the original URL can still serve both positions until they expire. A worker update preserves that distinction. A signature refresh alone does not invalidate an in-flight download.
 
-The helper checks the full playlist from the primary or a mirror, including clips held back during startup or not yet playable. If the playlist assigns a URL to a new position, retries from that URL for an earlier position must match the original cached or delivered bytes, even if the earlier position is still listed. The helper keeps the original cached copy until the earlier link expires, even if the URL disappears from later playlists.
+The helper checks the full playlist from the primary or a current mirror, including clips held back during startup or not yet playable. For a trailing mirror it checks the matching clip before fetching it. If the playlist assigns a URL to a new position, retries from that URL for an earlier position must match the original cached or delivered bytes, even if the earlier position is still listed. The helper keeps the original cached copy until the earlier link expires, even if the URL disappears from later playlists.
 
 An aligned mirror can supply the same clip with different encoding or packetization. Reusing one URL does not impose a byte check on other copies, even if the clip expires during the request. A length check alone does not mark a clip delivered.
 

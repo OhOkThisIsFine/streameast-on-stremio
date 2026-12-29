@@ -1698,7 +1698,7 @@ impl Loader for Rotating {
             }
         }
         let seq = self.sequence.load(Ordering::Relaxed);
-        if url.ends_with("/missing.ts") || (seq == 11 && url.ends_with("/b/a.ts")) {
+        if url.ends_with("/missing.ts") {
             bail!("missing")
         }
         if url.ends_with("/original.ts") {
@@ -1727,7 +1727,6 @@ impl Loader for Rotating {
         let base = if seq == 10 { 0 } else { seq };
         let files = match seq {
             10 => "abca",
-            11 => "baa",
             0 => "abc",
             1 => "bca",
             6 => "efa",
@@ -1738,14 +1737,13 @@ impl Loader for Rotating {
         let target = if files.len() == 5 { 5 } else { 4 };
         let mut page =
             format!("#EXTM3U\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:{base}\n");
-        let prefix = if seq == 11 { "" } else { "/a/" };
         for file in files.chars() {
             let sig = if file == 'a' && self.renewed.load(Ordering::Relaxed) {
                 "?sig=new"
             } else {
                 ""
             };
-            page += &format!("#EXTINF:4,\n{prefix}{file}.ts{sig}\n");
+            page += &format!("#EXTINF:4,\n/a/{file}.ts{sig}\n");
         }
         Ok(page.into_bytes())
     }
@@ -1823,20 +1821,117 @@ fn appending_a_new_owner_cannot_replace_a_still_listed_clip() {
     }
 }
 
-#[test]
-fn switching_mirrors_preserves_an_intentionally_shared_fallback() {
-    let feed = Arc::new(Rotating::default());
-    feed.sequence.store(11, Ordering::Relaxed);
+// Letters name upstream URLs, not playback positions. The mirror can
+// replace all, some or just one of the original links. X is unavailable.
+struct LinkMirror {
+    primary: &'static str,
+    mirror: &'static str,
+    mirror_base: u64,
+    offline: AtomicBool,
+}
+
+impl Loader for LinkMirror {
+    fn resolve(&self, backup: &provider::Backup) -> Option<provider::PlaylistUrl> {
+        Some(backup.name.clone().into())
+    }
+
+    fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+        let offline = self.offline.load(Ordering::Relaxed);
+        let (base, files) = match url {
+            PRIMARY if offline => bail!("primary playlist offline"),
+            PRIMARY => (10, self.primary),
+            SECONDARY => (self.mirror_base, self.mirror),
+            _ if url.ends_with("/X.ts") => bail!("missing media"),
+            _ => {
+                let mut clip = packet(0);
+                if self.mirror_base == 12 && offline && url.ends_with("/A.ts") {
+                    *clip.last_mut().unwrap() = 12;
+                }
+                return Ok(clip);
+            }
+        };
+        let mut page = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{base}\n");
+        for file in files.chars() {
+            page += &format!("#EXTINF:4,\n/{file}.ts\n");
+        }
+        Ok(page.into_bytes())
+    }
+}
+
+fn mirror_links(
+    primary: &'static str,
+    mirror: &'static str,
+    mirror_base: u64,
+) -> (Arc<LinkMirror>, Arc<Engine>, String) {
+    let feed = Arc::new(LinkMirror {
+        primary,
+        mirror,
+        mirror_base,
+        offline: AtomicBool::new(false),
+    });
     let engine = Engine::new(vec![broadcast(PRIMARY, &[SECONDARY])], feed.clone());
     let page = engine.playlist().unwrap();
+    (feed, engine, page)
+}
+
+#[test]
+fn switching_mirrors_preserves_an_intentionally_shared_fallback() {
+    for mirror in ["CXX", "BAX"] {
+        let (feed, engine, page) = mirror_links("BAA", mirror, 10);
+        feed.offline.store(true, Ordering::Relaxed);
+        assert_eq!(engine.playlist().unwrap(), page);
+        assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
+        assert_eq!(page.lines().filter(|s| s.ends_with(".ts")).count(), 3);
+        for clip in page.lines().filter(|s| s.ends_with(".ts")).skip(1) {
+            assert_eq!(engine.segment(clip).unwrap().last(), Some(&0), "{mirror}");
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn a_shared_url_keeps_its_earlier_binding_across_a_slide_and_worker_update() {
+    let (feed, engine, page) = mirror_links("AAB", "ABC", 11);
+    let old = page.lines().find(|line| line.ends_with(".ts")).unwrap();
+    engine.buffer.retain(&[]);
     feed.offline.store(true, Ordering::Relaxed);
-    assert_eq!(engine.playlist().unwrap(), page);
-    assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
-    assert_eq!(page.lines().filter(|s| s.ends_with(".ts")).count(), 3);
-    // Both copies at the mirror are offline. Both original positions still
-    // share the same working URL as they did before the switch.
-    for clip in page.lines().filter(|s| s.ends_with(".ts")).skip(1) {
-        assert_eq!(engine.segment(clip).unwrap().last(), Some(&11));
+    let next = engine.playlist().unwrap();
+    assert!(!next.lines().any(|line| line == old));
+    // The URL was already shared when the first page was published. No
+    // cached media or previously delivered bytes are needed to read it.
+    engine.buffer.retain(&[]);
+    let data = engine.checkpoint().unwrap();
+    let restored = Engine::restore(&data, feed.clone()).unwrap();
+    assert_eq!(restored.segment(old).unwrap().last(), Some(&0));
+
+    // A worker without assignment history cannot vouch for this copy.
+    let line = data.iter().position(|b| *b == b'\n').unwrap();
+    let mut header: Value = serde_json::from_slice(&data[..line]).unwrap();
+    assert_eq!(header["schema"], 3);
+    header["schema"] = json!(2);
+    header["state"]
+        .as_object_mut()
+        .unwrap()
+        .remove("reassigned");
+    let mut legacy = serde_json::to_vec(&header).unwrap();
+    legacy.extend_from_slice(&data[line..]);
+    let restored = Engine::restore(&legacy, feed).unwrap();
+    assert!(restored.segment(old).is_err());
+}
+
+#[test]
+fn a_trailing_mirror_can_reassign_a_still_listed_url() {
+    let (feed, engine, page) = mirror_links("ABXD", "A", 12);
+    let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+    // After position 10 leaves cache, the trailing mirror rescues
+    // position 12 with the same address. The primary stays active.
+    assert_eq!(engine.segment(names[0]).unwrap().last(), Some(&0));
+    engine.buffer.retain(&[]);
+    feed.offline.store(true, Ordering::Relaxed);
+    assert_eq!(engine.segment(names[2]).unwrap().last(), Some(&12));
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, PRIMARY);
+    if let Ok(retry) = engine.segment(names[0]) {
+        assert_eq!(retry.last(), Some(&0), "served position 12 at position 10");
     }
 }
 
@@ -1943,12 +2038,9 @@ fn a_new_fallback_alone_can_reassign_a_retired_url() {
     let current = next.lines().last().unwrap();
     {
         let mut s = engine.state.lock().unwrap();
-        remember_link(
-            &mut s.fallback_links,
-            current,
-            PRIMARY.replace("list.m3u8", "a.ts"),
-        );
-        s.observe_reuse(&engine.buffer, None);
+        let url = PRIMARY.replace("list.m3u8", "a.ts");
+        s.observe_links(&engine.buffer, [(&current.to_owned(), &url)]);
+        remember_link(&mut s.fallback_links, current, url);
     }
     assert!(engine.segment(old).is_err());
 }

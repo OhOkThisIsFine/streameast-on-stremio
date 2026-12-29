@@ -114,6 +114,30 @@ impl Blobs {
 // In other cases the local name disambiguates repeated URLs and rescues.
 // Neither a validated media URL nor a local filename contains a newline.
 impl State {
+    // A URL-only snapshot cannot tell whether a retired clip shared a
+    // still-live address from the start or lost it to a later position.
+    fn shared_retired_links(&self) -> HashMap<String, HashSet<String>> {
+        let mut shared = HashMap::new();
+        if self.retired.is_empty() {
+            return shared;
+        }
+        let copies = |name, url| {
+            std::iter::once(url).chain(self.fallback_links.get(name).into_iter().flatten())
+        };
+        let current: HashSet<_> = self
+            .view
+            .iter()
+            .flat_map(|v| &v.links)
+            .flat_map(|(name, url)| copies(name, url))
+            .collect();
+        for (name, (url, _)) in &self.retired {
+            for link in copies(name, url).filter(|link| current.contains(link)) {
+                shared.entry(name.clone()).or_default().insert(link.clone());
+            }
+        }
+        shared
+    }
+
     fn cache_owner<'a>(&'a self, url: &'a str) -> Option<&'a str> {
         let mut names = self.cache_owners(url);
         let first = names.next()?;
@@ -130,7 +154,7 @@ impl Engine {
         let state = self.state.lock().unwrap();
         drop(reload);
         let mut blobs = Blobs::default();
-        let mut schema = if state.reassigned.is_empty() {
+        let mut schema = if state.reassigned.is_empty() && state.shared_retired_links().is_empty() {
             URL_CACHE
         } else {
             SCOPED_CACHE
@@ -265,7 +289,11 @@ impl Engine {
             };
             buffer.seed((name.into(), url.into()), blobs.clip(clip)?);
         }
-        state.observe_reuse(&buffer, None);
+        // New snapshots record actual reuse, including an intentionally
+        // empty set. Infer it only for workers without that history.
+        if snapshot.schema != SCOPED_CACHE {
+            state.reassigned = state.shared_retired_links();
+        }
         state.legacy_standby_links.clear();
         // An in-flight comparison belongs to the old process. Reserve its
         // maximum transfer exactly once since we cannot see its final byte count.

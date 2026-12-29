@@ -1325,38 +1325,43 @@ impl State {
     // clears the startup reserve. After a switch use the player's timeline.
     fn observe_candidate(&mut self, buffer: &Buffer, raw: &View, local: &View) {
         let complete = if self.splice.is_some() { local } else { raw };
-        self.observe_reuse(buffer, Some(complete));
+        self.observe_links(buffer, &complete.links);
     }
 
-    fn observe_reuse(&mut self, buffer: &Buffer, candidate: Option<&View>) {
-        let Some(view) = candidate.or(self.view.as_ref()) else {
-            return;
-        };
-        // A repeated URL can legitimately serve multiple positions. A new
-        // position taking it over is different from keeping those same
-        // bindings, even if a mirror switch makes them fallbacks.
-        let bound = |page: &View, name: &String, link: &String| {
-            page.links.get(name).is_some_and(|primary| {
-                primary == link
-                    || self
-                        .fallback_links
-                        .get(name)
-                        .is_some_and(|v| v.contains(link))
-            })
-        };
-        let previous = self.active.and_then(|i| self.peers[i].raw.as_ref());
-        let mut assignments = HashMap::new();
-        for (name, url) in &view.links {
-            // The raw page also includes positions held back at startup.
-            let added = self.view.as_ref().is_some_and(|old| !bound(old, name, url))
-                && !(self.splice.is_none() && previous.is_some_and(|old| bound(old, name, url)));
-            *assignments.entry(url).or_insert(false) |= added;
-            for link in self.fallback_links.get(name).into_iter().flatten() {
-                assignments.entry(link).or_insert(false);
+    // Observe new bindings *before* fetching or changing links. Losing a
+    // binding isn't evidence of reuse: two positions may have shared the
+    // same URL all along and only one may have moved to a mirror.
+    fn observe_links<'a>(
+        &mut self,
+        buffer: &Buffer,
+        links: impl IntoIterator<Item = (&'a String, &'a String)>,
+    ) {
+        let Some(view) = &self.view else { return };
+        // The raw page includes positions held back at startup. Its names
+        // correspond to player positions only before the first splice.
+        let raw = self.active.and_then(|i| self.peers[i].raw.as_ref());
+        let mut added = HashMap::new();
+        for (name, url) in links {
+            if view.links.get(name) == Some(url)
+                || self
+                    .fallback_links
+                    .get(name)
+                    .is_some_and(|v| v.contains(url))
+                || (self.splice.is_none() && raw.and_then(|v| v.links.get(name)) == Some(url))
+            {
+                continue;
+            }
+            // Multiple *new* positions sharing a URL displace every old one.
+            let owner = added.entry(url).or_insert(Some(name));
+            if *owner != Some(name) {
+                *owner = None;
             }
         }
+        if added.is_empty() {
+            return;
+        }
         self.late_reads
-            .retain(|(url, read)| read.strong_count() != 0 && !assignments.contains_key(url));
+            .retain(|(url, read)| read.strong_count() != 0 && !added.contains_key(url));
         let listed = self.view.iter().flat_map(|old| &old.links);
         let retired = self.retired.iter().map(|(name, (url, _))| (name, url));
         for (name, url) in retired.chain(listed) {
@@ -1368,12 +1373,9 @@ impl State {
                         .into_iter()
                         .flat_map(|p| &p.urls),
                 );
-            for link in copies.filter(|link| {
-                assignments.get(*link).is_some_and(|&added| {
-                    !bound(view, name, link)
-                        || (added && self.view.as_ref().is_some_and(|old| bound(old, name, link)))
-                })
-            }) {
+            for link in
+                copies.filter(|link| added.get(*link).is_some_and(|owner| *owner != Some(name)))
+            {
                 // Only footage already available before reuse can vouch for
                 // a first read. A later download cannot validate itself.
                 if !self.reassigned.contains_key(name)
@@ -1396,6 +1398,8 @@ impl State {
     }
 
     fn publish(&mut self, view: View, buffer: &Buffer) -> String {
+        // A feed handoff can publish without a preceding playlist reload.
+        self.observe_links(buffer, &view.links);
         let now = Instant::now();
         if let Some(old) = self.view.take() {
             self.preserve_timing(&old, &view);
@@ -1431,7 +1435,6 @@ impl State {
         self.used.retain(|s| view.links.contains_key(s));
         let body = view.player_body();
         self.view = Some(view);
-        self.observe_reuse(buffer, None);
         body
     }
 
@@ -2195,7 +2198,6 @@ impl Engine {
                     &item.name,
                     earlier.links[&item.name].clone(),
                 );
-                s.observe_reuse(&self.buffer, None);
             }
             if check || current {
                 break;
@@ -2218,7 +2220,6 @@ impl Engine {
                 &item.name,
                 replacement.links[&item.name].clone(),
             );
-            s.observe_reuse(&self.buffer, None);
             return Some((replacement, result));
         }
         if let MirrorRequest::Continuation(end) = request
@@ -2238,7 +2239,6 @@ impl Engine {
                 ..
             } = &mut *s;
             view.as_mut()?.refresh_links(&replacement, fallback_links);
-            s.observe_reuse(&self.buffer, None);
         }
         s.splice = splice;
         s.peers[i].switch_to(backup, url, loaded);
@@ -2676,9 +2676,14 @@ impl Engine {
             if !view.contains_segment(item, item.sequence.is_some().then_some(original)) {
                 return None;
             }
-            self.buffer
-                .fetch_clip(&item.name, &view.links[&item.name], timeout)
-                .ok()
+            // A trailing mirror can prove this position without supplying
+            // a current playlist. Observe it before the download can race a retry.
+            let link = &view.links[&item.name];
+            self.state
+                .lock()
+                .unwrap()
+                .observe_links(&self.buffer, [(&item.name, link)]);
+            self.buffer.fetch_clip(&item.name, link, timeout).ok()
         })
     }
     fn probe(self: &Arc<Self>, reference: Option<ProbeReference>) {
