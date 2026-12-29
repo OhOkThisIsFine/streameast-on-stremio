@@ -325,10 +325,15 @@ impl Channel {
     }
 
     fn reusable(self: &Arc<Self>, generation: u64, retry_empty: bool, lazy: bool) -> bool {
+        // A waiting playlist may still restart an empty discovery. Keep
+        // its channel registered so its segment URLs resolve to that engine.
+        if Arc::strong_count(self) > 1 {
+            return true;
+        }
         let s = self.lookup.state.lock().unwrap();
         if s.pending.is_some() {
             // Reopening a desktop card starts discovery even after a worker expired.
-            return (lazy && s.generation == generation) || Arc::strong_count(self) > 1;
+            return lazy && s.generation == generation;
         }
         if !s.complete {
             return true;
@@ -343,6 +348,21 @@ impl Channel {
         drop(s);
         prepared || self.in_use()
     }
+}
+
+#[test]
+fn an_empty_lookup_cannot_detach_a_waiting_player_during_refresh() {
+    let channel = Arc::new(Channel {
+        key: String::new(),
+        lookup: Arc::default(),
+    });
+    channel.lookup.state.lock().unwrap().complete = true;
+    let waiting_player = channel.clone();
+    for lazy in [true, false] {
+        assert!(channel.reusable(1, true, lazy));
+    }
+    drop(waiting_player);
+    assert!(!channel.reusable(1, true, true));
 }
 
 impl Discovery {

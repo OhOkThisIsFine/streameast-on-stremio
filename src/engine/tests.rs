@@ -1696,6 +1696,7 @@ impl Loader for Rotating {
         let files = match seq {
             0 => "abc",
             1 => "bca",
+            6 => "efa",
             _ => "cde",
         };
         let mut page = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{seq}\n");
@@ -1704,6 +1705,101 @@ impl Loader for Rotating {
         }
         Ok(page.into_bytes())
     }
+}
+
+#[test]
+fn a_new_fallback_alone_can_reassign_a_retired_url() {
+    let feed = Arc::new(Rotating::default());
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+    let page = engine.playlist().unwrap();
+    let old = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+    engine.segment(old).unwrap();
+    engine.buffer.retain(&[]);
+    feed.sequence.store(3, Ordering::Relaxed);
+    let next = engine.playlist().unwrap();
+    let current = next.lines().last().unwrap();
+    {
+        let mut s = engine.state.lock().unwrap();
+        remember_link(
+            &mut s.fallback_links,
+            current,
+            PRIMARY.replace("list.m3u8", "a.ts"),
+        );
+        s.observe_reuse(&engine.buffer);
+    }
+    assert!(engine.segment(old).is_err());
+}
+
+#[test]
+fn a_listed_read_checks_each_mirror_if_its_url_is_reused_during_download() {
+    for expired in [true, false] {
+        let feed = Arc::new(Rotating::default());
+        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+        let page = engine.playlist().unwrap();
+        let old = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+        engine.buffer.retain(&[]);
+        if !expired {
+            remember_link(
+                &mut engine.state.lock().unwrap().fallback_links,
+                old,
+                PRIMARY.replace("list.m3u8", "original.ts"),
+            );
+        }
+        let paused = engine.clone();
+        let name = old.to_owned();
+        let rotating = feed.clone();
+        *feed.before_a.lock().unwrap() = Some(Box::new(move || {
+            if expired {
+                rotating.sequence.store(3, Ordering::Relaxed);
+                paused.playlist().unwrap();
+                let mut s = paused.state.lock().unwrap();
+                s.retired.get_mut(&name).unwrap().1 = Instant::now();
+                s.prune(&paused.buffer);
+            }
+            rotating
+                .sequence
+                .store(if expired { 6 } else { 1 }, Ordering::Relaxed);
+            paused.playlist().unwrap();
+            assert!(
+                paused
+                    .state
+                    .lock()
+                    .unwrap()
+                    .view
+                    .as_ref()
+                    .unwrap()
+                    .links
+                    .values()
+                    .any(|u| u.ends_with("/a.ts"))
+            );
+        }));
+        let result = engine.segment(old);
+        if expired {
+            assert!(result.is_err(), "unverified recycled download");
+        } else {
+            assert_eq!(result.unwrap().last(), Some(&0));
+        }
+    }
+}
+
+#[test]
+fn a_reassigned_clip_can_use_its_cached_verified_standby() {
+    let feed = Arc::new(Rotating::default());
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+    let page = engine.playlist().unwrap();
+    let old = page.lines().last().unwrap();
+    // A verified standby is cached under this name but is not a mirror
+    // URL: its old alignment cannot authorize another network fetch.
+    let standby = SECONDARY.replace("list.m3u8", "c.ts");
+    engine
+        .buffer
+        .fetch_clip(old, &standby, SOCKET_TIMEOUT)
+        .unwrap();
+    feed.sequence.store(3, Ordering::Relaxed);
+    engine.playlist().unwrap();
+    #[cfg(feature = "desktop")]
+    let engine = Engine::restore(&engine.checkpoint().unwrap(), feed).unwrap();
+    assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
 }
 
 #[test]

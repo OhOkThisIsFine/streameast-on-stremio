@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -271,6 +271,10 @@ struct State {
     // the lifetime of unrelated downloads. A restored worker has no readers.
     #[cfg_attr(feature = "desktop", serde(skip))]
     expiry: HashMap<String, Arc<ReadLifetime>>,
+    // An uncached first request can still be downloading when its clip
+    // expires. Watch for reuse without retaining the request or its media.
+    #[cfg_attr(feature = "desktop", serde(skip))]
+    late_reads: Vec<(String, Weak<ReadLifetime>)>,
     #[cfg_attr(feature = "desktop", serde(default))]
     fallback_links: HashMap<String, Vec<String>>,
     // Read only during migration from URL-only caches. These are not mirrors:
@@ -761,7 +765,8 @@ impl State {
     }
 
     fn prune(&mut self, buffer: &Buffer) {
-        self.retired.retain(|name, (_, end)| {
+        self.late_reads.retain(|(_, read)| read.strong_count() != 0);
+        self.retired.retain(|name, (url, end)| {
             if Instant::now() < *end {
                 return true;
             }
@@ -774,6 +779,11 @@ impl State {
                 // reassignment itself is first observed after this expiry.
                 if served.is_some() || reassigned.is_some() {
                     let _ = lifetime.expected.set(served);
+                } else if Arc::strong_count(&lifetime) > 1 {
+                    let copies = std::iter::once(&*url)
+                        .chain(self.fallback_links.get(name).into_iter().flatten());
+                    self.late_reads
+                        .extend(copies.map(|u| (u.clone(), Arc::downgrade(&lifetime))));
                 }
                 lifetime.expired.store(true, Ordering::Relaxed);
             }
@@ -1303,10 +1313,26 @@ impl State {
 
     fn observe_reuse(&mut self, buffer: &Buffer) {
         let Some(view) = &self.view else { return };
-        if self.retired.is_empty() {
+        if self.retired.is_empty() && self.late_reads.is_empty() {
             return;
         }
-        let current: HashSet<_> = view.links.values().collect();
+        let current: HashSet<_> = view
+            .links
+            .iter()
+            .flat_map(|(name, url)| {
+                std::iter::once(url).chain(self.fallback_links.get(name).into_iter().flatten())
+            })
+            .collect();
+        self.late_reads.retain(|(url, read)| {
+            let Some(read) = read.upgrade() else {
+                return false;
+            };
+            if current.contains(url) {
+                let _ = read.expected.set(None);
+                return false;
+            }
+            true
+        });
         for (name, (url, _)) in &self.retired {
             let copies =
                 std::iter::once(url).chain(self.fallback_links.get(name).into_iter().flatten());
@@ -1319,7 +1345,7 @@ impl State {
                         .edits
                         .get(name)
                         .cloned()
-                        .or_else(|| copies.clone().find_map(|u| buffer.cached(name, u)))
+                        .or_else(|| buffer.cached(name).into_iter().next())
                 {
                     self.served
                         .insert(name.clone(), Sha256::digest(&clip.bytes).into());
@@ -2114,11 +2140,13 @@ impl Engine {
             if let Some(item) = missing
                 && let Some((_, _, _, _, earlier, ..)) = prior
             {
+                let mut s = self.state.lock().unwrap();
                 remember_link(
-                    &mut self.state.lock().unwrap().fallback_links,
+                    &mut s.fallback_links,
                     &item.name,
                     earlier.links[&item.name].clone(),
                 );
+                s.observe_reuse(&self.buffer);
             }
             if check || current {
                 break;
@@ -2141,6 +2169,7 @@ impl Engine {
                 &item.name,
                 replacement.links[&item.name].clone(),
             );
+            s.observe_reuse(&self.buffer);
             return Some((replacement, result));
         }
         if let MirrorRequest::Continuation(end) = request
@@ -2431,12 +2460,19 @@ impl Engine {
             let Some(item) = view.window.get(name).cloned() else {
                 if let Some((url, _)) = s.retired.get(name) {
                     let plan = s.link_plan(name, url, None, SOCKET_TIMEOUT / 2, SOCKET_TIMEOUT);
+                    let cached = self.buffer.cached(name);
                     let lifetime = s.begin_read(name, deliver);
                     drop(s);
                     let validate = |clip| self.check_response(name, &lifetime, deliver, clip);
                     let result = match edited {
                         Some(clip) => validate(clip),
-                        None => plan.fetch(&self.buffer, Some(&lifetime.expired), validate),
+                        None => cached
+                            .into_iter()
+                            .find_map(|clip| validate(clip).ok())
+                            .map_or_else(
+                                || plan.fetch(&self.buffer, Some(&lifetime.expired), validate),
+                                Ok,
+                            ),
                     };
                     if !deliver {
                         return Ok(result?.bytes);
@@ -2463,13 +2499,17 @@ impl Engine {
             let lifetime = s.begin_read(name, deliver);
             (i, original, item, plan, edited, lifetime)
         };
+        let validate = |clip| self.check_response(name, &lifetime, deliver, clip);
         let result = edited
-            .map_or_else(|| plan.fetch(&self.buffer, Some(&lifetime.expired), Ok), Ok)
+            .map_or_else(
+                || plan.fetch(&self.buffer, Some(&lifetime.expired), validate),
+                validate,
+            )
             .or_else(|err| {
                 self.recover_segment(i, &item, &original, plan.timeout, deliver)
                     .ok_or(err)
-            })
-            .and_then(|clip| self.check_response(name, &lifetime, deliver, clip));
+                    .and_then(validate)
+            });
         // A HEAD response needs the length but sends no footage.
         if !deliver {
             return Ok(result?.bytes);

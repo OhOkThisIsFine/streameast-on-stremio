@@ -183,10 +183,16 @@ impl Buffer {
             jobs.insert((to.into(), url.into()), job);
         }
     }
-    pub(crate) fn cached(&self, name: &str, url: &str) -> Option<Clip> {
-        let jobs = self.cache.lock().unwrap();
-        let job = jobs.get(&(name.into(), url.into()))?;
-        job.slot.lock().unwrap().result.clone().flatten()
+    // Include verified standby downloads, but never turn an old standby
+    // match into permission to fetch the URL again.
+    pub(crate) fn cached(&self, name: &str) -> Vec<Clip> {
+        self.cache
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((owner, _), _)| owner == name)
+            .filter_map(|(_, job)| job.slot.lock().unwrap().result.clone().flatten())
+            .collect()
     }
     pub(crate) fn evict(&self, name: &str) {
         self.cache
@@ -456,7 +462,7 @@ mod tests {
         let buffer = Buffer::new(Arc::new(Mock(AtomicU64::default(), mpsc::channel().0)));
         for delay in [Duration::ZERO, SOCKET_TIMEOUT] {
             let valid = |clip: Clip| {
-                ensure!(clip.url == "original", "reassigned");
+                anyhow::ensure!(clip.url == "original", "reassigned");
                 Ok(clip)
             };
             buffer.retain(&[]);
