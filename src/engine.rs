@@ -322,7 +322,7 @@ struct State {
     // mirror can still supply an uncached first read of a retired link.
     #[cfg_attr(feature = "desktop", serde(default))]
     reassigned: HashMap<String, HashSet<String>>,
-    // Keep the proof for every delivered encoding, not just the first.
+    // Proofs of deliveries and copies cached before a URL changed hands.
     // Compare the raw bytes before retiming, even after cache eviction.
     #[cfg_attr(feature = "desktop", serde(default))]
     served: HashMap<String, HashSet<[u8; 32]>>,
@@ -1444,25 +1444,23 @@ impl State {
             if moved.is_empty() {
                 continue;
             }
-            // Only footage already available before reuse can vouch for
-            // a first read. A later download cannot validate itself.
-            if !self.reassigned.contains_key(name)
-                && !self.served.contains_key(name)
-                && let Some(clip) = self
-                    .edits
-                    .get(name)
-                    .cloned()
-                    .or_else(|| buffer.cached(name).into_iter().next())
-            {
-                self.served
-                    .entry(name.clone())
-                    .or_default()
-                    .insert(Sha256::digest(&clip.bytes).into());
+            // HEAD and prefetch can cache a different encoding than the last
+            // GET. A job from an already displaced URL cannot vouch for itself
+            // when this or another URL moves again.
+            let displaced = self.reassigned.entry(name.clone()).or_default();
+            let completed = match self.edits.get(name) {
+                Some(edit) => vec![edit.clone()],
+                None => buffer.cached(name),
+            };
+            for clip in completed {
+                if !displaced.contains(&clip.url) {
+                    self.served
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(Sha256::digest(&clip.bytes).into());
+                }
             }
-            self.reassigned
-                .entry(name.clone())
-                .or_default()
-                .extend(moved);
+            displaced.extend(moved);
         }
         // Inherited history includes names about to enter the view. Drop
         // displaced claims even for those not yet listed or retired.

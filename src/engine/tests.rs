@@ -2313,6 +2313,15 @@ fn stale_mirror_cannot_reclaim_a_link_after_separate_signature_and_playlist_chan
 
 #[test]
 fn a_delivered_remux_stays_playable_when_its_url_is_reused() {
+    check_cached_remux(true);
+}
+
+#[test]
+fn a_cached_head_remux_stays_playable_when_its_url_is_reused() {
+    check_cached_remux(false);
+}
+
+fn check_cached_remux(deliver: bool) {
     let feed = Arc::new(RetryLinks(Mutex::new((0, "ABC"))));
     let engine = Engine::new(vec![broadcast(PRIMARY, &[REMUX_MIRROR])], feed.clone());
     let page = engine.playlist().unwrap();
@@ -2324,7 +2333,18 @@ fn a_delivered_remux_stays_playable_when_its_url_is_reused() {
     }
     assert!(engine.buffer.cached(old).is_empty());
     *feed.0.lock().unwrap() = (0, "XBC");
-    let remux = engine.segment(old).unwrap();
+    let cursor = engine.state.lock().unwrap().cursor();
+    let remux = engine.read_segment(old, deliver).unwrap();
+    if !deliver {
+        assert_eq!(engine.state.lock().unwrap().cursor(), cursor);
+        assert!(
+            engine
+                .buffer
+                .cached(old)
+                .iter()
+                .any(|clip| clip.bytes == remux)
+        );
+    }
     assert_ne!(remux[3], original[3]);
     assert_eq!(&remux[4..], &original[4..]);
     *feed.0.lock().unwrap() = (1, "BCR");
@@ -2546,6 +2566,22 @@ fn a_reassigned_first_read_needs_a_trusted_copy() {
             }
         }
     }
+}
+
+#[test]
+fn moving_a_url_again_cannot_validate_a_late_download() {
+    let feed = Arc::new(Rotating::default());
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+    let page = engine.playlist().unwrap();
+    let old = page.lines().last().unwrap();
+    let url = engine.state.lock().unwrap().view.as_ref().unwrap().links[old].clone();
+    feed.sequence.store(3, Ordering::Relaxed);
+    engine.playlist().unwrap();
+    let late = engine.buffer.fetch_clip(old, &url, SOCKET_TIMEOUT).unwrap();
+    assert_eq!(late.bytes.last(), Some(&3));
+    feed.sequence.store(4, Ordering::Relaxed);
+    engine.playlist().unwrap();
+    assert!(engine.segment(old).is_err());
 }
 
 #[test]
