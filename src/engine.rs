@@ -1597,15 +1597,18 @@ impl State {
         self.accepts_copy(name, clip, None, || Sha256::digest(&clip.bytes).into())
     }
 
-    // A new name for the same full clip inherits both sides of the check:
-    // which URLs moved and which copies are still safe at those URLs.
-    fn inherit_position(&mut self, prior: &str, name: &str) {
+    fn match_position(&mut self, prior: &str, name: &str) {
         let position = self
             .matched_clips
             .entry(prior.to_owned())
             .or_insert_with(|| prior.to_owned())
             .clone();
         self.matched_clips.insert(name.to_owned(), position);
+    }
+
+    // A new name for the same full clip inherits both sides of the check:
+    // which URLs moved and which copies are still safe at those URLs.
+    fn inherit_history(&mut self, prior: &str, name: &str) {
         if let Some(moved) = self.reassigned.get(prior).cloned() {
             self.reassigned
                 .entry(name.to_owned())
@@ -3455,6 +3458,7 @@ impl Engine {
                 // later reload. Retain its history, not its download choices.
                 // Zip the suffix from the end: a trim renames the first clip.
                 let mut stale = HashSet::new();
+                let mut aliases = Vec::new();
                 for (item, source) in local
                     .window
                     .segments
@@ -3477,7 +3481,8 @@ impl Engine {
                         continue;
                     }
                     if !s.edits.contains_key(prior) && !s.edits.contains_key(&item.name) {
-                        s.inherit_position(prior, &item.name);
+                        s.match_position(prior, &item.name);
+                        aliases.push((prior, &item.name));
                     }
                     let links: HashSet<_> =
                         s.known_links(prior, &old.links[prior]).cloned().collect();
@@ -3490,6 +3495,11 @@ impl Engine {
                 // local names, follow normal publication rules.
                 let current = local.links.iter().filter(|(name, _)| !stale.contains(name));
                 s.observe_links(&self.buffer, current, true);
+                // The incoming page itself can move an address. Only now
+                // do the old names have the final displacements and proofs.
+                for (prior, name) in aliases {
+                    s.inherit_history(prior, name);
+                }
                 let body = s.publish_observed(local);
                 let local = s.view.as_ref().unwrap();
                 s.retain_downloads(

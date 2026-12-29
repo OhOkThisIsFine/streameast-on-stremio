@@ -1983,10 +1983,10 @@ fn add_verified_feed(feed: &LinkMirror, engine: &Engine, url: &str, index: usize
     s.peers.push(peer);
 }
 
-fn verified_handoff(
+fn prepare_handoff(
     primary: &'static str,
     initial: &'static str,
-) -> (Arc<LinkMirror>, Arc<Engine>, String, String) {
+) -> (Arc<LinkMirror>, Arc<Engine>, String) {
     let feed = Arc::new(LinkMirror {
         primary,
         mirror: Mutex::new((10, initial)),
@@ -2001,9 +2001,17 @@ fn verified_handoff(
     add_verified_feed(&feed, &engine, SECONDARY, 0, &clip);
     assert!(engine.buffer.cached(last).is_empty());
     feed.offline.store(true, Ordering::Relaxed);
+    (feed, engine, page)
+}
+
+fn verified_handoff(
+    primary: &'static str,
+    initial: &'static str,
+) -> (Arc<LinkMirror>, Arc<Engine>, String, String) {
+    let (feed, engine, page) = prepare_handoff(primary, initial);
     let replacement = engine.playlist().unwrap();
     assert_eq!(engine.status()["activeSource"], 2);
-    assert!(!replacement.contains(last));
+    assert!(!replacement.contains(page.lines().last().unwrap()));
     (feed, engine, page, replacement)
 }
 
@@ -2241,6 +2249,39 @@ fn a_verified_handoff_reuses_a_download_from_two_feeds_back() {
     let name = next.lines().last().unwrap();
     assert_ne!(name, last);
     assert_eq!(engine.segment(name).unwrap().last(), Some(&0));
+}
+
+#[test]
+fn a_verified_handoff_records_moves_on_the_incoming_playlist() {
+    for cached in [false, true] {
+        let (feed, engine, original) = prepare_handoff("ABD", "ABED");
+        if cached {
+            let last = original.lines().last().unwrap();
+            assert_eq!(engine.read_segment(last, false).unwrap().last(), Some(&0));
+        }
+        // The switch renames position 12 and moves D to 13 in one step.
+        let replacement = engine.playlist().unwrap();
+        assert_eq!(engine.status()["activeSource"], 2);
+        let current = replacement.lines().find(|s| s.ends_with(".ts")).unwrap();
+        let clip = engine.segment(current).unwrap();
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), feed.clone()).unwrap();
+        add_verified_feed(&feed, &engine, THIRD_FEED, 1, &clip);
+        *feed.mirror.lock().unwrap() = (13, "");
+        let page = engine.playlist();
+        if cached {
+            let page = page.unwrap();
+            assert_eq!(engine.status()["activeSource"], 3);
+            let name = page.lines().last().unwrap();
+            assert_eq!(engine.segment(name).unwrap().last(), Some(&0));
+        } else {
+            assert_ne!(
+                engine.status()["activeSource"],
+                3,
+                "accepted D from 13 for 12"
+            );
+        }
+    }
 }
 
 fn switch_after_move(
