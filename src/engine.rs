@@ -244,6 +244,14 @@ struct ReadLifetime {
     expected: OnceLock<[u8; 32]>,
 }
 
+// Track the URLs the requests actually started with. A signature refresh
+// can replace a link in the playlist while its old download is still valid.
+#[derive(Default)]
+struct PendingReads {
+    lifetime: Arc<ReadLifetime>,
+    urls: HashSet<String>,
+}
+
 #[derive(Default)]
 #[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 struct State {
@@ -270,7 +278,7 @@ struct State {
     // GET and HEAD retries share the lifetime of their advertised clip, not
     // the lifetime of unrelated downloads. A restored worker has no readers.
     #[cfg_attr(feature = "desktop", serde(skip))]
-    expiry: HashMap<String, Arc<ReadLifetime>>,
+    pending_reads: HashMap<String, PendingReads>,
     // Still-valid copies for requests that outlive their advertised clip.
     // Remove a URL on reuse without invalidating independent mirrors.
     #[cfg_attr(feature = "desktop", serde(skip))]
@@ -765,8 +773,10 @@ impl State {
     }
 
     fn prune(&mut self, buffer: &Buffer) {
+        self.pending_reads
+            .retain(|_, pending| Arc::strong_count(&pending.lifetime) > 1);
         self.late_reads.retain(|(_, read)| read.strong_count() != 0);
-        self.retired.retain(|name, (url, end)| {
+        self.retired.retain(|name, (_, end)| {
             if Instant::now() < *end {
                 return true;
             }
@@ -774,18 +784,17 @@ impl State {
             // broadcast at this URL needs a fresh job. Readers keep their Arc.
             let served = self.served.remove(name);
             let reassigned = self.reassigned.remove(name);
-            if let Some(lifetime) = self.expiry.remove(name) {
-                // A read can finish after its URL is reused, even when the
-                // reassignment itself is first observed after this expiry.
+            if let Some(PendingReads { lifetime, urls }) = self.pending_reads.remove(name) {
                 if let Some(digest) = served {
                     let _ = lifetime.expected.set(digest);
-                } else if Arc::strong_count(&lifetime) > 1 {
-                    let copies = std::iter::once(&*url)
-                        .chain(self.fallback_links.get(name).into_iter().flatten())
-                        .filter(|u| !reassigned.as_ref().is_some_and(|set| set.contains(*u)));
-                    self.late_reads
-                        .extend(copies.map(|u| (u.clone(), Arc::downgrade(&lifetime))));
                 }
+                // Reuse may also be observed after expiry. Keep watching the
+                // unaffected copies even when we have a previous delivery.
+                self.late_reads.extend(
+                    urls.into_iter()
+                        .filter(|url| !reassigned.as_ref().is_some_and(|set| set.contains(url)))
+                        .map(|url| (url, Arc::downgrade(&lifetime))),
+                );
                 lifetime.expired.store(true, Ordering::Relaxed);
             }
             buffer.evict(name);
@@ -1337,8 +1346,14 @@ impl State {
             .filter(|(name, _)| !view.links.contains_key(*name));
         let retired = self.retired.iter().map(|(name, (url, _))| (name, url));
         for (name, url) in retired.chain(displaced) {
-            let copies =
-                std::iter::once(url).chain(self.fallback_links.get(name).into_iter().flatten());
+            let copies = std::iter::once(url)
+                .chain(self.fallback_links.get(name).into_iter().flatten())
+                .chain(
+                    self.pending_reads
+                        .get(name)
+                        .into_iter()
+                        .flat_map(|p| &p.urls),
+                );
             for link in copies.filter(|link| current.contains(link)) {
                 // Only footage already available before reuse can vouch for
                 // a first read. A later download cannot validate itself.
@@ -1401,11 +1416,17 @@ impl State {
         body
     }
 
-    fn begin_read(&mut self, name: &str, deliver: bool) -> Arc<ReadLifetime> {
+    fn begin_read(&mut self, plan: &Plan, deliver: bool) -> Arc<ReadLifetime> {
         if deliver {
-            *self.readers.entry(name.to_owned()).or_default() += 1;
+            *self.readers.entry(plan.name.clone()).or_default() += 1;
         }
-        self.expiry.entry(name.into()).or_default().clone()
+        let pending = self.pending_reads.entry(plan.name.clone()).or_default();
+        pending.urls.insert(plan.url.clone());
+        if let Some((url, _)) = &plan.backup {
+            pending.urls.insert(url.clone());
+        }
+        pending.urls.extend(plan.earlier.iter().cloned());
+        pending.lifetime.clone()
     }
 
     // A slide can assign the clock after a GET starts. Release it only after
@@ -2268,7 +2289,14 @@ impl Engine {
                     s.local_view(loaded.view.clone())
                 };
                 if let Ok(candidate) = &next {
-                    s.observe_reuse(&self.buffer, Some(candidate));
+                    // Startup can hide a successor from the player, not from
+                    // the origin. Use the stabilized links before trimming.
+                    let complete = if !regressed && candidate.held_back > 0.0 {
+                        &loaded.view
+                    } else {
+                        candidate
+                    };
+                    s.observe_reuse(&self.buffer, Some(complete));
                     if !regressed {
                         // A rejected end marker must not block the corrected live page.
                         s.peers[i].commit(loaded);
@@ -2438,21 +2466,18 @@ impl Engine {
         let digest: [u8; 32] = Sha256::digest(&clip.bytes).into();
         let mut s = self.state.lock().unwrap();
         let expired = lifetime.expired.load(Ordering::Relaxed);
+        // An aligned mirror may encode or packetize the same video differently.
+        // Only a URL that lost its binding needs proof from the original bytes.
         let valid = if expired {
-            match lifetime.expected.get() {
-                Some(prior) => *prior == digest,
-                None => s
-                    .late_reads
-                    .iter()
-                    .any(|(url, read)| *url == clip.url && std::ptr::eq(read.as_ptr(), lifetime)),
-            }
-        } else if let Some(reused) = s.reassigned.get(name) {
-            match s.served.get(name) {
-                Some(prior) => *prior == digest,
-                None => !reused.contains(&clip.url),
-            }
+            s.late_reads
+                .iter()
+                .any(|(url, read)| *url == clip.url && std::ptr::eq(read.as_ptr(), lifetime))
+                || lifetime.expected.get() == Some(&digest)
         } else {
-            true
+            !s.reassigned
+                .get(name)
+                .is_some_and(|set| set.contains(&clip.url))
+                || s.served.get(name) == Some(&digest)
         };
         if !valid {
             bail!("retired clip URL was reassigned")
@@ -2477,7 +2502,7 @@ impl Engine {
                 if let Some((url, _)) = s.retired.get(name) {
                     let plan = s.link_plan(name, url, None, SOCKET_TIMEOUT / 2, SOCKET_TIMEOUT);
                     let cached = self.buffer.cached(name);
-                    let lifetime = s.begin_read(name, deliver);
+                    let lifetime = s.begin_read(&plan, deliver);
                     drop(s);
                     let validate = |clip| self.check_response(name, &lifetime, deliver, clip);
                     let result = match edited {
@@ -2512,7 +2537,7 @@ impl Engine {
             if s.peers.len() == 1 || s.peers[i].ended() || !live || s.last.is_empty() {
                 plan.timeout = SOCKET_TIMEOUT;
             }
-            let lifetime = s.begin_read(name, deliver);
+            let lifetime = s.begin_read(&plan, deliver);
             (i, original, item, plan, edited, lifetime)
         };
         let validate = |clip| self.check_response(name, &lifetime, deliver, clip);

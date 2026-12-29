@@ -1670,6 +1670,7 @@ fn repeated_uris_keep_distinct_clocks_and_retries_across_a_slide() {
 #[derive(Default)]
 struct Rotating {
     sequence: AtomicU64,
+    renewed: AtomicBool,
     not_ready: AtomicBool,
     before_a: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -1692,6 +1693,12 @@ impl Loader for Rotating {
         if url.ends_with("/original.ts") {
             return Ok(packet(0));
         }
+        if url.ends_with("/remux.ts") {
+            let mut data = packet(0);
+            // Different transport continuity counter, identical video payload.
+            data[3] += 1;
+            return Ok(data);
+        }
         if url.ends_with(".ts") {
             let mut data = packet(0);
             *data.last_mut().unwrap() = seq as u8;
@@ -1701,14 +1708,97 @@ impl Loader for Rotating {
             0 => "abc",
             1 => "bca",
             6 => "efa",
+            7 => "abcde",
+            8 => "bcdea",
             _ => "cde",
         };
-        let mut page = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{seq}\n");
+        let target = if files.len() == 5 { 5 } else { 4 };
+        let mut page =
+            format!("#EXTM3U\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:{seq}\n");
         for file in files.chars() {
-            page += &format!("#EXTINF:4,\n{file}.ts\n");
+            let sig = if file == 'a' && self.renewed.load(Ordering::Relaxed) {
+                "?sig=new"
+            } else {
+                ""
+            };
+            page += &format!("#EXTINF:4,\n{file}.ts{sig}\n");
         }
         Ok(page.into_bytes())
     }
+}
+
+#[test]
+fn startup_reserve_cannot_hide_a_recycled_url_from_a_late_first_get() {
+    let feed = Arc::new(Rotating::default());
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+    feed.sequence.store(7, Ordering::Relaxed);
+    let page = engine.playlist().unwrap();
+    let old = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+    feed.sequence.store(8, Ordering::Relaxed);
+    let next = engine.playlist().unwrap();
+    assert_eq!(next.lines().filter(|s| s.ends_with(".ts")).count(), 4);
+    assert!(!next.lines().any(|s| s == old));
+    assert!(engine.segment(old).is_err(), "served the hidden live edge");
+}
+
+#[test]
+fn a_recycled_primary_does_not_require_a_byte_identical_mirror() {
+    for expired in [false, true] {
+        let feed = Arc::new(Rotating::default());
+        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+        let page = engine.playlist().unwrap();
+        let old = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+        let original = engine.segment(old).unwrap();
+        engine.buffer.retain(&[]);
+        remember_link(
+            &mut engine.state.lock().unwrap().fallback_links,
+            old,
+            PRIMARY.replace("list.m3u8", "remux.ts"),
+        );
+        let paused = engine.clone();
+        let name = old.to_owned();
+        let rotating = feed.clone();
+        *feed.before_a.lock().unwrap() = Some(Box::new(move || {
+            rotating.sequence.store(1, Ordering::Relaxed);
+            paused.playlist().unwrap();
+            if expired {
+                let mut s = paused.state.lock().unwrap();
+                s.retired.get_mut(&name).unwrap().1 = Instant::now();
+                s.prune(&paused.buffer);
+            }
+        }));
+        let retry = engine.segment(old).unwrap();
+        assert_ne!(retry[3], original[3]);
+        assert_eq!(&retry[4..], &original[4..]);
+    }
+}
+
+#[test]
+fn a_signed_url_refresh_does_not_reject_an_expiring_first_read() {
+    let feed = Arc::new(Rotating::default());
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+    let page = engine.playlist().unwrap();
+    let old = page
+        .lines()
+        .find(|s| s.ends_with(".ts"))
+        .unwrap()
+        .to_owned();
+    engine.buffer.retain(&[]);
+    let paused = engine.clone();
+    let name = old.to_owned();
+    let rotating = feed.clone();
+    *feed.before_a.lock().unwrap() = Some(Box::new(move || {
+        rotating.renewed.store(true, Ordering::Relaxed);
+        assert_eq!(paused.playlist().unwrap(), page);
+        rotating.sequence.store(3, Ordering::Relaxed);
+        paused.playlist().unwrap();
+        let mut s = paused.state.lock().unwrap();
+        let (url, expires) = s.retired.get_mut(&name).unwrap();
+        assert!(url.ends_with("a.ts?sig=new"));
+        *expires = Instant::now();
+        s.prune(&paused.buffer);
+    }));
+    assert!(engine.segment(&old).is_ok());
 }
 
 #[test]
@@ -1963,13 +2053,16 @@ fn delayed_retry_cannot_change_bytes_if_pruning_precedes_reassignment() {
     let name = old.to_owned();
     let rotating = feed.clone();
     *feed.before_a.lock().unwrap() = Some(Box::new(move || {
+        // Slide the clip off the page first. Only a subsequent reload
+        // after expiry reassigns a.ts to a different playback position.
+        rotating.sequence.store(3, Ordering::Relaxed);
+        paused.playlist().unwrap();
         let mut s = paused.state.lock().unwrap();
-        s.retired.insert(
-            name.clone(),
-            (PRIMARY.replace("list.m3u8", "a.ts"), Instant::now()),
-        );
+        s.retired.get_mut(&name).unwrap().1 = Instant::now();
         s.prune(&paused.buffer);
-        rotating.sequence.store(1, Ordering::Relaxed);
+        drop(s);
+        rotating.sequence.store(6, Ordering::Relaxed);
+        paused.playlist().unwrap();
     }));
     assert!(engine.segment(old).is_err());
 }
