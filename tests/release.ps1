@@ -46,6 +46,9 @@ try {
         [IO.File]::WriteAllText($worker, 'fixture')
         [IO.File]::WriteAllText($tracked, "$env:CARGO_HOME\project")
         Assert-Rejected { & $check } 'Local path detected'
+        $env:CARGO_HOME = 'D:\Private Builds\cargo\'
+        [IO.File]::WriteAllText($tracked, [uri]::EscapeDataString("${env:CARGO_HOME}registry"))
+        Assert-Rejected { & $check } 'Local path detected'
         [IO.File]::WriteAllText($tracked, 'fixture')
     } finally { $env:CARGO_HOME = $before }
     foreach ($file in $worker, $launcher, $tracked) {

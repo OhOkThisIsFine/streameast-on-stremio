@@ -108,5 +108,14 @@ fn staged_update_preserves_older_ports_rejects_bad_builds_and_rolls_back() -> io
     for port in [old, new] {
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
     }
+    // Setup can commit current.txt but fail to update a locked previous.txt.
+    fs::remove_file(site.root.join("previous.txt"))?;
+    site.select(&wrong)?;
+    let server = Supervisor::bind(site.root.clone(), 0).unwrap();
+    let manifest = client
+        .get(format!("http://127.0.0.1:{}/manifest.json", server.port()))
+        .send()
+        .unwrap();
+    assert!(manifest.status().is_success());
     Ok(())
 }

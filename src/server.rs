@@ -238,7 +238,6 @@ fn poster(event: &Event, now: i64) -> String {
 
 struct Channel {
     key: String,
-    generation: u64,
     // Only HTTP consumers hold a Channel. Discovery must not keep an otherwise
     // unused channel alive after publishing its result.
     lookup: Arc<Lookup>,
@@ -252,6 +251,7 @@ struct Lookup {
 
 #[derive(Default)]
 struct Discovery {
+    generation: u64,
     pending: Option<String>,
     engine: Option<Arc<Playback>>,
     requested: bool,
@@ -321,23 +321,19 @@ impl Channel {
         {
             return;
         }
-        self.generation = generation;
-        *state = Discovery {
-            pending: Some(id.to_owned()),
-            ..Discovery::default()
-        };
+        *state = Discovery::pending(id, generation);
     }
 
     fn reusable(self: &Arc<Self>, generation: u64, retry_empty: bool, lazy: bool) -> bool {
         let s = self.lookup.state.lock().unwrap();
         if s.pending.is_some() {
             // Reopening a desktop card starts discovery even after a worker expired.
-            return (lazy && self.generation == generation) || Arc::strong_count(self) > 1;
+            return (lazy && s.generation == generation) || Arc::strong_count(self) > 1;
         }
         if !s.complete {
             return true;
         }
-        let current = self.generation == generation;
+        let current = s.generation == generation;
         // Repeated stream requests must not re-advertise a known empty result.
         // Reopening the card or refreshing the schedule can try again.
         if s.engine.is_none() {
@@ -346,6 +342,16 @@ impl Channel {
         let prepared = current && !s.requested;
         drop(s);
         prepared || self.in_use()
+    }
+}
+
+impl Discovery {
+    fn pending(id: &str, generation: u64) -> Self {
+        Self {
+            generation,
+            pending: Some(id.to_owned()),
+            ..Self::default()
+        }
     }
 }
 
@@ -368,8 +374,8 @@ impl Lookup {
         Ok(())
     }
 
-    fn playlist(self: &Arc<Self>, app: &Arc<App>) -> Result<String> {
-        let (engine, early) = {
+    fn playlist(self: &Arc<Self>, app: &Arc<App>, id: &str) -> Result<String> {
+        let (engine, early) = loop {
             let mut s = self.state.lock().unwrap();
             self.start(app, &mut s)?;
             s.requested = true;
@@ -379,10 +385,19 @@ impl Lookup {
                 .changed
                 .wait_while(s, |s| s.engine.is_none() && !s.complete)
                 .unwrap();
-            (
-                s.engine.clone().context("No supported source")?,
-                !s.complete,
-            )
+            if let Some(engine) = s.engine.clone() {
+                break (engine, !s.complete);
+            }
+            // A saved URL may already be waiting when refresh overtakes
+            // discovery. Keep successful late results; retry empty ones only
+            // once per schedule. Always take the catalog lock first.
+            drop(s);
+            let catalog = app.catalog.lock().unwrap();
+            let mut s = self.state.lock().unwrap();
+            if s.complete && s.engine.is_none() {
+                anyhow::ensure!(s.generation != catalog.generation, "No supported source");
+                *s = Discovery::pending(id, catalog.generation);
+            }
         };
         let result = engine.playlist();
         if early && result.is_err() {
@@ -403,6 +418,7 @@ impl Lookup {
         // Snapshot the event and mirrors together, then release the lock before I/O.
         let source = {
             let catalog = app.catalog.lock().unwrap();
+            self.state.lock().unwrap().generation = catalog.generation;
             catalog
                 .event(id)
                 .filter(|game| !game.premium)
@@ -605,16 +621,12 @@ impl App {
         let lookup = Arc::new(Lookup::default());
         {
             let mut s = lookup.state.lock().unwrap();
-            s.pending = Some(id.clone());
+            *s = Discovery::pending(&id, catalog.generation);
             if !self.lazy_live_sources || !game.live {
                 lookup.start(self, &mut s)?;
             }
         }
-        let channel = Arc::new(Channel {
-            key,
-            generation: catalog.generation,
-            lookup,
-        });
+        let channel = Arc::new(Channel { key, lookup });
         catalog.channels.insert(id, channel.clone());
         Ok(channel)
     }
@@ -648,21 +660,16 @@ impl App {
             )));
         }
         if let Some(m) = LIVE.captures(path) {
-            let current = self
-                .catalog
-                .lock()
-                .unwrap()
-                .channels
-                .values()
-                .find(|c| c.key == m[1])
-                .cloned();
-            let Some(channel) = current else {
+            let catalog = self.catalog.lock().unwrap();
+            let Some((id, channel)) = catalog.channels.iter().find(|(_, c)| c.key == m[1]) else {
                 return Ok(None);
             };
+            let (id, channel) = (id.clone(), channel.clone());
+            drop(catalog);
             let reply = match &m[2] {
                 "index.m3u8" => body(
                     "application/vnd.apple.mpegurl",
-                    channel.lookup.playlist(self)?,
+                    channel.lookup.playlist(self, &id)?,
                 ),
                 name => {
                     let engine = channel.engine().context("Missing source")?;

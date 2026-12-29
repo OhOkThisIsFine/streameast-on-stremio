@@ -13,7 +13,11 @@ $prefixes = foreach ($path in $root, $HOME, $env:USERPROFILE, $env:CARGO_HOME, $
     if (!$path) { continue }
     $full = [IO.Path]::GetFullPath($path)
     if ($full -eq [IO.Path]::GetPathRoot($full)) { continue }
+    $full = $full.TrimEnd([char[]]'\/')
     ConvertTo-SearchText $full
+    # Escaped drive letters, separators and spaces occur in file URLs and build metadata.
+    ConvertTo-SearchText ([uri]::EscapeDataString($full))
+    ConvertTo-SearchText ([uri]::new($full).AbsolutePath.TrimStart('/'))
 }
 $prefixes = $prefixes | Sort-Object -Unique
 

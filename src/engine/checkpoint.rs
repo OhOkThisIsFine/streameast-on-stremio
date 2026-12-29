@@ -140,7 +140,7 @@ impl Engine {
             .completed()
             .into_iter()
             .map(|((name, url), clip)| {
-                let key = if !state.reassigned.contains(&name)
+                let key = if !state.reassigned.contains_key(&name)
                     && state.cache_owner(&url) == Some(&name)
                 {
                     url
@@ -250,15 +250,22 @@ impl Engine {
             state.retired.insert(name, (url, end));
         }
         for (key, clip) in snapshot.cache {
-            let Some((name, url)) = key
-                .split_once('\n')
-                .or_else(|| state.cache_owner(&key).map(|name| (name, key.as_str())))
-            else {
-                // An ambiguous legacy download must not supply a later occurrence.
+            let (name, url) = if let Some(pair) = key.split_once('\n') {
+                pair
+            } else if let Some(name) = state.cache_owner(&key) {
+                (name, key.as_str())
+            } else {
+                // Unreferenced prefetches can be dropped. Leave ambiguous
+                // playback with its original worker instead of guessing.
+                ensure!(
+                    state.cache_owners(&key).next().is_none(),
+                    "ambiguous cached segment"
+                );
                 continue;
             };
             buffer.seed((name.into(), url.into()), blobs.clip(clip)?);
         }
+        state.observe_reuse(&buffer);
         state.legacy_standby_links.clear();
         // An in-flight comparison belongs to the old process. Reserve its
         // maximum transfer exactly once since we cannot see its final byte count.

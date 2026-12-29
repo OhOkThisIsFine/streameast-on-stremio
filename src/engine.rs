@@ -241,7 +241,7 @@ struct Counters {
 #[derive(Default)]
 struct ReadLifetime {
     expired: AtomicBool,
-    expected: OnceLock<[u8; 32]>,
+    expected: OnceLock<Option<[u8; 32]>>,
 }
 
 #[derive(Default)]
@@ -256,10 +256,10 @@ struct State {
     counters: Counters,
     #[cfg_attr(feature = "desktop", serde(skip))]
     retired: HashMap<String, (String, Instant)>,
-    // Once an upstream URL is reassigned, only the original cached bytes
-    // can satisfy a late retry, even after the new owner slides away.
+    // Keep track of exactly which copies were reassigned. An unaffected
+    // mirror can still supply an uncached first read of a retired link.
     #[cfg_attr(feature = "desktop", serde(default))]
-    reassigned: HashSet<String>,
+    reassigned: HashMap<String, HashSet<String>>,
     // The player can request the original again after its download has
     // left the short media cache. Compare the raw bytes before retiming.
     #[cfg_attr(feature = "desktop", serde(default))]
@@ -447,7 +447,12 @@ struct Plan {
     timeout: Duration,
 }
 impl Plan {
-    fn fetch(&self, buffer: &Buffer, expired: Option<&AtomicBool>) -> Result<Clip> {
+    fn fetch(
+        &self,
+        buffer: &Buffer,
+        expired: Option<&AtomicBool>,
+        validate: impl Fn(Clip) -> Result<Clip>,
+    ) -> Result<Clip> {
         let started = Instant::now();
         let mut result = buffer.fetch_for(
             &self.name,
@@ -455,6 +460,7 @@ impl Plan {
             &self.url,
             self.backup.as_ref().map(|(url, t)| (url.as_str(), *t)),
             self.timeout,
+            &validate,
         );
         // Older copies cost no traffic unless both preferred reads failed.
         // All attempts share the original playback deadline.
@@ -463,7 +469,7 @@ impl Plan {
             if result.is_ok() || left.is_zero() {
                 break;
             }
-            result = buffer.fetch_for(&self.name, expired, other, None, left);
+            result = buffer.fetch_for(&self.name, expired, other, None, left, &validate);
         }
         result
     }
@@ -745,7 +751,7 @@ impl State {
     // Once a URL is reused, refetching it cannot recover the older bytes.
     fn retain_downloads(&self, buffer: &Buffer, keep: &[&str]) {
         buffer.retain_if(|name, url| {
-            if self.reassigned.contains(name) || keep.contains(&url) {
+            if self.reassigned.contains_key(name) || keep.contains(&url) {
                 return true;
             }
             let mut names = self.cache_owners(url);
@@ -764,8 +770,10 @@ impl State {
             let served = self.served.remove(name);
             let reassigned = self.reassigned.remove(name);
             if let Some(lifetime) = self.expiry.remove(name) {
-                if reassigned && let Some(digest) = served {
-                    let _ = lifetime.expected.set(digest);
+                // A read can finish after its URL is reused, even when the
+                // reassignment itself is first observed after this expiry.
+                if served.is_some() || reassigned.is_some() {
+                    let _ = lifetime.expected.set(served);
                 }
                 lifetime.expired.store(true, Ordering::Relaxed);
             }
@@ -1293,7 +1301,38 @@ impl State {
         }
     }
 
-    fn publish(&mut self, view: View) -> String {
+    fn observe_reuse(&mut self, buffer: &Buffer) {
+        let Some(view) = &self.view else { return };
+        if self.retired.is_empty() {
+            return;
+        }
+        let current: HashSet<_> = view.links.values().collect();
+        for (name, (url, _)) in &self.retired {
+            let copies =
+                std::iter::once(url).chain(self.fallback_links.get(name).into_iter().flatten());
+            for link in copies.clone().filter(|link| current.contains(link)) {
+                // Only footage already available before reuse can vouch for
+                // a first read. A later download cannot validate itself.
+                if !self.reassigned.contains_key(name)
+                    && !self.served.contains_key(name)
+                    && let Some(clip) = self
+                        .edits
+                        .get(name)
+                        .cloned()
+                        .or_else(|| copies.clone().find_map(|u| buffer.cached(name, u)))
+                {
+                    self.served
+                        .insert(name.clone(), Sha256::digest(&clip.bytes).into());
+                }
+                self.reassigned
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(link.clone());
+            }
+        }
+    }
+
+    fn publish(&mut self, view: View, buffer: &Buffer) -> String {
         let now = Instant::now();
         if let Some(old) = self.view.take() {
             self.preserve_timing(&old, &view);
@@ -1321,19 +1360,12 @@ impl State {
             let available = self.availability.entry(item.name.clone()).or_default();
             *available = (*available).max(span);
         }
-        if !self.retired.is_empty() {
-            let current: HashSet<_> = view.links.values().collect();
-            for (name, (url, _)) in &self.retired {
-                if current.contains(url) {
-                    self.reassigned.insert(name.clone());
-                }
-            }
-        }
         self.relinked
             .retain(|s| *s == self.last || view.links.contains_key(s));
         self.used.retain(|s| view.links.contains_key(s));
         let body = view.player_body();
         self.view = Some(view);
+        self.observe_reuse(buffer);
         body
     }
 
@@ -1926,7 +1958,7 @@ impl Engine {
         let mut s = self.state.lock().unwrap();
         s.peers[i].transfer = clip.elapsed;
         s.active = Some(i);
-        Ok(s.publish(view))
+        Ok(s.publish(view, &self.buffer))
     }
 
     fn mirror_playlist(&self, i: usize, ending: Option<&View>) -> Option<View> {
@@ -2128,6 +2160,7 @@ impl Engine {
                 ..
             } = &mut *s;
             view.as_mut()?.refresh_links(&replacement, fallback_links);
+            s.observe_reuse(&self.buffer);
         }
         s.splice = splice;
         s.peers[i].switch_to(backup, url, loaded);
@@ -2224,7 +2257,7 @@ impl Engine {
             Ok(view) if previous.window.live && !view.window.live => {
                 let cursor = self.state.lock().unwrap().cursor();
                 if let Some(mirror) = self.mirror_playlist(i, Some(&view)) {
-                    return Ok(self.state.lock().unwrap().publish(mirror));
+                    return Ok(self.state.lock().unwrap().publish(mirror, &self.buffer));
                 } else if self.state.lock().unwrap().cursor() != cursor {
                     // A GET moved the cursor during validation. Keep the player
                     // polling until we can check the new successor.
@@ -2295,7 +2328,7 @@ impl Engine {
             }
         }
         if let Some((item, plan)) = plan
-            && plan.fetch(&self.buffer, None).is_err()
+            && plan.fetch(&self.buffer, None, Ok).is_err()
         {
             // A segment can be advertised before its media is available. Recheck
             // the remaining buffer after the failed read, including a retry budget.
@@ -2334,7 +2367,7 @@ impl Engine {
         // still advertised, including failures reported during this reload.
         s.retain_failures(|name| next.links.contains_key(name));
         // Retention must see both owners when this very reload reuses a URL.
-        let body = s.publish(next);
+        let body = s.publish(next, &self.buffer);
         let next = s.view.as_ref().unwrap();
         if let Some(item) = next.window.following(&s.last) {
             let plan = s.plan(item, &next.links[&item.name], next.window.target);
@@ -2367,19 +2400,24 @@ impl Engine {
         let digest: [u8; 32] = Sha256::digest(&clip.bytes).into();
         let mut s = self.state.lock().unwrap();
         let expired = lifetime.expired.load(Ordering::Relaxed);
-        let expected = if expired {
-            lifetime.expected.get()
+        let valid = if expired {
+            lifetime
+                .expected
+                .get()
+                .is_none_or(|prior| *prior == Some(digest))
+        } else if let Some(reused) = s.reassigned.get(name) {
+            match s.served.get(name) {
+                Some(prior) => *prior == digest,
+                None => !reused.contains(&clip.url),
+            }
         } else {
-            if deliver {
-                s.served.entry(name.into()).or_insert(digest);
-            }
-            s.served.get(name).filter(|_| s.reassigned.contains(name))
+            true
         };
-        if expected.is_some_and(|first| *first != digest) {
-            if !expired {
-                self.buffer.evict(name);
-            }
+        if !valid {
             bail!("retired clip URL was reassigned")
+        }
+        if deliver && !expired {
+            s.served.entry(name.into()).or_insert(digest);
         }
         Ok(clip)
     }
@@ -2395,9 +2433,11 @@ impl Engine {
                     let plan = s.link_plan(name, url, None, SOCKET_TIMEOUT / 2, SOCKET_TIMEOUT);
                     let lifetime = s.begin_read(name, deliver);
                     drop(s);
-                    let result = edited
-                        .map_or_else(|| plan.fetch(&self.buffer, Some(&lifetime.expired)), Ok)
-                        .and_then(|clip| self.check_response(name, &lifetime, deliver, clip));
+                    let validate = |clip| self.check_response(name, &lifetime, deliver, clip);
+                    let result = match edited {
+                        Some(clip) => validate(clip),
+                        None => plan.fetch(&self.buffer, Some(&lifetime.expired), validate),
+                    };
                     if !deliver {
                         return Ok(result?.bytes);
                     }
@@ -2424,7 +2464,7 @@ impl Engine {
             (i, original, item, plan, edited, lifetime)
         };
         let result = edited
-            .map_or_else(|| plan.fetch(&self.buffer, Some(&lifetime.expired)), Ok)
+            .map_or_else(|| plan.fetch(&self.buffer, Some(&lifetime.expired), Ok), Ok)
             .or_else(|err| {
                 self.recover_segment(i, &item, &original, plan.timeout, deliver)
                     .ok_or(err)
@@ -2869,7 +2909,7 @@ impl Engine {
                 if ending && last.as_ref() != Some(old.edge()) {
                     if start.and_then(|segment| segment.sequence) > floor {
                         let pending = old.without_end()?;
-                        return Ok(self.state.lock().unwrap().publish(pending));
+                        return Ok(self.state.lock().unwrap().publish(pending, &self.buffer));
                     }
                     continue;
                 }
@@ -3024,7 +3064,7 @@ impl Engine {
                 } else {
                     s.counters.emergency += 1;
                 }
-                let body = s.publish(local);
+                let body = s.publish(local, &self.buffer);
                 let local = s.view.as_ref().unwrap();
                 s.retain_downloads(
                     &self.buffer,

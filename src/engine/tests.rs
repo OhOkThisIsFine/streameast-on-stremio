@@ -1682,6 +1682,12 @@ impl Loader for Rotating {
             }
         }
         let seq = self.sequence.load(Ordering::Relaxed);
+        if url.ends_with("/missing.ts") {
+            bail!("missing")
+        }
+        if url.ends_with("/original.ts") {
+            return Ok(packet(0));
+        }
         if url.ends_with(".ts") {
             let mut data = packet(0);
             *data.last_mut().unwrap() = seq as u8;
@@ -1701,6 +1707,102 @@ impl Loader for Rotating {
 }
 
 #[test]
+fn a_reassigned_first_read_needs_a_trusted_copy() {
+    for cached in [false, true] {
+        let feed = Arc::new(Rotating::default());
+        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+        let page = engine.playlist().unwrap();
+        let old = page.lines().last().unwrap();
+        if cached {
+            assert_eq!(engine.read_segment(old, false).unwrap().last(), Some(&0));
+        }
+        feed.sequence.store(3, Ordering::Relaxed);
+        engine.playlist().unwrap();
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), feed.clone()).unwrap();
+        for deliver in [false, true] {
+            let attempt = engine.read_segment(old, deliver);
+            if cached {
+                assert_eq!(attempt.unwrap().last(), Some(&0));
+            } else {
+                assert!(attempt.is_err(), "served unverified footage");
+            }
+        }
+    }
+}
+
+#[test]
+fn reassigned_mirrors_cannot_replace_earlier_footage_or_hide_good_copies() {
+    for fallback_reused in [false, true] {
+        let feed = Arc::new(Rotating::default());
+        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+        let page = engine.playlist().unwrap();
+        let old = page.lines().last().unwrap();
+        engine.segment(old).unwrap();
+        engine.buffer.retain(&[]);
+        // Mirror discovery has left two copies of the same position.
+        let other = PRIMARY.replace(
+            "list.m3u8",
+            if fallback_reused {
+                "missing.ts"
+            } else {
+                "original.ts"
+            },
+        );
+        {
+            let mut s = engine.state.lock().unwrap();
+            let primary = s.view.as_mut().unwrap().links.get_mut(old).unwrap();
+            let fallback = if fallback_reused {
+                std::mem::replace(primary, other)
+            } else {
+                other
+            };
+            remember_link(&mut s.fallback_links, old, fallback);
+        }
+        feed.sequence.store(3, Ordering::Relaxed);
+        engine.playlist().unwrap();
+        for deliver in [false, true] {
+            let attempt = engine.read_segment(old, deliver);
+            if fallback_reused {
+                assert!(attempt.is_err(), "used reassigned fallback");
+            } else {
+                assert_eq!(attempt.unwrap().last(), Some(&0));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn ambiguous_legacy_download_blocks_transfer() {
+    let feed = Arc::new(Rotating::default());
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+    let page = engine.playlist().unwrap();
+    engine.segment(page.lines().last().unwrap()).unwrap();
+    feed.sequence.store(3, Ordering::Relaxed);
+    engine.playlist().unwrap();
+    let data = engine.checkpoint().unwrap();
+    let line = data.iter().position(|b| *b == b'\n').unwrap();
+    let mut header: Value = serde_json::from_slice(&data[..line]).unwrap();
+    let url = PRIMARY.replace("list.m3u8", "c.ts");
+    let clip = header["cache"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|c| c["url"] == url)
+        .unwrap()
+        .clone();
+    header["schema"] = json!(2);
+    header["cache"] = json!({url: clip});
+    for key in ["reassigned", "served"] {
+        header["state"].as_object_mut().unwrap().remove(key);
+    }
+    let mut legacy = serde_json::to_vec(&header).unwrap();
+    legacy.extend_from_slice(&data[line..]);
+    assert!(Engine::restore(&legacy, feed).is_err());
+}
+
+#[test]
 fn checking_a_length_does_not_choose_the_bytes_for_a_later_retry() {
     let feed = Arc::new(Rotating::default());
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
@@ -1715,6 +1817,29 @@ fn checking_a_length_does_not_choose_the_bytes_for_a_later_retry() {
     feed.sequence.store(3, Ordering::Relaxed);
     engine.playlist().unwrap();
     assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
+}
+
+#[test]
+fn delayed_retry_cannot_change_bytes_if_pruning_precedes_reassignment() {
+    let feed = Arc::new(Rotating::default());
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+    let page = engine.playlist().unwrap();
+    let old = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+    engine.segment(old).unwrap();
+    engine.buffer.retain(&[]);
+    let paused = engine.clone();
+    let name = old.to_owned();
+    let rotating = feed.clone();
+    *feed.before_a.lock().unwrap() = Some(Box::new(move || {
+        let mut s = paused.state.lock().unwrap();
+        s.retired.insert(
+            name.clone(),
+            (PRIMARY.replace("list.m3u8", "a.ts"), Instant::now()),
+        );
+        s.prune(&paused.buffer);
+        rotating.sequence.store(1, Ordering::Relaxed);
+    }));
+    assert!(engine.segment(old).is_err());
 }
 
 #[test]

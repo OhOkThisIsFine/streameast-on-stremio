@@ -183,6 +183,11 @@ impl Buffer {
             jobs.insert((to.into(), url.into()), job);
         }
     }
+    pub(crate) fn cached(&self, name: &str, url: &str) -> Option<Clip> {
+        let jobs = self.cache.lock().unwrap();
+        let job = jobs.get(&(name.into(), url.into()))?;
+        job.slot.lock().unwrap().result.clone().flatten()
+    }
     pub(crate) fn evict(&self, name: &str) {
         self.cache
             .lock()
@@ -274,10 +279,10 @@ impl Buffer {
         backup: Option<(&str, Duration)>,
         timeout: Duration,
     ) -> Result<Clip> {
-        self.fetch_for("", None, url, backup, timeout)
+        self.fetch_for("", None, url, backup, timeout, Ok)
     }
     pub(crate) fn fetch_clip(&self, name: &str, url: &str, timeout: Duration) -> Result<Clip> {
-        self.fetch_for(name, None, url, None, timeout)
+        self.fetch_for(name, None, url, None, timeout, Ok)
     }
     pub(crate) fn fetch_for(
         &self,
@@ -286,6 +291,7 @@ impl Buffer {
         url: &str,
         backup: Option<(&str, Duration)>,
         timeout: Duration,
+        validate: impl Fn(Clip) -> Result<Clip>,
     ) -> Result<Clip> {
         let start = Instant::now();
         let remaining = || timeout.saturating_sub(start.elapsed());
@@ -298,7 +304,12 @@ impl Buffer {
             .map_or(timeout, |(_, delay)| delay.min(timeout))
             .saturating_sub(start.elapsed());
         let response = rx.recv_timeout(wait);
-        if let Ok((_, Some(clip))) = response {
+        // A successful download from a recycled URL may be the wrong
+        // footage. Validate before it can win or cancel a usable mirror.
+        let primary_done = response.is_ok();
+        if let Ok((_, Some(clip))) = response
+            && let Ok(clip) = validate(clip)
+        {
             return Ok(clip);
         }
         let Some((other, _)) = alt.filter(|_| !remaining().is_zero()) else {
@@ -308,10 +319,11 @@ impl Buffer {
         let alternate = (name.to_owned(), other.to_owned());
         let second = self.get(&alternate, expired);
         second.subscribe(&tx, true);
-        let pending = if response.is_ok() { 1 } else { 2 };
+        let pending = if primary_done { 1 } else { 2 };
         for _ in 0..pending {
             match rx.recv_timeout(remaining()) {
                 Ok((from_backup, Some(clip))) => {
+                    let Ok(clip) = validate(clip) else { continue };
                     let mut cache = self.cache.lock().unwrap();
                     if from_backup {
                         // A subsequent demand for the primary reuses the validated rescue.
@@ -439,6 +451,27 @@ mod tests {
             assert_eq!(reused.bytes.as_ptr(), clip.bytes.as_ptr());
         }
     }
+    #[test]
+    fn rejected_footage_does_not_cancel_the_usable_mirror() {
+        let buffer = Buffer::new(Arc::new(Mock(AtomicU64::default(), mpsc::channel().0)));
+        for delay in [Duration::ZERO, SOCKET_TIMEOUT] {
+            let valid = |clip: Clip| {
+                ensure!(clip.url == "original", "reassigned");
+                Ok(clip)
+            };
+            buffer.retain(&[]);
+            let result = buffer.fetch_for(
+                "clip",
+                None,
+                "recycled",
+                Some(("original", delay)),
+                SOCKET_TIMEOUT,
+                valid,
+            );
+            assert_eq!(result.unwrap().url, "original");
+        }
+    }
+
     #[test]
     fn failed_first_request_skips_hedge_delay() {
         let buffer = Buffer::new(Arc::new(Mock(AtomicU64::default(), mpsc::channel().0)));

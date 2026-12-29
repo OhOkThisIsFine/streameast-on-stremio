@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader},
     net::TcpListener,
-    path::{Path, PathBuf},
-    process::Child,
+    path::PathBuf,
+    process::{Child, Command},
     sync::{Arc, mpsc},
     thread,
 };
@@ -49,11 +49,13 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn start(root: &Path, release: &str, client: &Client) -> Result<Self> {
+    fn running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn start(mut command: Command, release: &str, client: &Client) -> Result<Self> {
         // The worker observes stdin EOF if the launcher is terminated abruptly.
-        let child = worker_command(root, release)?
-            .args(["--port", "0", "--parent-pipe"])
-            .spawn()?;
+        let child = command.args(["--port", "0", "--parent-pipe"]).spawn()?;
         let mut worker = Self {
             release: release.to_owned(),
             child,
@@ -91,35 +93,90 @@ struct Workers {
     // Last entry handles new requests. Older entries keep previously advertised
     // streams, cached selections and posters available until the desktop quits.
     live: Vec<Worker>,
+    failed: Option<String>,
+    retry: Option<mpsc::Receiver<Worker>>,
 }
 
 impl Workers {
-    fn activate(&mut self, key: &str) -> Result<()> {
-        if let Some(index) = self.live.iter().position(|w| w.release == key) {
-            let worker = self.live.remove(index);
-            self.live.push(worker);
-        } else {
-            let worker = Worker::start(&self.root, key, &self.client)?;
-            self.live.push(worker);
-        }
-        // Setup can select another build before this one ever starts. Only a
-        // worker that passed the manifest check is a known working fallback.
-        let _ = std::fs::write(self.root.join("last-started.txt"), key);
-        Ok(())
+    fn promote(&mut self, worker: Worker) {
+        // A selected build is not a known working fallback until it has
+        // passed the manifest check.
+        let _ = std::fs::write(self.root.join("last-started.txt"), &worker.release);
+        self.live.push(worker);
     }
 
     fn refresh(&mut self) {
-        // A failed or exited worker may be repaired in place. Only the live
-        // worker handling new requests counts as an activated release.
-        if let Some(key) = selection(&self.root, "current.txt")
-            && self.live.last().is_none_or(|worker| worker.release != key)
-        {
-            let _ = self.activate(&key);
+        let current = selection(&self.root, "current.txt");
+        if current != self.failed {
+            self.failed = None;
+            self.retry = None;
         }
-        if self.live.is_empty()
-            && let Some(previous) = selection(&self.root, "previous.txt")
-        {
-            let _ = self.activate(&previous);
+        if let Some(key) = &current {
+            if let Some(index) = self.live.iter().position(|w| w.release == *key) {
+                if index + 1 != self.live.len() {
+                    let worker = self.live.remove(index);
+                    self.promote(worker);
+                }
+                return;
+            }
+            // Do not block every catalog request on a failed startup. A retry
+            // can take the full handshake budget while the fallback serves.
+            if let Some(retry) = &self.retry {
+                match retry.try_recv() {
+                    Ok(mut worker) => {
+                        self.retry = None;
+                        // A ready retry may have exited while waiting for
+                        // another request. Don't displace a live fallback.
+                        if worker.running() {
+                            self.failed = None;
+                            self.promote(worker);
+                            return;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) if !self.live.is_empty() => return,
+                    Err(_) => self.retry = None,
+                }
+            }
+            // A missing or damaged executable has not started. Recheck it
+            // synchronously so a repair in place works on the next request.
+            if let Ok(cmd) = worker_command(&self.root, key) {
+                if self.failed.is_some() && !self.live.is_empty() {
+                    let client = self.client.clone();
+                    let key = key.clone();
+                    let (tx, rx) = mpsc::channel();
+                    self.retry = Some(rx);
+                    thread::spawn(move || {
+                        if let Ok(worker) = Worker::start(cmd, &key, &client) {
+                            let _ = tx.send(worker);
+                        }
+                    });
+                    return;
+                }
+                if let Ok(worker) = Worker::start(cmd, key, &self.client) {
+                    self.failed = None;
+                    self.promote(worker);
+                    return;
+                }
+                self.failed = current.clone();
+            }
+        }
+        if !self.live.is_empty() {
+            return;
+        }
+        // Setup can publish current.txt while previous.txt is locked.
+        let mut tried = current;
+        for file in ["last-started.txt", "previous.txt"] {
+            if let Some(key) = selection(&self.root, file)
+                && tried.as_ref() != Some(&key)
+            {
+                if let Ok(cmd) = worker_command(&self.root, &key)
+                    && let Ok(worker) = Worker::start(cmd, &key, &self.client)
+                {
+                    self.promote(worker);
+                    return;
+                }
+                tried = Some(key);
+            }
         }
     }
 
@@ -146,8 +203,7 @@ impl Workers {
                     continue;
                 }
             }
-            self.live
-                .retain_mut(|worker| matches!(worker.child.try_wait(), Ok(None)));
+            self.live.retain_mut(Worker::running);
             if lookup || (self.live.is_empty() && !diagnostic) {
                 self.refresh();
             }
@@ -242,6 +298,8 @@ impl Supervisor {
             root,
             client,
             live: Vec::new(),
+            failed: None,
+            retry: None,
         };
         let incoming = Arc::clone(&server);
         let owner = thread::Builder::new().spawn(move || workers.serve(incoming))?;

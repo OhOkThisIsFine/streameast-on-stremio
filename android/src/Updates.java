@@ -86,14 +86,23 @@ public final class Updates extends BroadcastReceiver {
     }
 
     private static void request(Activity activity, Release release) {
-        if (Build.VERSION.SDK_INT >= 26 && !activity.getPackageManager().canRequestPackageInstalls()) {
-            Toast.makeText(activity, "Allow installs from StreamEast, then select Update again.",
-                    Toast.LENGTH_LONG).show();
+        // API 25 can send the viewer to Security without ever completing
+        // the installer session. Check before disabling the Update button.
+        boolean perApp = Build.VERSION.SDK_INT >= 26;
+        @SuppressWarnings("deprecation") // The global switch is the only setting on API 25.
+        boolean allowed = perApp ? activity.getPackageManager().canRequestPackageInstalls()
+                : Settings.Secure.getInt(activity.getContentResolver(),
+                        Settings.Secure.INSTALL_NON_MARKET_APPS, 0) != 0;
+        if (!allowed) {
+            String message = perApp ? "Allow installs from StreamEast, then select Update again."
+                    : "To update, allow Unknown sources in Security, then select Update again.";
+            Toast.makeText(activity, message, Toast.LENGTH_LONG).show();
             try {
-                activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:" + activity.getPackageName())));
+                activity.startActivity(perApp ? new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + activity.getPackageName()))
+                        : new Intent(Settings.ACTION_SECURITY_SETTINGS));
             } catch (ActivityNotFoundException | SecurityException e) {
-                Toast.makeText(activity, "Allow installs from StreamEast in device settings.", Toast.LENGTH_LONG).show();
+                Toast.makeText(activity, "Check installation permissions in device settings.", Toast.LENGTH_LONG).show();
             }
             return;
         }

@@ -96,6 +96,7 @@ impl Source for Fixture {
             "/nba/finals-1/" | "/nba/game-2/" | "/ufc/main/" | "/mlb/game-2/"
         ));
         self.lookups.fetch_add(1, Ordering::Relaxed);
+        let empty = self.empty.load(Ordering::Relaxed);
         let first = self.first.lock().unwrap().take();
         if let Some((started, release)) = first {
             started.send(())?;
@@ -104,7 +105,7 @@ impl Source for Fixture {
         if self.offline.load(Ordering::Relaxed) {
             bail!("broadcast failure at {INDEX}")
         }
-        if self.empty.load(Ordering::Relaxed) {
+        if empty {
             return Ok(Vec::new());
         }
         Ok(vec![Broadcast {
@@ -497,6 +498,7 @@ fn missing_game_keeps_its_live_url_while_discovery_is_running() {
     local.fixture.hidden.store(true, Ordering::Relaxed);
     local.json("/catalog/tv/sports.json");
     release.send(()).unwrap();
+    local.wait_for_lookup(|lookup| lookup["complete"] == true);
     assert!(local.get(&path).status().is_success());
     assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 1);
 }
@@ -605,6 +607,28 @@ fn desktop_saved_url_retries_an_empty_lookup_after_catalog_refresh() {
     // A saved URL bypasses the metadata and stream routes.
     assert!(local.get(&path).status().is_success());
     assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn saved_url_recovers_when_the_empty_lookup_finishes_after_refresh() {
+    for waiting in [false, true] {
+        let local = Local::start();
+        local.fixture.empty.store(true, Ordering::Relaxed);
+        let (seen, release) = local.hold_first_source();
+        let path = local.selection();
+        seen.recv_timeout(SOCKET_TIMEOUT).unwrap();
+        local.fixture.empty.store(false, Ordering::Relaxed);
+        local.json("/catalog/tv/sports.json");
+        let reply = if waiting {
+            local.play_while_pending(&path, release)
+        } else {
+            release.send(()).unwrap();
+            local.wait_for_lookup(|lookup| lookup["complete"] == true);
+            local.get(&path)
+        };
+        assert!(reply.status().is_success());
+        assert_eq!(local.fixture.lookups.load(Ordering::Relaxed), 2);
+    }
 }
 
 #[test]
