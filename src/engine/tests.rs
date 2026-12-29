@@ -1698,7 +1698,7 @@ impl Loader for Rotating {
             }
         }
         let seq = self.sequence.load(Ordering::Relaxed);
-        if url.ends_with("/missing.ts") {
+        if url.ends_with("/missing.ts") || (seq == 11 && url.ends_with("/b/a.ts")) {
             bail!("missing")
         }
         if url.ends_with("/original.ts") {
@@ -1724,7 +1724,10 @@ impl Loader for Rotating {
                     .to_vec(),
             );
         }
+        let base = if seq == 10 { 0 } else { seq };
         let files = match seq {
+            10 => "abca",
+            11 => "baa",
             0 => "abc",
             1 => "bca",
             6 => "efa",
@@ -1734,14 +1737,15 @@ impl Loader for Rotating {
         };
         let target = if files.len() == 5 { 5 } else { 4 };
         let mut page =
-            format!("#EXTM3U\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:{seq}\n");
+            format!("#EXTM3U\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:{base}\n");
+        let prefix = if seq == 11 { "" } else { "/a/" };
         for file in files.chars() {
             let sig = if file == 'a' && self.renewed.load(Ordering::Relaxed) {
                 "?sig=new"
             } else {
                 ""
             };
-            page += &format!("#EXTINF:4,\n/a/{file}.ts{sig}\n");
+            page += &format!("#EXTINF:4,\n{prefix}{file}.ts{sig}\n");
         }
         Ok(page.into_bytes())
     }
@@ -1792,6 +1796,48 @@ fn a_listed_retry_uses_the_refreshed_link_if_the_old_one_moved() {
         assert_eq!(next.lines().filter(|s| s.ends_with(".ts")).count(), 4);
     }));
     assert_eq!(engine.segment(&old).unwrap().last(), original.last());
+}
+
+#[test]
+fn appending_a_new_owner_cannot_replace_a_still_listed_clip() {
+    let feed = Arc::new(Rotating::default());
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+    let page = engine.playlist().unwrap();
+    let clips: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+    for name in &clips {
+        assert_eq!(engine.segment(name).unwrap().last(), Some(&0));
+    }
+    assert!(engine.buffer.cached(clips[0]).is_empty());
+    feed.sequence.store(10, Ordering::Relaxed);
+    let next = engine.playlist().unwrap();
+    assert!(next.starts_with(&page));
+    let live = next.lines().last().unwrap();
+    assert_ne!(live, clips[0]);
+    assert_eq!(engine.segment(live).unwrap().last(), Some(&10));
+    if let Ok(retry) = engine.segment(clips[0]) {
+        assert_eq!(
+            retry.last(),
+            Some(&0),
+            "served the new edge at position zero"
+        );
+    }
+}
+
+#[test]
+fn switching_mirrors_preserves_an_intentionally_shared_fallback() {
+    let feed = Arc::new(Rotating::default());
+    feed.sequence.store(11, Ordering::Relaxed);
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[SECONDARY])], feed.clone());
+    let page = engine.playlist().unwrap();
+    feed.offline.store(true, Ordering::Relaxed);
+    assert_eq!(engine.playlist().unwrap(), page);
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
+    assert_eq!(page.lines().filter(|s| s.ends_with(".ts")).count(), 3);
+    // Both copies at the mirror are offline. Both original positions still
+    // share the same working URL as they did before the switch.
+    for clip in page.lines().filter(|s| s.ends_with(".ts")).skip(1) {
+        assert_eq!(engine.segment(clip).unwrap().last(), Some(&11));
+    }
 }
 
 #[test]

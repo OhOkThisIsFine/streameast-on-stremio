@@ -1332,21 +1332,31 @@ impl State {
         let Some(view) = candidate.or(self.view.as_ref()) else {
             return;
         };
-        // A refreshed signature can leave a position listed while its old
-        // URL moves elsewhere. Track the owner, or None for shared links.
-        let mut owners = HashMap::new();
+        // A repeated URL can legitimately serve multiple positions. A new
+        // position taking it over is different from keeping those same
+        // bindings, even if a mirror switch makes them fallbacks.
+        let bound = |page: &View, name: &String, link: &String| {
+            page.links.get(name).is_some_and(|primary| {
+                primary == link
+                    || self
+                        .fallback_links
+                        .get(name)
+                        .is_some_and(|v| v.contains(link))
+            })
+        };
+        let previous = self.active.and_then(|i| self.peers[i].raw.as_ref());
+        let mut assignments = HashMap::new();
         for (name, url) in &view.links {
-            for link in
-                std::iter::once(url).chain(self.fallback_links.get(name).into_iter().flatten())
-            {
-                let owner = owners.entry(link).or_insert(Some(name));
-                if *owner != Some(name) {
-                    *owner = None;
-                }
+            // The raw page also includes positions held back at startup.
+            let added = self.view.as_ref().is_some_and(|old| !bound(old, name, url))
+                && !(self.splice.is_none() && previous.is_some_and(|old| bound(old, name, url)));
+            *assignments.entry(url).or_insert(false) |= added;
+            for link in self.fallback_links.get(name).into_iter().flatten() {
+                assignments.entry(link).or_insert(false);
             }
         }
         self.late_reads
-            .retain(|(url, read)| read.strong_count() != 0 && !owners.contains_key(url));
+            .retain(|(url, read)| read.strong_count() != 0 && !assignments.contains_key(url));
         let listed = self.view.iter().flat_map(|old| &old.links);
         let retired = self.retired.iter().map(|(name, (url, _))| (name, url));
         for (name, url) in retired.chain(listed) {
@@ -1359,9 +1369,10 @@ impl State {
                         .flat_map(|p| &p.urls),
                 );
             for link in copies.filter(|link| {
-                // A playlist may intentionally repeat a still-listed URL.
-                view.links.get(name) != Some(*link)
-                    && owners.get(*link).is_some_and(|owner| *owner != Some(name))
+                assignments.get(*link).is_some_and(|&added| {
+                    !bound(view, name, link)
+                        || (added && self.view.as_ref().is_some_and(|old| bound(old, name, link)))
+                })
             }) {
                 // Only footage already available before reuse can vouch for
                 // a first read. A later download cannot validate itself.
