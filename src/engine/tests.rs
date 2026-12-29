@@ -1667,33 +1667,85 @@ fn repeated_uris_keep_distinct_clocks_and_retries_across_a_slide() {
     assert_eq!(names(e.playlist().unwrap()), after);
 }
 
+#[derive(Default)]
+struct Rotating {
+    sequence: AtomicU64,
+    before_a: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Loader for Rotating {
+    fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+        if url.ends_with("/a.ts") {
+            let hook = self.before_a.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let seq = self.sequence.load(Ordering::Relaxed);
+        if url.ends_with(".ts") {
+            let mut data = packet(0);
+            *data.last_mut().unwrap() = seq as u8;
+            return Ok(data);
+        }
+        let files = match seq {
+            0 => "abc",
+            1 => "bca",
+            _ => "cde",
+        };
+        let mut page = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{seq}\n");
+        for file in files.chars() {
+            page += &format!("#EXTINF:4,\n{file}.ts\n");
+        }
+        Ok(page.into_bytes())
+    }
+}
+
+#[test]
+fn checking_a_length_does_not_choose_the_bytes_for_a_later_retry() {
+    let feed = Arc::new(Rotating::default());
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+    let page = engine.playlist().unwrap();
+    let old = page.lines().last().unwrap();
+    // A temporary copy was available to HEAD. GET uses a different copy.
+    feed.sequence.store(1, Ordering::Relaxed);
+    assert_eq!(engine.read_segment(old, false).unwrap().last(), Some(&1));
+    engine.buffer.retain(&[]);
+    feed.sequence.store(0, Ordering::Relaxed);
+    assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
+    feed.sequence.store(3, Ordering::Relaxed);
+    engine.playlist().unwrap();
+    assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
+}
+
+#[test]
+fn a_retry_spanning_reassignment_and_pruning_still_checks_the_original_bytes() {
+    for deliver in [false, true] {
+        let feed = Arc::new(Rotating::default());
+        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+        let page = engine.playlist().unwrap();
+        let old = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+        engine.segment(old).unwrap();
+        engine.buffer.retain(&[]);
+        let paused = engine.clone();
+        let name = old.to_owned();
+        let rotating = feed.clone();
+        *feed.before_a.lock().unwrap() = Some(Box::new(move || {
+            rotating.sequence.store(1, Ordering::Relaxed);
+            paused.playlist().unwrap();
+            let mut s = paused.state.lock().unwrap();
+            s.retired.get_mut(&name).unwrap().1 = Instant::now();
+            s.prune(&paused.buffer);
+        }));
+        assert!(engine.read_segment(old, deliver).is_err());
+        assert!(engine.state.lock().unwrap().readers.is_empty());
+    }
+}
+
 #[test]
 fn numbered_reuse_preserves_the_old_clip_across_publication_and_idle_expiry() {
-    struct Rotating(AtomicU64);
-    impl Loader for Rotating {
-        fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
-            let seq = self.0.load(Ordering::Relaxed);
-            if url.ends_with(".ts") {
-                let mut data = packet(0);
-                *data.last_mut().unwrap() = seq as u8;
-                return Ok(data);
-            }
-            let files = match seq {
-                0 => "abc",
-                1 => "bca",
-                _ => "cde",
-            };
-            let mut page =
-                format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{seq}\n");
-            for file in files.chars() {
-                page += &format!("#EXTINF:4,\n{file}.ts\n");
-            }
-            Ok(page.into_bytes())
-        }
-    }
     // In playback order the original a.ts has left the media cache before
     // the upstream URL is reassigned. Never pass off new bytes as a retry.
-    let feed = Arc::new(Rotating(0.into()));
+    let feed = Arc::new(Rotating::default());
     let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
     let page = engine.playlist().unwrap();
     let names = page.lines().filter(|s| s.ends_with(".ts"));
@@ -1702,7 +1754,7 @@ fn numbered_reuse_preserves_the_old_clip_across_publication_and_idle_expiry() {
         assert_eq!(engine.segment(name).unwrap().last(), Some(&0));
     }
     for shift in [1, 2] {
-        feed.0.store(shift, Ordering::Relaxed);
+        feed.sequence.store(shift, Ordering::Relaxed);
         engine.playlist().unwrap();
     }
     #[cfg(feature = "desktop")]
@@ -1712,11 +1764,11 @@ fn numbered_reuse_preserves_the_old_clip_across_publication_and_idle_expiry() {
             assert_eq!(bytes.last(), Some(&0));
         }
     }
-    feed.0.store(0, Ordering::Relaxed);
+    feed.sequence.store(0, Ordering::Relaxed);
     assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
 
     for shift in [1, 2, 3] {
-        let feed = Arc::new(Rotating(0.into()));
+        let feed = Arc::new(Rotating::default());
         let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
         let page = engine.playlist().unwrap();
         let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
@@ -1729,10 +1781,10 @@ fn numbered_reuse_preserves_the_old_clip_across_publication_and_idle_expiry() {
         assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
         if shift == 2 {
             // The intermediate page reuses a.ts and the next removes it.
-            feed.0.store(1, Ordering::Relaxed);
+            feed.sequence.store(1, Ordering::Relaxed);
             engine.playlist().unwrap();
         }
-        feed.0.store(shift, Ordering::Relaxed);
+        feed.sequence.store(shift, Ordering::Relaxed);
         let next = engine.playlist().unwrap();
         assert!(!next.lines().any(|line| line == old));
         #[cfg(feature = "desktop")]

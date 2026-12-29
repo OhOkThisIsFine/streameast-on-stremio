@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -236,6 +236,14 @@ struct Counters {
     last_trim: Option<f64>,
     alignment: Option<String>,
 }
+// Pending GETs and HEADs outlive pruning. Capture the comparison at
+// expiry, since both the first GET and URL reuse can occur during a read.
+#[derive(Default)]
+struct ReadLifetime {
+    expired: AtomicBool,
+    expected: OnceLock<[u8; 32]>,
+}
+
 #[derive(Default)]
 #[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 struct State {
@@ -262,7 +270,7 @@ struct State {
     // GET and HEAD retries share the lifetime of their advertised clip, not
     // the lifetime of unrelated downloads. A restored worker has no readers.
     #[cfg_attr(feature = "desktop", serde(skip))]
-    expiry: HashMap<String, Arc<AtomicBool>>,
+    expiry: HashMap<String, Arc<ReadLifetime>>,
     #[cfg_attr(feature = "desktop", serde(default))]
     fallback_links: HashMap<String, Vec<String>>,
     // Read only during migration from URL-only caches. These are not mirrors:
@@ -753,11 +761,14 @@ impl State {
             }
             // Playlist polls can outlive a media URL's availability. A later
             // broadcast at this URL needs a fresh job. Readers keep their Arc.
-            if let Some(expired) = self.expiry.remove(name) {
-                expired.store(true, Ordering::Relaxed);
+            let served = self.served.remove(name);
+            let reassigned = self.reassigned.remove(name);
+            if let Some(lifetime) = self.expiry.remove(name) {
+                if reassigned && let Some(digest) = served {
+                    let _ = lifetime.expected.set(digest);
+                }
+                lifetime.expired.store(true, Ordering::Relaxed);
             }
-            self.reassigned.remove(name);
-            self.served.remove(name);
             buffer.evict(name);
             if !self.readers.contains_key(name) {
                 self.shifts.remove(name);
@@ -1326,7 +1337,7 @@ impl State {
         body
     }
 
-    fn begin_read(&mut self, name: &str, deliver: bool) -> Arc<AtomicBool> {
+    fn begin_read(&mut self, name: &str, deliver: bool) -> Arc<ReadLifetime> {
         if deliver {
             *self.readers.entry(name.to_owned()).or_default() += 1;
         }
@@ -2347,23 +2358,24 @@ impl Engine {
     fn check_response(
         &self,
         name: &str,
-        expired: &AtomicBool,
-        prior: Option<[u8; 32]>,
+        lifetime: &ReadLifetime,
+        deliver: bool,
         clip: Clip,
     ) -> Result<Clip> {
-        // Hash outside the session lock. Keep just the first response's
-        // identity until expiry, not a full playlist window of media.
+        // Compare raw bytes before retiming. A length check can verify a
+        // prior delivery but must not pick the content of the first GET.
         let digest: [u8; 32] = Sha256::digest(&clip.bytes).into();
         let mut s = self.state.lock().unwrap();
-        let expired = expired.load(Ordering::Relaxed);
+        let expired = lifetime.expired.load(Ordering::Relaxed);
         let expected = if expired {
-            // Pruning releases the record, not the pending retry's obligation.
-            prior
+            lifetime.expected.get()
         } else {
-            let first = *s.served.entry(name.into()).or_insert(digest);
-            s.reassigned.contains(name).then_some(first)
+            if deliver {
+                s.served.entry(name.into()).or_insert(digest);
+            }
+            s.served.get(name).filter(|_| s.reassigned.contains(name))
         };
-        if expected.is_some_and(|first| first != digest) {
+        if expected.is_some_and(|first| *first != digest) {
             if !expired {
                 self.buffer.evict(name);
             }
@@ -2373,7 +2385,7 @@ impl Engine {
     }
 
     fn read_segment(self: &Arc<Self>, name: &str, deliver: bool) -> Result<Bytes> {
-        let (i, original, item, plan, edited, expired) = {
+        let (i, original, item, plan, edited, lifetime) = {
             let mut s = self.state.lock().unwrap();
             s.prune(&self.buffer);
             let view = s.view.as_ref().context("no playlist")?;
@@ -2381,16 +2393,11 @@ impl Engine {
             let Some(item) = view.window.get(name).cloned() else {
                 if let Some((url, _)) = s.retired.get(name) {
                     let plan = s.link_plan(name, url, None, SOCKET_TIMEOUT / 2, SOCKET_TIMEOUT);
-                    let expired = s.begin_read(name, deliver);
-                    let prior = s
-                        .served
-                        .get(name)
-                        .copied()
-                        .filter(|_| s.reassigned.contains(name));
+                    let lifetime = s.begin_read(name, deliver);
                     drop(s);
                     let result = edited
-                        .map_or_else(|| plan.fetch(&self.buffer, Some(&expired)), Ok)
-                        .and_then(|clip| self.check_response(name, &expired, prior, clip));
+                        .map_or_else(|| plan.fetch(&self.buffer, Some(&lifetime.expired)), Ok)
+                        .and_then(|clip| self.check_response(name, &lifetime, deliver, clip));
                     if !deliver {
                         return Ok(result?.bytes);
                     }
@@ -2413,16 +2420,16 @@ impl Engine {
             if s.peers.len() == 1 || s.peers[i].ended() || !live || s.last.is_empty() {
                 plan.timeout = SOCKET_TIMEOUT;
             }
-            let expired = s.begin_read(name, deliver);
-            (i, original, item, plan, edited, expired)
+            let lifetime = s.begin_read(name, deliver);
+            (i, original, item, plan, edited, lifetime)
         };
         let result = edited
-            .map_or_else(|| plan.fetch(&self.buffer, Some(&expired)), Ok)
+            .map_or_else(|| plan.fetch(&self.buffer, Some(&lifetime.expired)), Ok)
             .or_else(|err| {
                 self.recover_segment(i, &item, &original, plan.timeout, deliver)
                     .ok_or(err)
             })
-            .and_then(|clip| self.check_response(name, &expired, None, clip));
+            .and_then(|clip| self.check_response(name, &lifetime, deliver, clip));
         // A HEAD response needs the length but sends no footage.
         if !deliver {
             return Ok(result?.bytes);
