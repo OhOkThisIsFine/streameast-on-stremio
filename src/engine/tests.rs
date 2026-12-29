@@ -2051,11 +2051,15 @@ fn check_second_move(feed: Arc<LinkMirror>, engine: Arc<Engine>, replacement: &s
     }
 }
 
+type EncodingHook = Box<dyn FnOnce() -> Result<Vec<u8>> + Send>;
+
 // D is first assigned to 13, moves to 12, then returns to 13. The
 // original can return on the same feed or on a newly selected mirror.
 struct Returning {
     primary: Mutex<Option<&'static str>>,
+    start: AtomicU64,
     during_d: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    during_e: Mutex<Option<EncodingHook>>,
 }
 
 impl Loader for Returning {
@@ -2066,11 +2070,19 @@ impl Loader for Returning {
     fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
         match url {
             PRIMARY => Ok(link_page(
-                10,
+                self.start.load(Ordering::Relaxed),
                 self.primary.lock().unwrap().context("offline")?,
             )),
             SECONDARY => Ok(link_page(10, "ABCDF")),
-            _ if url.ends_with("/E.ts") => bail!("missing media"),
+            _ if url.ends_with("/E.ts") => {
+                let callback = self
+                    .during_e
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .context("missing media")?;
+                callback()
+            }
             _ if url.ends_with("/D.ts") => {
                 let mut clip = packet(0);
                 let callback = self.during_d.lock().unwrap().take();
@@ -2090,7 +2102,9 @@ impl Loader for Returning {
 fn returning_feed(mirrors: &[&str]) -> (Arc<Returning>, Arc<Engine>, String) {
     let feed = Arc::new(Returning {
         primary: Mutex::new(Some("ABCD")),
+        start: AtomicU64::new(10),
         during_d: Mutex::default(),
+        during_e: Mutex::default(),
     });
     let engine = Engine::new(vec![broadcast(PRIMARY, mirrors)], feed.clone());
     let page = engine.playlist().unwrap();
@@ -2128,6 +2142,56 @@ fn returning_a_url_cannot_validate_a_download_across_its_absence() {
         }
         assert_eq!(engine.segment(&last).unwrap().last(), Some(&13));
     }
+}
+
+#[test]
+fn a_fresh_recovery_can_use_a_url_restored_during_a_failed_request() {
+    let (feed, engine, last) = returning_feed(&[]);
+    *feed.primary.lock().unwrap() = Some("ABDE");
+    engine.playlist().unwrap();
+    let paused = engine.clone();
+    let origin = feed.clone();
+    *feed.during_e.lock().unwrap() = Some(Box::new(move || {
+        *origin.primary.lock().unwrap() = Some("ABCD");
+        paused.playlist().unwrap();
+        bail!("E failed after D returned")
+    }));
+    assert_eq!(engine.segment(&last).unwrap().last(), Some(&13));
+}
+
+#[test]
+fn an_encoding_delivered_across_another_links_return_survives_its_own_move() {
+    let (feed, engine, last) = returning_feed(&[]);
+    *feed.primary.lock().unwrap() = Some("ABCDF");
+    engine.playlist().unwrap();
+    assert_eq!(engine.segment(&last).unwrap().last(), Some(&13));
+    *feed.primary.lock().unwrap() = Some("ABDEF");
+    engine.playlist().unwrap();
+    let mut alternate = packet(0);
+    *alternate.last_mut().unwrap() = 13;
+    alternate[3] ^= 1; // E has a different continuity counter than D.
+    let copy = alternate.clone();
+    let paused = engine.clone();
+    let origin = feed.clone();
+    *feed.during_e.lock().unwrap() = Some(Box::new(move || {
+        *origin.primary.lock().unwrap() = Some("ABCDF");
+        paused.playlist().unwrap();
+        Ok(copy)
+    }));
+    let delivered = engine.segment(&last).unwrap();
+    assert_eq!(delivered[3], alternate[3]); // Timestamps can be retimed.
+    *feed.primary.lock().unwrap() = Some("ABCEF");
+    engine.playlist().unwrap();
+    feed.start.store(14, Ordering::Relaxed);
+    *feed.primary.lock().unwrap() = Some("FEG");
+    engine.playlist().unwrap();
+    // Force a retry rather than relying on whether a concurrent refresh
+    // kept E in cache. A CDN can still supply the previously delivered E.
+    engine.buffer.retain(&[]);
+    *feed.during_e.lock().unwrap() = Some(Box::new(move || Ok(alternate)));
+    #[cfg(feature = "desktop")]
+    let engine = Engine::restore(&engine.checkpoint().unwrap(), feed.clone()).unwrap();
+    assert_eq!(engine.segment(&last).unwrap(), delivered);
 }
 
 #[test]

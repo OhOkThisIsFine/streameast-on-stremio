@@ -244,21 +244,40 @@ struct ReadLifetime {
     expected: Mutex<HashSet<[u8; 32]>>,
 }
 
+struct ReadRequest {
+    lifetime: Arc<ReadLifetime>,
+    generation: u64,
+}
+
+struct LateLink {
+    lifetime: Weak<ReadLifetime>,
+    url: String,
+    since: u64,
+}
+
 // Track the URLs the requests actually started with. A signature refresh
 // can replace a link in the playlist while its old download is still valid.
 #[derive(Default)]
 struct PendingReads {
     lifetime: Arc<ReadLifetime>,
-    urls: HashSet<String>,
+    // First generation allowed to use each URL without a byte match.
+    urls: HashMap<String, u64>,
+    generation: u64,
 }
 
 impl PendingReads {
-    // End this generation on expiry or when a displaced link returns.
-    // An older request could have downloaded the intervening footage, so
-    // restoring the URL for new reads must not restore it for these reads.
+    // A return interrupts only older requests for that URL. Other copies
+    // still belong to the live position and can add new delivery proofs.
+    fn restore_link(&mut self, url: &str) {
+        if let Some(since) = self.urls.get_mut(url) {
+            self.generation += 1;
+            *since = self.generation;
+        }
+    }
+
     fn retire(
         self,
-        late_reads: &mut Vec<(String, Weak<ReadLifetime>)>,
+        late_reads: &mut Vec<LateLink>,
         served: Option<HashSet<[u8; 32]>>,
         reassigned: Option<&HashSet<String>>,
     ) {
@@ -268,8 +287,12 @@ impl PendingReads {
         late_reads.extend(
             self.urls
                 .into_iter()
-                .filter(|url| !reassigned.is_some_and(|set| set.contains(url)))
-                .map(|url| (url, Arc::downgrade(&self.lifetime))),
+                .filter(|(url, _)| !reassigned.is_some_and(|set| set.contains(url)))
+                .map(|(url, since)| LateLink {
+                    url,
+                    since,
+                    lifetime: Arc::downgrade(&self.lifetime),
+                }),
         );
         self.lifetime.expired.store(true, Ordering::Relaxed);
     }
@@ -313,7 +336,7 @@ struct State {
     // Still-valid copies for requests that outlive their advertised clip.
     // Remove a URL on reuse without invalidating independent mirrors.
     #[cfg_attr(feature = "desktop", serde(skip))]
-    late_reads: Vec<(String, Weak<ReadLifetime>)>,
+    late_reads: Vec<LateLink>,
     #[cfg_attr(feature = "desktop", serde(default))]
     fallback_links: HashMap<String, Vec<String>>,
     // Read only during migration from URL-only caches. These are not mirrors:
@@ -806,7 +829,8 @@ impl State {
     fn prune(&mut self, buffer: &Buffer) {
         self.pending_reads
             .retain(|_, pending| Arc::strong_count(&pending.lifetime) > 1);
-        self.late_reads.retain(|(_, read)| read.strong_count() != 0);
+        self.late_reads
+            .retain(|link| link.lifetime.strong_count() != 0);
         self.retired.retain(|name, (_, end)| {
             if Instant::now() < *end {
                 return true;
@@ -1361,7 +1385,7 @@ impl State {
                 self.pending_reads
                     .get(name)
                     .into_iter()
-                    .flat_map(|p| &p.urls),
+                    .flat_map(|p| p.urls.keys()),
             )
     }
 
@@ -1408,7 +1432,7 @@ impl State {
             return;
         }
         self.late_reads
-            .retain(|(url, read)| read.strong_count() != 0 && !added.contains_key(url));
+            .retain(|link| link.lifetime.strong_count() != 0 && !added.contains_key(&link.url));
         let listed = self.view.iter().flat_map(|old| &old.links);
         let retired = self.retired.iter().map(|(name, (url, _))| (name, url));
         for (name, url) in retired.chain(listed) {
@@ -1456,8 +1480,8 @@ impl State {
                     continue;
                 }
                 let proofs = self.served.get(name);
-                if let Some(pending) = self.pending_reads.remove(name) {
-                    pending.retire(&mut self.late_reads, proofs.cloned(), Some(displaced));
+                if let Some(pending) = self.pending_reads.get_mut(name) {
+                    pending.restore_link(url);
                 }
                 buffer.restore_link(name, url, |clip| {
                     let digest: [u8; 32] = Sha256::digest(&clip.bytes).into();
@@ -1527,17 +1551,21 @@ impl State {
         }
     }
 
-    fn begin_read(&mut self, plan: &Plan, deliver: bool) -> Arc<ReadLifetime> {
+    fn begin_read(&mut self, plan: &Plan, deliver: bool) -> ReadRequest {
         if deliver {
             *self.readers.entry(plan.name.clone()).or_default() += 1;
         }
         let pending = self.pending_reads.entry(plan.name.clone()).or_default();
-        pending.urls.insert(plan.url.clone());
-        if let Some((url, _)) = &plan.backup {
-            pending.urls.insert(url.clone());
+        for url in std::iter::once(&plan.url)
+            .chain(plan.backup.iter().map(|(url, _)| url))
+            .chain(&plan.earlier)
+        {
+            pending.urls.entry(url.clone()).or_default();
         }
-        pending.urls.extend(plan.earlier.iter().cloned());
-        pending.lifetime.clone()
+        ReadRequest {
+            lifetime: pending.lifetime.clone(),
+            generation: pending.generation,
+        }
     }
 
     // A slide can assign the clock after a GET starts. Release it only after
@@ -2559,7 +2587,7 @@ impl Engine {
     fn check_response(
         &self,
         name: &str,
-        lifetime: Option<&ReadLifetime>,
+        request: Option<&ReadRequest>,
         deliver: bool,
         clip: Clip,
     ) -> Result<Clip> {
@@ -2567,18 +2595,27 @@ impl Engine {
         // prior delivery but must not pick the content of the first GET.
         let digest: [u8; 32] = Sha256::digest(&clip.bytes).into();
         let mut s = self.state.lock().unwrap();
-        let expired = lifetime.filter(|read| read.expired.load(Ordering::Relaxed));
+        let expired = request.filter(|r| r.lifetime.expired.load(Ordering::Relaxed));
         // An aligned mirror may encode or packetize the same video differently.
         // Only a URL that lost its binding needs proof from the original bytes.
-        let valid = if let Some(lifetime) = expired {
-            s.late_reads
-                .iter()
-                .any(|(url, read)| *url == clip.url && std::ptr::eq(read.as_ptr(), lifetime))
-                || lifetime.expected.lock().unwrap().contains(&digest)
+        let valid = if let Some(read) = expired {
+            s.late_reads.iter().any(|link| {
+                link.url == clip.url
+                    && link.since <= read.generation
+                    && std::ptr::eq(link.lifetime.as_ptr(), Arc::as_ptr(&read.lifetime))
+            }) || read.lifetime.expected.lock().unwrap().contains(&digest)
         } else {
-            !s.reassigned
+            let interrupted = request.is_some_and(|read| {
+                s.pending_reads
+                    .get(name)
+                    .and_then(|pending| pending.urls.get(&clip.url))
+                    .is_some_and(|since| *since > read.generation)
+            });
+            let displaced = s
+                .reassigned
                 .get(name)
-                .is_some_and(|set| set.contains(&clip.url))
+                .is_some_and(|set| set.contains(&clip.url));
+            !(interrupted || displaced)
                 || s.served
                     .get(name)
                     .is_some_and(|proofs| proofs.contains(&digest))
@@ -2587,8 +2624,8 @@ impl Engine {
             bail!("retired clip URL was reassigned")
         }
         if deliver {
-            if let Some(lifetime) = expired {
-                lifetime.expected.lock().unwrap().insert(digest);
+            if let Some(read) = expired {
+                read.lifetime.expected.lock().unwrap().insert(digest);
             } else {
                 s.served.entry(name.into()).or_default().insert(digest);
             }
@@ -2597,7 +2634,7 @@ impl Engine {
     }
 
     fn read_segment(self: &Arc<Self>, name: &str, deliver: bool) -> Result<Bytes> {
-        let (i, original, item, plan, edited, lifetime) = {
+        let (i, original, item, plan, edited, request) = {
             let mut s = self.state.lock().unwrap();
             s.prune(&self.buffer);
             let view = s.view.as_ref().context("no playlist")?;
@@ -2607,16 +2644,22 @@ impl Engine {
                     let plan = s.link_plan(name, url, None, SOCKET_TIMEOUT / 2, SOCKET_TIMEOUT);
                     s.reuse_download(&self.buffer, name, url);
                     let cached = self.buffer.cached(name);
-                    let lifetime = s.begin_read(&plan, deliver);
+                    let request = s.begin_read(&plan, deliver);
                     drop(s);
-                    let validate = |clip| self.check_response(name, Some(&lifetime), deliver, clip);
+                    let validate = |clip| self.check_response(name, Some(&request), deliver, clip);
                     let result = match edited {
                         Some(clip) => validate(clip),
                         None => cached
                             .into_iter()
                             .find_map(|clip| validate(clip).ok())
                             .map_or_else(
-                                || plan.fetch(&self.buffer, Some(&lifetime.expired), validate),
+                                || {
+                                    plan.fetch(
+                                        &self.buffer,
+                                        Some(&request.lifetime.expired),
+                                        validate,
+                                    )
+                                },
                                 Ok,
                             ),
                     };
@@ -2643,19 +2686,18 @@ impl Engine {
             if s.peers.len() == 1 || s.peers[i].ended() || !live || s.last.is_empty() {
                 plan.timeout = SOCKET_TIMEOUT;
             }
-            let lifetime = s.begin_read(&plan, deliver);
-            (i, original, item, plan, edited, lifetime)
+            let request = s.begin_read(&plan, deliver);
+            (i, original, item, plan, edited, request)
         };
-        let validate = |clip| self.check_response(name, Some(&lifetime), deliver, clip);
+        let validate = |clip| self.check_response(name, Some(&request), deliver, clip);
         let result = edited
             .map_or_else(
-                || plan.fetch(&self.buffer, Some(&lifetime.expired), validate),
+                || plan.fetch(&self.buffer, Some(&request.lifetime.expired), validate),
                 validate,
             )
             .or_else(|err| {
                 self.recover_segment(i, &item, &original, plan.timeout, deliver)
                     .ok_or(err)
-                    .and_then(validate)
             });
         // A HEAD response needs the length but sends no footage.
         if !deliver {
@@ -2746,13 +2788,18 @@ impl Engine {
             }
             s.view.as_ref()?.links.get(name)?.clone()
         };
-        if current != original
-            && let Some(clip) = self.recovery_copy(name, &current, timeout)
-        {
-            return Some(clip);
+        // A recovery starts under the reload lock, after the failed plan.
+        // Validate and record its winner here, not against that older plan.
+        let mut recovered = None;
+        if current != original {
+            recovered = self.recovery_copy(name, &current, timeout);
         }
-        if let Some((_, clip)) = self.mirror_clip(i, item, original, timeout, deliver) {
-            return Some(clip);
+        let clip = recovered.or_else(|| {
+            self.mirror_clip(i, item, original, timeout, deliver)
+                .map(|(_, clip)| clip)
+        });
+        if let Some(clip) = clip {
+            return self.check_response(name, None, deliver, clip).ok();
         }
         if deliver {
             self.state.lock().unwrap().segment_failed(i, name);
