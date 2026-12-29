@@ -165,10 +165,13 @@ impl Buffer {
         }
     }
     pub fn retain(&self, keep: &[&str]) {
-        self.retain_if(|url| keep.contains(&url));
+        self.retain_if(|_, url| keep.contains(&url));
     }
-    pub(crate) fn retain_if(&self, keep: impl Fn(&str) -> bool) {
-        self.cache.lock().unwrap().retain(|(_, url), _| keep(url));
+    pub(crate) fn retain_if(&self, keep: impl Fn(&str, &str) -> bool) {
+        self.cache
+            .lock()
+            .unwrap()
+            .retain(|(name, url), _| keep(name, url));
     }
     // A verified handoff can re-advertise a completed standby download
     // under a new name. Never promote a rescue from a different origin.

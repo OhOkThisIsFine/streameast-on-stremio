@@ -136,7 +136,9 @@ impl Engine {
             .completed()
             .into_iter()
             .map(|((name, url), clip)| {
-                let key = if state.cache_owner(&url) == Some(&name) {
+                let key = if !state.reassigned.contains(&name)
+                    && state.cache_owner(&url) == Some(&name)
+                {
                     url
                 } else {
                     // A URL-only worker must decline this transfer rather than

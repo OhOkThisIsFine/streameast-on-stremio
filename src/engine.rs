@@ -247,6 +247,10 @@ struct State {
     counters: Counters,
     #[cfg_attr(feature = "desktop", serde(skip))]
     retired: HashMap<String, (String, Instant)>,
+    // Once an upstream URL is reassigned, only the original cached bytes
+    // can satisfy a late retry, even after the new owner slides away.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    reassigned: HashSet<String>,
     // A GET can acquire new timing while the download is in flight.
     #[cfg_attr(feature = "desktop", serde(skip))]
     readers: HashMap<String, usize>,
@@ -726,10 +730,9 @@ impl State {
     }
 
     // Once a URL is reused, refetching it cannot recover the older bytes.
-    // Keep those downloads until their individual positions expire.
     fn retain_downloads(&self, buffer: &Buffer, keep: &[&str]) {
-        buffer.retain_if(|url| {
-            if keep.contains(&url) {
+        buffer.retain_if(|name, url| {
+            if self.reassigned.contains(name) || keep.contains(&url) {
                 return true;
             }
             let mut names = self.cache_owners(url);
@@ -748,6 +751,7 @@ impl State {
             if let Some(expired) = self.expiry.remove(name) {
                 expired.store(true, Ordering::Relaxed);
             }
+            self.reassigned.remove(name);
             buffer.evict(name);
             if !self.readers.contains_key(name) {
                 self.shifts.remove(name);
@@ -1294,10 +1298,19 @@ impl State {
         let duration = view.window.duration();
         for item in &view.window.segments {
             self.retired.remove(&item.name);
+            self.reassigned.remove(&item.name);
             self.retired_timeline.remove(&item.name);
             let span = interval(duration + item.duration);
             let available = self.availability.entry(item.name.clone()).or_default();
             *available = (*available).max(span);
+        }
+        if !self.retired.is_empty() {
+            let current: HashSet<_> = view.links.values().collect();
+            for (name, (url, _)) in &self.retired {
+                if current.contains(url) {
+                    self.reassigned.insert(name.clone());
+                }
+            }
         }
         self.relinked
             .retain(|s| *s == self.last || view.links.contains_key(s));

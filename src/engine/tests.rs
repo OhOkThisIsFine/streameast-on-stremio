@@ -1691,21 +1691,28 @@ fn numbered_reuse_preserves_the_old_clip_across_publication_and_idle_expiry() {
             Ok(page.into_bytes())
         }
     }
-    for shift in [3, 1] {
+    for shift in [1, 2, 3] {
         let feed = Arc::new(Rotating(0.into()));
         let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
         let page = engine.playlist().unwrap();
         let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
-        let old = if shift == 1 {
-            engine.segment(names[1]).unwrap();
+        let old = if shift != 3 {
+            engine.segment(names[shift as usize]).unwrap();
             names[0]
         } else {
             names[2]
         };
         assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
+        if shift == 2 {
+            // The intermediate page reuses a.ts and the next removes it.
+            feed.0.store(1, Ordering::Relaxed);
+            engine.playlist().unwrap();
+        }
         feed.0.store(shift, Ordering::Relaxed);
         let next = engine.playlist().unwrap();
         assert!(!next.lines().any(|line| line == old));
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), feed.clone()).unwrap();
         if shift == 3 {
             // The playback cursor expires after the window, but the old link
             // remains valid for the window plus its own duration.
