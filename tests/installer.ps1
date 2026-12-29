@@ -185,6 +185,18 @@ try {
     }
     Write-Output 'Automatic setup checked eligibility and preserved busy, previous and unrelated files.'
 
+    # A hash match does not prove the worker ever served a manifest. On the
+    # next upgrade keep the worker that actually started, not the broken one.
+    $broken = New-ObsoleteRelease 'cannot start'
+    [IO.File]::WriteAllText("$app/current.txt", (Split-Path $broken -Leaf))
+    [IO.File]::WriteAllText("$app/last-started.txt", $old)
+    Invoke-FixtureSetup $setup
+    if ([IO.File]::ReadAllText("$app/current.txt") -cne $worker -or
+        [IO.File]::ReadAllText("$app/previous.txt") -cne $old -or
+        (Get-FixtureHash "$previous/streameast.exe") -ne $old) {
+        throw 'Setup lost the last worker that passed startup.'
+    }
+
     # Fail first at staging, then at replacement. Only previous.txt is usable.
     foreach ($bad in '../not-a-release', ('0' * 64)) {
         [IO.File]::WriteAllText("$app/current.txt", $bad)
@@ -238,6 +250,7 @@ try {
     }
     Invoke-FixtureSetup $setup -ExpectedWorker $worker -ExpectFailure
     if (Test-Path -LiteralPath "$app/current.txt") { throw 'Automatic setup undid an uninstall.' }
+    if (Test-Path -LiteralPath "$app/last-started.txt") { throw 'Uninstall kept worker startup state.' }
     if ((Get-FixtureHash $desktop) -ne $originals.Desktop) { throw 'Uninstall replaced a user shortcut.' }
     foreach ($place in 'Taskbar', 'StartMenu') {
         $restored = $shell.CreateShortcut("$sandbox/$place/Stremio.lnk")

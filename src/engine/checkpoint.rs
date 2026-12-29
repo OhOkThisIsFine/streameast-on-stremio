@@ -7,7 +7,8 @@ use std::time::SystemTime;
 
 // Older workers cannot preserve local numbering and the delivery clock
 // on rollback. Keep new sessions on their current worker in that case.
-const SCHEMA: u32 = 2;
+const URL_CACHE: u32 = 2;
+const SCOPED_CACHE: u32 = 3;
 
 // Instant has no portable process representation. Wall time is only used in
 // transit so time spent copying the checkpoint still consumes playback runway.
@@ -109,6 +110,17 @@ impl Blobs {
     }
 }
 
+// Keep the original URL-only checkpoint key when it identifies one clip.
+// In other cases the local name disambiguates repeated URLs and rescues.
+// Neither a validated media URL nor a local filename contains a newline.
+impl State {
+    fn cache_owner<'a>(&'a self, url: &'a str) -> Option<&'a str> {
+        let mut names = self.cache_owners(url);
+        let first = names.next()?;
+        names.all(|name| name == first).then_some(first)
+    }
+}
+
 impl Engine {
     pub(crate) fn checkpoint(&self) -> Result<Vec<u8>> {
         let reload = self
@@ -118,8 +130,25 @@ impl Engine {
         let state = self.state.lock().unwrap();
         drop(reload);
         let mut blobs = Blobs::default();
+        let mut schema = URL_CACHE;
+        let cache = self
+            .buffer
+            .completed()
+            .into_iter()
+            .map(|((name, url), clip)| {
+                let key = if state.cache_owner(&url) == Some(&name) {
+                    url
+                } else {
+                    // A URL-only worker must decline this transfer rather than
+                    // fetch the current contents of a past clip's URL.
+                    schema = SCOPED_CACHE;
+                    format!("{name}\n{url}")
+                };
+                (key, blobs.save(&clip))
+            })
+            .collect();
         let snapshot = Snapshot {
-            schema: SCHEMA,
+            schema,
             state: &*state,
             backups: state.peers.iter().map(|p| p.backups.clone()).collect(),
             retired: state
@@ -130,12 +159,7 @@ impl Engine {
                     Ok((name.clone(), (url.clone(), end)))
                 })
                 .collect::<Result<_>>()?,
-            cache: self
-                .buffer
-                .completed()
-                .into_iter()
-                .map(|(url, clip)| (url, blobs.save(&clip)))
-                .collect(),
+            cache,
             // Each job credits bytes before publishing its clip under the slot lock.
             // Read after taking that snapshot so all restored clips are counted.
             transferred: self.buffer.transferred.load(Ordering::Relaxed),
@@ -164,7 +188,7 @@ impl Engine {
             .context("missing checkpoint header")?;
         let snapshot: Snapshot<State> = serde_json::from_slice(&data[..line])?;
         ensure!(
-            matches!(snapshot.schema, 1 | SCHEMA),
+            matches!(snapshot.schema, 1 | URL_CACHE | SCOPED_CACHE),
             "incompatible playback checkpoint"
         );
         let mut state = snapshot.state;
@@ -211,9 +235,6 @@ impl Engine {
         buffer
             .transferred
             .store(snapshot.transferred, Ordering::Relaxed);
-        for (url, clip) in snapshot.cache {
-            buffer.seed(url, blobs.clip(clip)?);
-        }
         for (name, clip) in snapshot.edits {
             state.edits.insert(name, blobs.clip(clip)?);
         }
@@ -221,6 +242,16 @@ impl Engine {
         for (name, (url, wall)) in snapshot.retired {
             let end = clock::import(wall).context("invalid retirement clock")?;
             state.retired.insert(name, (url, end));
+        }
+        for (key, clip) in snapshot.cache {
+            let Some((name, url)) = key
+                .split_once('\n')
+                .or_else(|| state.cache_owner(&key).map(|name| (name, key.as_str())))
+            else {
+                // An ambiguous legacy download must not supply a later occurrence.
+                continue;
+            };
+            buffer.seed((name.into(), url.into()), blobs.clip(clip)?);
         }
         // An in-flight comparison belongs to the old process. Reserve its
         // maximum transfer exactly once since we cannot see its final byte count.

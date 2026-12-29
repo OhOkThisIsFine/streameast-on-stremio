@@ -40,6 +40,8 @@ fn staged_update_preserves_older_ports_rejects_bad_builds_and_rolls_back() -> io
     };
     let old = diagnostics()["workerPort"].as_u64().unwrap() as u16;
     assert_ne!(old, server.port());
+    let started = site.root.join("last-started.txt");
+    assert_eq!(fs::read_to_string(&started)?, first);
     let manifest = client.head(format!("{base}/manifest.json")).send().unwrap();
     assert_eq!(manifest.status(), 200);
     assert!(manifest.bytes().unwrap().is_empty());
@@ -81,12 +83,14 @@ fn staged_update_preserves_older_ports_rejects_bad_builds_and_rolls_back() -> io
     site.select(&second)?;
     lookup();
     assert_eq!(diagnostics()["workerPorts"], json!([old]));
+    assert_eq!(fs::read_to_string(&started)?, first);
     fs::rename(staged, worker)?;
     assert_eq!(diagnostics()["workerPorts"], json!([old]));
     lookup();
     let updated = diagnostics();
     let new = updated["workerPort"].as_u64().unwrap() as u16;
     assert_ne!(new, old);
+    assert_eq!(fs::read_to_string(&started)?, second);
     assert_eq!(updated["workerPorts"], json!([new, old]));
     assert!(
         client
@@ -99,6 +103,7 @@ fn staged_update_preserves_older_ports_rejects_bad_builds_and_rolls_back() -> io
     site.select(&first)?;
     lookup();
     assert_eq!(diagnostics()["workerPorts"], json!([old, new]));
+    assert_eq!(fs::read_to_string(&started)?, first);
     drop(server);
     for port in [old, new] {
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());

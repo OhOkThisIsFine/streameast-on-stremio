@@ -48,6 +48,7 @@ try {
     git switch -q main
     git merge -q --ff-only topic
     Assert-Version '2.3.7'
+    git branch parallel-series
     git switch -q -c next-series
     foreach ($path in 'Cargo.toml','Cargo.lock') {
         (Get-Content $path -Raw).Replace('2.3.0','2.4.0') | Set-Content $path -NoNewline
@@ -59,6 +60,20 @@ try {
     Add-Content Cargo.toml @('[dev-dependencies.example]', 'version = "2.4.0"')
     Save-Revision
     Assert-Version '2.4.2'
+    # A topic can try and revert a version bump before being fast-forwarded.
+    foreach ($path in 'Cargo.toml','Cargo.lock') {
+        (Get-Content $path -Raw).Replace('2.4.0','2.5.0') | Set-Content $path -NoNewline
+    }
+    Save-Revision
+    git revert --no-edit HEAD
+    Assert-Version '2.4.4'
+    # Both branches selected the same version. Merging on the topic must
+    # not hide the commits leading up to its own version change.
+    git switch -q parallel-series
+    Save-Revision
+    git cherry-pick next-series
+    git merge -q --no-ff -X theirs main -m 'same series'
+    Assert-Version '2.4.7'
     Write-Host 'Version, retry and merge checks passed.'
 } finally {
     Pop-Location

@@ -147,9 +147,13 @@ impl Job {
     }
 }
 
+// Two positions can use the same origin URL while both are still advertised.
+// The second component keeps mirror and standby attempts independent.
+type Key = (String, String);
+
 pub struct Buffer {
     pub loader: Arc<dyn Loader>,
-    cache: Mutex<HashMap<String, Arc<Job>>>,
+    cache: Mutex<HashMap<Key, Arc<Job>>>,
     pub transferred: Arc<AtomicU64>,
 }
 impl Buffer {
@@ -161,30 +165,33 @@ impl Buffer {
         }
     }
     pub fn retain(&self, keep: &[&str]) {
+        self.retain_if(|url| keep.contains(&url));
+    }
+    pub(crate) fn retain_if(&self, keep: impl Fn(&str) -> bool) {
+        self.cache.lock().unwrap().retain(|(_, url), _| keep(url));
+    }
+    pub(crate) fn evict(&self, name: &str) {
         self.cache
             .lock()
             .unwrap()
-            .retain(|url, _| keep.contains(&url.as_str()));
-    }
-    pub(crate) fn evict(&self, url: &str) {
-        self.cache.lock().unwrap().remove(url);
+            .retain(|(owner, _), _| owner != name);
     }
     #[cfg(feature = "desktop")]
-    pub(crate) fn completed(&self) -> HashMap<String, Clip> {
+    pub(crate) fn completed(&self) -> HashMap<Key, Clip> {
         // Preserve primary-to-rescue aliases. No subscriptions, network reads
         // or waits for prefetch jobs that are still in flight.
         self.cache
             .lock()
             .unwrap()
             .iter()
-            .filter_map(|(url, job)| {
+            .filter_map(|(key, job)| {
                 let slot = job.slot.lock().unwrap();
-                Some((url.clone(), slot.result.as_ref()?.as_ref()?.clone()))
+                Some((key.clone(), slot.result.as_ref()?.as_ref()?.clone()))
             })
             .collect()
     }
     #[cfg(feature = "desktop")]
-    pub(crate) fn seed(&mut self, url: String, clip: Clip) {
+    pub(crate) fn seed(&mut self, key: Key, clip: Clip) {
         let job = Job {
             stop: Arc::default(),
             slot: Arc::new(Mutex::new(Slot {
@@ -192,15 +199,15 @@ impl Buffer {
                 ..Default::default()
             })),
         };
-        self.cache.get_mut().unwrap().insert(url, Arc::new(job));
+        self.cache.get_mut().unwrap().insert(key, Arc::new(job));
     }
-    fn get(&self, url: &str, expired: Option<&AtomicBool>) -> Arc<Job> {
+    fn get(&self, key: &Key, expired: Option<&AtomicBool>) -> Arc<Job> {
         let mut jobs = self.cache.lock().unwrap();
         // A delayed retry may start after a URL expired. Finish the old
         // request privately without reading or repopulating the new cache.
         let shared = !expired.is_some_and(|e| e.load(Ordering::Relaxed));
         if shared
-            && let Some(job) = jobs.get(url)
+            && let Some(job) = jobs.get(key)
             && !matches!(job.slot.lock().unwrap().result, Some(None))
         {
             return job.clone();
@@ -212,9 +219,9 @@ impl Buffer {
             stop: stop.clone(),
         });
         if shared {
-            jobs.insert(url.to_string(), job.clone());
+            jobs.insert(key.clone(), job.clone());
         }
-        let url = url.to_owned();
+        let url = key.1.clone();
         let loader = self.loader.clone();
         let bytes = self.transferred.clone();
         thread::spawn(move || {
@@ -243,7 +250,10 @@ impl Buffer {
         job
     }
     pub fn prefetch(&self, url: &str) {
-        self.get(url, None);
+        self.prefetch_for("", url);
+    }
+    pub(crate) fn prefetch_for(&self, name: &str, url: &str) {
+        self.get(&(name.into(), url.into()), None);
     }
     pub fn fetch(
         &self,
@@ -251,10 +261,14 @@ impl Buffer {
         backup: Option<(&str, Duration)>,
         timeout: Duration,
     ) -> Result<Clip> {
-        self.fetch_for(None, url, backup, timeout)
+        self.fetch_for("", None, url, backup, timeout)
+    }
+    pub(crate) fn fetch_clip(&self, name: &str, url: &str, timeout: Duration) -> Result<Clip> {
+        self.fetch_for(name, None, url, None, timeout)
     }
     pub(crate) fn fetch_for(
         &self,
+        name: &str,
         expired: Option<&AtomicBool>,
         url: &str,
         backup: Option<(&str, Duration)>,
@@ -263,7 +277,8 @@ impl Buffer {
         let start = Instant::now();
         let remaining = || timeout.saturating_sub(start.elapsed());
         let (tx, rx) = mpsc::channel();
-        let first = self.get(url, expired);
+        let primary = (name.to_owned(), url.to_owned());
+        let first = self.get(&primary, expired);
         first.subscribe(&tx, false);
         let alt = backup.filter(|(other, _)| *other != url);
         let wait = alt
@@ -274,10 +289,11 @@ impl Buffer {
             return Ok(clip);
         }
         let Some((other, _)) = alt.filter(|_| !remaining().is_zero()) else {
-            self.forget(url, &first);
+            self.forget(&primary, &first);
             bail!("segment unavailable")
         };
-        let second = self.get(other, expired);
+        let alternate = (name.to_owned(), other.to_owned());
+        let second = self.get(&alternate, expired);
         second.subscribe(&tx, true);
         let pending = if response.is_ok() { 1 } else { 2 };
         for _ in 0..pending {
@@ -286,11 +302,14 @@ impl Buffer {
                     let mut cache = self.cache.lock().unwrap();
                     if from_backup {
                         // A subsequent demand for the primary reuses the validated rescue.
-                        if cache.get(url).is_some_and(|j| Arc::ptr_eq(j, &first)) {
-                            cache.insert(url.to_owned(), second.clone());
+                        if cache.get(&primary).is_some_and(|j| Arc::ptr_eq(j, &first)) {
+                            cache.insert(primary, second.clone());
                         }
-                    } else if cache.get(other).is_some_and(|j| Arc::ptr_eq(j, &second)) {
-                        cache.remove(other);
+                    } else if cache
+                        .get(&alternate)
+                        .is_some_and(|j| Arc::ptr_eq(j, &second))
+                    {
+                        cache.remove(&alternate);
                     }
                     return Ok(clip);
                 }
@@ -298,14 +317,14 @@ impl Buffer {
                 Err(_) => break,
             }
         }
-        self.forget(url, &first);
-        self.forget(other, &second);
+        self.forget(&primary, &first);
+        self.forget(&alternate, &second);
         bail!("segment missed the playback deadline")
     }
-    fn forget(&self, url: &str, job: &Arc<Job>) {
+    fn forget(&self, key: &Key, job: &Arc<Job>) {
         let mut cache = self.cache.lock().unwrap();
-        if cache.get(url).is_some_and(|j| Arc::ptr_eq(j, job)) {
-            cache.remove(url);
+        if cache.get(key).is_some_and(|j| Arc::ptr_eq(j, job)) {
+            cache.remove(key);
         }
     }
 }

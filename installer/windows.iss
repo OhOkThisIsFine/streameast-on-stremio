@@ -56,6 +56,7 @@ Name: "{userprograms}\StreamEast for Stremio"; Filename: "{app}\{#Launcher}"; Pa
 [UninstallDelete]
 Type: files; Name: "{app}\current.txt"
 Type: files; Name: "{app}\previous.txt"
+Type: files; Name: "{app}\last-started.txt"
 Type: files; Name: "{app}\launcher.lock"
 Type: files; Name: "{app}\update.exe"
 Type: files; Name: "{app}\update.part"
@@ -268,7 +269,7 @@ end;
 procedure SelectWorker;
 var
   Current, Previous: String;
-  Old: AnsiString;
+  Old, Started: AnsiString;
 begin
   if NeedsFile('{#Launcher}', '{#LauncherHash}') or
      NeedsFile('{#ReleaseDir}\streameast.exe', '{#WorkerHash}') or
@@ -280,7 +281,12 @@ begin
     if not LoadStringFromFile(Current, Old) then RaiseException('Could not read the selected release.');
     Previous := Lowercase(Trim(String(Old)));
     if Previous = '{#WorkerHash}' then Exit;
-    if not InstalledWorker(Previous) then Previous := '';
+    // A selected worker can pass its file check but fail to start. Prefer
+    // the last one the launcher verified, unless we are reinstalling it.
+    if LoadStringFromFile(ExpandConstant('{app}\last-started.txt'), Started) and
+       (String(Started) <> '{#WorkerHash}') and InstalledWorker(String(Started)) then
+      Previous := String(Started)
+    else if not InstalledWorker(Previous) then Previous := '';
   end;
   // Publish only after every file is ready. Existing sessions can keep reading.
   if not WriteSelection(Current, '{#WorkerHash}') then

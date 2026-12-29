@@ -102,6 +102,9 @@ impl Workers {
             let worker = Worker::start(&self.root, key, &self.client)?;
             self.live.push(worker);
         }
+        // Setup can select another build before this one ever starts. Only a
+        // worker that passed the manifest check is a known working fallback.
+        let _ = std::fs::write(self.root.join("last-started.txt"), key);
         Ok(())
     }
 

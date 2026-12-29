@@ -43,7 +43,7 @@ The production job runs [sign-updates.ps1](../scripts/sign-updates.ps1) after th
 
 Keep a recoverable encrypted backup outside Git. The publisher's local `~/.streameast/updates.dpapi` is a Windows CurrentUser DPAPI backup of the PKCS#8 bytes, tied to that account and machine. Restore the same secret if GitHub loses it. An unplanned key change requires a manual upgrade for existing desktop users.
 
-[Desktop checks](../src/updates.rs) run in a background thread. They accept only a higher stable version and verify the signature over the version, exact package name, length and SHA-256 digest before fetching the tagged installer. The file must match those signed values. [Android](android.md#updates) uses the APK signing identity and increasing version code. No check depends on a running Stremio request.
+[Desktop checks](../src/updates.rs) run in a background thread. They accept only a higher stable version and verify the signature over the version, exact package name, length and SHA-256 digest before fetching the tagged installer. The file must match those signed values. A stalled connection or read times out so later checks can run. [Android](android.md#updates) uses the APK signing identity and increasing version code. No check depends on a running Stremio request.
 
 To disable desktop checks, create an empty `manual-updates.txt` in the corresponding folder before starting the helper. Delete it to resume.
 
@@ -59,7 +59,7 @@ The Linux desktop entry starts the check and uses Zenity for confirmation and po
 
 ### Versioning
 
-`Cargo.toml` and `Cargo.lock` set the starting version for a series. [release-version.ps1](../scripts/release-version.ps1) adds the number of commits reachable since the version change to the patch number. For example, merging two new topic commits with a merge commit advances 2.4.0 to 2.4.3. Counting both parents keeps versions increasing even if main fast-forwards to a merge made on the topic. Set a higher minor or major version in both files to start another series.
+`Cargo.toml` and `Cargo.lock` set the starting version for a series. [release-version.ps1](../scripts/release-version.ps1) adds the number of commits since that package version first appeared in reachable history to the patch number. Reverting a temporary bump on a topic continues the original series rather than restarting it. For example, merging two new topic commits with a merge commit advances 2.4.0 to 2.4.3. If both branches introduced the same series, the larger commit count wins regardless of merge order. Set a higher minor or major version in both files to start another series.
 
 Only disposable runner checkouts are stamped. No bot commit is pushed. Local builds use the source version. A full checkout and forward-only main history keep versions reproducible. Run `pwsh -File scripts/release-version.ps1` to preview a committed revision's tag number.
 

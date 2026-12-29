@@ -142,9 +142,16 @@ impl Peer {
         true
     }
     fn commit(&mut self, loaded: Loaded) {
+        // A relinked sequence is still the same footage. Forgetting its
+        // alignment would let a stalled standby replay the last delivery.
+        let next = &loaded.view;
         if let Some(old) = &self.raw
-            && (loaded.view.window.get(&old.edge().name).is_none()
-                || old.edge().discontinuity != loaded.view.edge().discontinuity)
+            && (old.edge().discontinuity != next.edge().discontinuity
+                || !next
+                    .window
+                    .segments
+                    .iter()
+                    .any(|clip| same_position(clip, old.edge())))
         {
             self.evidence = None;
         }
@@ -152,7 +159,7 @@ impl Peer {
         if self
             .raw
             .as_ref()
-            .is_none_or(|old| old.edge_number() != loaded.view.edge_number())
+            .is_none_or(|old| old.edge_number() != next.edge_number())
         {
             self.advanced = Some(now);
             self.failures = 0;
@@ -249,10 +256,6 @@ struct State {
     expiry: HashMap<String, Arc<AtomicBool>>,
     #[cfg_attr(feature = "desktop", serde(default))]
     fallback_links: HashMap<String, Vec<String>>,
-    // Cache ownership only. Unlike mirrors, another feed must still match
-    // the current alignment evidence before we can use it again.
-    #[cfg_attr(feature = "desktop", serde(default))]
-    standby_links: HashMap<String, Vec<String>>,
     availability: HashMap<String, Duration>,
     shifts: HashMap<String, i64>,
     // Keep the output time for pending GETs and delivered positions alike.
@@ -415,6 +418,7 @@ enum MirrorRequest<'a> {
 }
 
 struct Plan {
+    name: String,
     url: String,
     backup: Option<(String, Duration)>,
     earlier: Vec<String>,
@@ -424,6 +428,7 @@ impl Plan {
     fn fetch(&self, buffer: &Buffer, expired: Option<&AtomicBool>) -> Result<Clip> {
         let started = Instant::now();
         let mut result = buffer.fetch_for(
+            &self.name,
             expired,
             &self.url,
             self.backup.as_ref().map(|(url, t)| (url.as_str(), *t)),
@@ -436,7 +441,7 @@ impl Plan {
             if result.is_ok() || left.is_zero() {
                 break;
             }
-            result = buffer.fetch_for(expired, other, None, left);
+            result = buffer.fetch_for(&self.name, expired, other, None, left);
         }
         result
     }
@@ -592,6 +597,7 @@ impl State {
         earlier.retain(|u| u != url && Some(u.as_str()) != alternate);
         let backup = alternate.map(str::to_owned).or_else(|| earlier.pop());
         Plan {
+            name: name.into(),
             url: url.into(),
             backup: backup.map(|u| (u, delay)),
             earlier,
@@ -599,7 +605,7 @@ impl State {
         }
     }
 
-    fn plan(&mut self, segment: &Segment, url: &str, target: f64) -> Plan {
+    fn plan(&self, segment: &Segment, url: &str, target: f64) -> Plan {
         let current = self.active.expect("published playlist");
         let primary = &self.peers[current];
         let alternate = self
@@ -620,7 +626,6 @@ impl State {
                     .then_with(|| a.1.transfer.total_cmp(&b.1.transfer))
             });
         if let Some((i, p, proof, other)) = alternate {
-            remember_link(&mut self.standby_links, &segment.name, other.clone());
             let favor = self.preferred == Some(i)
                 || primary.failures > 0
                 || (primary.transfer >= segment.duration
@@ -696,8 +701,37 @@ impl State {
         self.pending = !self.failed_segments.is_empty();
     }
 
+    // A mirror may be the only working link for a position. Count a URL
+    // shared with another position even if it is no longer the primary link.
+    fn cache_owners<'a>(&'a self, url: &'a str) -> impl Iterator<Item = &'a str> {
+        self.view
+            .iter()
+            .flat_map(|v| &v.links)
+            .chain(self.retired.iter().map(|(name, (url, _))| (name, url)))
+            .filter_map(move |(name, link)| (link == url).then_some(name.as_str()))
+            .chain(self.fallback_links.iter().filter_map(move |(name, links)| {
+                links
+                    .iter()
+                    .any(|link| link == url)
+                    .then_some(name.as_str())
+            }))
+    }
+
+    // Once a URL is reused, refetching it cannot recover the older bytes.
+    // Keep those downloads until their individual positions expire.
+    fn retain_downloads(&self, buffer: &Buffer, keep: &[&str]) {
+        buffer.retain_if(|url| {
+            if keep.contains(&url) {
+                return true;
+            }
+            let mut names = self.cache_owners(url);
+            let first = names.next();
+            names.any(|name| Some(name) != first)
+        });
+    }
+
     fn prune(&mut self, buffer: &Buffer) {
-        self.retired.retain(|name, (url, end)| {
+        self.retired.retain(|name, (_, end)| {
             if Instant::now() < *end {
                 return true;
             }
@@ -706,7 +740,7 @@ impl State {
             if let Some(expired) = self.expiry.remove(name) {
                 expired.store(true, Ordering::Relaxed);
             }
-            buffer.evict(url);
+            buffer.evict(name);
             if !self.readers.contains_key(name) {
                 self.shifts.remove(name);
                 self.estimates.remove(name);
@@ -714,12 +748,7 @@ impl State {
                 self.retired_timeline.remove(name);
                 self.startup_offsets.remove(name);
             }
-            // Downloads can also be cached under a mirror or standby URL.
-            for links in [&mut self.fallback_links, &mut self.standby_links] {
-                for url in links.remove(name).unwrap_or_default() {
-                    buffer.evict(&url);
-                }
-            }
+            self.fallback_links.remove(name);
             self.edits.remove(name);
             false
         });
@@ -1262,9 +1291,6 @@ impl State {
             let available = self.availability.entry(item.name.clone()).or_default();
             *available = (*available).max(span);
         }
-        // A speculative successor may never have been published.
-        self.standby_links
-            .retain(|name, _| view.links.contains_key(name) || self.retired.contains_key(name));
         self.relinked
             .retain(|s| *s == self.last || view.links.contains_key(s));
         self.used.retain(|s| view.links.contains_key(s));
@@ -1762,7 +1788,10 @@ impl Engine {
         let view = view.startup();
         let first = view.start_segment();
         let url = &view.links[&first.name];
-        match self.buffer.fetch(url, None, interval(view.window.target)) {
+        match self
+            .buffer
+            .fetch_clip(&first.name, url, interval(view.window.target))
+        {
             Ok(clip) => {
                 // A failed live mirror must leave the validated recording cached.
                 self.buffer.retain(&[url]);
@@ -1901,7 +1930,11 @@ impl Engine {
             };
             drop(s);
             self.buffer
-                .fetch(&view.links[&item.name], None, interval(view.window.target))
+                .fetch_clip(
+                    &item.name,
+                    &view.links[&item.name],
+                    interval(view.window.target),
+                )
                 .ok()
         })?;
         Some(view)
@@ -2247,8 +2280,10 @@ impl Engine {
                 }
             } else {
                 // Keep the last good page when the successor isn't playable yet.
-                self.buffer
-                    .retain(&[&previous.links[&previous.edge().name]]);
+                self.state
+                    .lock()
+                    .unwrap()
+                    .retain_downloads(&self.buffer, &[&previous.links[&previous.edge().name]]);
                 return Ok(previous.player_body());
             }
         }
@@ -2258,9 +2293,11 @@ impl Engine {
         s.retain_failures(|name| next.links.contains_key(name));
         if let Some(item) = next.window.following(&s.last) {
             let plan = s.plan(item, &next.links[&item.name], next.window.target);
-            self.buffer
-                .retain(&[&next.links[&s.last], &plan.url, &next.links[&item.name]]);
-            self.buffer.prefetch(&plan.url);
+            s.retain_downloads(
+                &self.buffer,
+                &[&next.links[&s.last], &plan.url, &next.links[&item.name]],
+            );
+            self.buffer.prefetch_for(&plan.name, &plan.url);
         }
         Ok(s.publish(next))
     }
@@ -2347,9 +2384,9 @@ impl Engine {
         if let Some(p) = &ahead {
             keep.push(&p.url);
         }
-        self.buffer.retain(&keep);
+        s.retain_downloads(&self.buffer, &keep);
         if let Some(p) = ahead {
-            self.buffer.prefetch(&p.url);
+            self.buffer.prefetch_for(&p.name, &p.url);
         }
         let compare = view.window.live && !s.edits.contains_key(name);
         drop(s);
@@ -2396,7 +2433,7 @@ impl Engine {
             s.view.as_ref()?.links.get(name)?.clone()
         };
         if current != original
-            && let Ok(clip) = self.buffer.fetch(&current, None, timeout)
+            && let Ok(clip) = self.buffer.fetch_clip(name, &current, timeout)
         {
             return Some(clip);
         }
@@ -2428,7 +2465,7 @@ impl Engine {
                 return None;
             }
             self.buffer
-                .fetch(&view.links[&item.name], None, timeout)
+                .fetch_clip(&item.name, &view.links[&item.name], timeout)
                 .ok()
         })
     }
@@ -2798,10 +2835,12 @@ impl Engine {
                     let mut switch =
                         Switch::new(Some(&previous.window), &fresh.window, start, seamless)?;
                     let mut local = project(&switch)?;
-                    let first = &local.links[&local.window.segments[0].name];
-                    let clip = self
-                        .buffer
-                        .fetch(first, None, interval(fresh.window.target))?;
+                    let name = &local.window.segments[0].name;
+                    let clip = self.buffer.fetch_clip(
+                        name,
+                        &local.links[name],
+                        interval(fresh.window.target),
+                    )?;
                     if seamless
                         && !next_pts.is_some_and(|pts| timing::continues(&clip.bytes, shift, pts))
                     {
@@ -2900,8 +2939,10 @@ impl Engine {
                 } else {
                     s.counters.emergency += 1;
                 }
-                self.buffer
-                    .retain(&[&local.links[&local.window.segments[0].name]]);
+                s.retain_downloads(
+                    &self.buffer,
+                    &[&local.links[&local.window.segments[0].name]],
+                );
                 let body = s.publish(local);
                 // Keep the last delivered time across switches until a new
                 // clip actually reaches the player.

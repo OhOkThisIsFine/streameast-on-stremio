@@ -5,24 +5,32 @@ param([string]$Archive, [switch]$Build)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
-function ConvertTo-SearchText([byte[]]$Bytes) {
-    # A one-to-one byte mapping preserves embedded paths. Removing NULs covers UTF-16.
-    [Text.Encoding]::GetEncoding(28591).GetString($Bytes).Replace("`0", '').ToLowerInvariant().
-        Replace('\', '/').Replace('%5c', '/').Replace('%2f', '/')
+function ConvertTo-SearchText([string]$Text) {
+    $Text.Replace("`0", ' ').ToLowerInvariant().Replace('\', '/').Replace('%5c', '/').Replace('%2f', '/')
 }
 
 $prefixes = foreach ($path in $root, $HOME, $env:USERPROFILE, $env:CARGO_HOME, $env:RUSTUP_HOME) {
     if (!$path) { continue }
     $full = [IO.Path]::GetFullPath($path)
     if ($full -eq [IO.Path]::GetPathRoot($full)) { continue }
-    foreach ($encoding in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode, [Text.Encoding]::BigEndianUnicode) {
-        ConvertTo-SearchText $encoding.GetBytes($full)
-    }
+    ConvertTo-SearchText $full
 }
 $prefixes = $prefixes | Sort-Object -Unique
 
 function Assert-NoLocalPath([byte[]]$Bytes, [string]$Label) {
-    $text = ConvertTo-SearchText $Bytes
+    Assert-CleanText ([Text.Encoding]::UTF8.GetString($Bytes)) $Label
+    if ([Array]::IndexOf($Bytes, [byte]0) -lt 0) { return }
+    # UTF-16 strings can start at either byte alignment inside an executable.
+    # Decode code units before interpreting a NUL as a string boundary.
+    foreach ($encoding in [Text.Encoding]::Unicode, [Text.Encoding]::BigEndianUnicode) {
+        foreach ($offset in 0, 1) {
+            Assert-CleanText ($encoding.GetString($Bytes, $offset, $Bytes.Length - $offset)) $Label
+        }
+    }
+}
+
+function Assert-CleanText([string]$Text, [string]$Label) {
+    $text = ConvertTo-SearchText $Text
     # A public URL may include /users or /home as an ordinary path component.
     if ($text -cmatch '(?:[a-z]:/+(?:users|documents and settings)|/(?:users|home))/+[^/\s](?<!https?://[^\s"''<>]*)') {
         throw "Local path detected in $Label."

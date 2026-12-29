@@ -39,6 +39,11 @@ try {
         $env:CARGO_HOME = 'C:\' + 'user'
         [IO.File]::WriteAllText($tracked, 'C:\Users https://example.org/users/alice')
         & $check
+        foreach ($encoding in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode, [Text.Encoding]::BigEndianUnicode) {
+            [IO.File]::WriteAllBytes($worker, $encoding.GetBytes("$env:CARGO_HOME`0next"))
+            Assert-Rejected { & $check } 'Local path detected'
+        }
+        [IO.File]::WriteAllText($worker, 'fixture')
         [IO.File]::WriteAllText($tracked, "$env:CARGO_HOME\project")
         Assert-Rejected { & $check } 'Local path detected'
         [IO.File]::WriteAllText($tracked, 'fixture')
@@ -51,9 +56,14 @@ try {
 
     $win = 'C:\Users' + '\example-person\cache'
     $unix = '/home' + '/example-person'
-    foreach ($path in $win, $unix, [uri]::EscapeDataString($win), [uri]::EscapeDataString($unix)) {
+    # A UTF-16 character can start with a zero byte next to a separator.
+    $wide = 'C:\Users' + '\一example\cache'
+    foreach ($path in $win, $unix, $wide, [uri]::EscapeDataString($win), [uri]::EscapeDataString($unix)) {
         foreach ($encoding in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode, [Text.Encoding]::BigEndianUnicode) {
-            [IO.File]::WriteAllBytes($setup, $encoding.GetBytes($path))
+            # Offset the wide example by one byte to exercise unaligned strings.
+            $bytes = $encoding.GetBytes($path)
+            if ($path -eq $wide) { $bytes = [byte[]]@(1) + $bytes }
+            [IO.File]::WriteAllBytes($setup, $bytes)
             Assert-Rejected { & $check -Archive $archive -Build } 'Local path detected'
             if (Test-Path -LiteralPath $archive) { throw 'Packaged a local path.' }
         }

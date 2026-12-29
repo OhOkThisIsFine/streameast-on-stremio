@@ -219,7 +219,8 @@ fn check(root: &Path, after: &mut Version) -> Result<bool> {
     #[cfg(unix)]
     let name = filename()?;
 
-    let client = Client::builder().https_only(true).timeout(None).build()?;
+    // Keep reqwest's blocking I/O timeout: a stalled read must not stop later checks.
+    let client = Client::builder().https_only(true).build()?;
     let feed: Feed = serde_json::from_reader(
         client
             .get(format!(

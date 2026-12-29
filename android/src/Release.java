@@ -2,6 +2,8 @@ package local.streameast;
 
 import java.io.*;
 import java.math.BigInteger;
+import java.net.URL;
+import java.net.URLConnection;
 import java.security.*;
 
 // Android's integer version code controls upgrades. The tag only names the download.
@@ -24,6 +26,16 @@ final class Release {
         if (installed <= 1 || code <= installed || size <= 0 || !sha256.matches("[a-f0-9]{64}")
                 || !version.matches("[0-9]+\\.[0-9]+\\.[0-9]+")) return null;
         return new Release(version, code, size, sha256);
+    }
+
+    static URLConnection connection(String url) throws IOException {
+        // Match reqwest 0.12's blocking client default on desktop. Bound each
+        // idle read, not the time to download the whole APK.
+        int timeoutMs = 30_000;
+        URLConnection request = new URL(url).openConnection();
+        request.setConnectTimeout(timeoutMs);
+        request.setReadTimeout(timeoutMs);
+        return request;
     }
 
     String url() {

@@ -9,7 +9,6 @@ import android.provider.Settings;
 import android.view.View;
 import android.widget.*;
 import java.io.*;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.*;
 import java.util.stream.Collectors;
@@ -59,7 +58,7 @@ public final class Updates extends BroadcastReceiver {
     }
 
     private static Release check(long installed) {
-        try (InputStream in = new URL(Release.BASE + "latest/download/StreamEast-updates.json").openStream();
+        try (InputStream in = Release.connection(Release.BASE + "latest/download/StreamEast-updates.json").getInputStream();
              BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
             JSONObject feed = new JSONObject(reader.lines().collect(Collectors.joining("\n")));
             JSONObject apk = feed.getJSONObject("files").getJSONObject(Release.APK);
@@ -118,7 +117,8 @@ public final class Updates extends BroadcastReceiver {
     private static void install(Context app, Release release) throws Exception {
         File apk = new File(app.getCacheDir(), Release.APK);
         try {
-            try (InputStream in = new URL(release.url()).openStream(); OutputStream out = new FileOutputStream(apk)) {
+            try (InputStream in = Release.connection(release.url()).getInputStream();
+                 OutputStream out = new FileOutputStream(apk)) {
                 release.download(in, out);
             }
             PackageManager pm = app.getPackageManager();

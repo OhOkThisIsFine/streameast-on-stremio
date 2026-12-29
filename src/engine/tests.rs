@@ -228,7 +228,10 @@ fn assert_rescue_expires(feeds: &Feeds, engine: &Arc<Engine>, name: &str) {
     }
     feeds.reset_at.store(101, Ordering::Relaxed);
     let url = SECONDARY.replace("list.m3u8", "101.ts");
-    let fresh = engine.buffer.fetch(&url, None, SOCKET_TIMEOUT).unwrap();
+    let fresh = engine
+        .buffer
+        .fetch_clip(name, &url, SOCKET_TIMEOUT)
+        .unwrap();
     assert_eq!(timing::first_video(&fresh.bytes), Some(0));
 }
 
@@ -670,7 +673,12 @@ fn restore_rechecks_idle_deadline_and_preserves_lookahead_accounting() {
     engine.buffer.prefetch(url);
     let clip = engine.buffer.fetch(url, None, SOCKET_TIMEOUT).unwrap();
     let restored = Engine::restore(&engine.checkpoint().unwrap(), feeds.clone()).unwrap();
-    assert!(restored.buffer.completed().contains_key(url));
+    assert!(
+        restored
+            .buffer
+            .completed()
+            .contains_key(&(String::new(), url.into()))
+    );
     assert!(restored.status()["mediaBytes"].as_u64().unwrap() >= before + clip.bytes.len() as u64);
     // Model a worker that became ready after the old session's deadline.
     engine.state.lock().unwrap().last_access = Some(Instant::now() - interval(17.0 * DURATION));
@@ -1359,6 +1367,21 @@ fn segment_head_can_check_a_mirror_without_starting_a_switch() {
         if expire {
             assert_rescue_expires(&feeds, &engine, next);
         } else {
+            // An older worker saved HEAD rescues by mirror URL alone.
+            // The first GET after the transfer cannot rely on either server.
+            struct Offline;
+            impl Loader for Offline {
+                fn read(&self, _: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+                    bail!("offline")
+                }
+            }
+            let data = engine.checkpoint().unwrap();
+            let line = data.iter().position(|b| *b == b'\n').unwrap();
+            let header: Value = serde_json::from_slice(&data[..line]).unwrap();
+            let mirror = SECONDARY.replace("list.m3u8", "101.ts");
+            assert_eq!(header["schema"], 2);
+            assert!(header["cache"].get(&mirror).is_some());
+            let engine = Engine::restore(&data, Arc::new(Offline)).unwrap();
             assert_eq!(head.len(), engine.segment(next).unwrap().len());
         }
     }
@@ -1453,7 +1476,7 @@ fn a_live_mirror_switch_keeps_usable_original_clip_links() {
             // already downloaded original is still valid for this request.
             let cached = engine
                 .buffer
-                .fetch(&original_url, None, SOCKET_TIMEOUT)
+                .fetch_clip(newest, &original_url, SOCKET_TIMEOUT)
                 .unwrap();
             *feeds.on_backup_clip.lock().unwrap() = Some(Box::new(expire(older)));
             let bytes = read();
@@ -1467,7 +1490,7 @@ fn a_live_mirror_switch_keeps_usable_original_clip_links() {
         feeds.reset_at.store(102, Ordering::Relaxed);
         let fresh = engine
             .buffer
-            .fetch(&original_url, None, SOCKET_TIMEOUT)
+            .fetch_clip(newest, &original_url, SOCKET_TIMEOUT)
             .unwrap();
         assert_eq!(timing::first_video(&fresh.bytes), Some(0));
     }
@@ -1674,23 +1697,52 @@ fn a_reused_url_after_retirement_cannot_return_a_previous_broadcast() {
             Ok(body.into_bytes())
         }
     }
-    let source = Arc::new(Paused::default());
-    let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
-    let page = engine.playlist().unwrap();
-    let old = page.lines().last().unwrap();
-    assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
-    source.0.store(12, Ordering::Relaxed);
-    engine.playlist().unwrap();
-    assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
-    engine.state.lock().unwrap().retired.get_mut(old).unwrap().1 = Instant::now();
-    source.0.store(36, Ordering::Relaxed);
-    let page = engine.playlist().unwrap();
-    let new = page.lines().find(|s| s.ends_with(".ts")).unwrap();
-    assert_ne!(old, new);
-    assert!(engine.segment(old).is_err());
-    assert_eq!(engine.segment(new).unwrap().last(), Some(&36));
-    assert_eq!(engine.segment(new).unwrap().last(), Some(&36));
-    assert_eq!(source.1.load(Ordering::Relaxed), 2);
+    for expire_first in [true, false] {
+        let source = Arc::new(Paused::default());
+        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], source.clone());
+        let page = engine.playlist().unwrap();
+        let old = page.lines().last().unwrap();
+        assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
+        source.0.store(12, Ordering::Relaxed);
+        engine.playlist().unwrap();
+        assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
+        let expire = |engine: &Engine| {
+            engine.state.lock().unwrap().retired.get_mut(old).unwrap().1 = Instant::now();
+        };
+        if expire_first {
+            expire(&engine);
+        }
+        source.0.store(36, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        let new = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+        assert_ne!(old, new);
+        if !expire_first {
+            // Both positions remain readable, including across a worker transfer.
+            assert_eq!(engine.read_segment(new, false).unwrap().last(), Some(&36));
+            assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
+        }
+        #[cfg(feature = "desktop")]
+        let engine = {
+            let data = engine.checkpoint().unwrap();
+            if !expire_first {
+                let line = data.iter().position(|b| *b == b'\n').unwrap();
+                let header: Value = serde_json::from_slice(&data[..line]).unwrap();
+                // A URL-only worker must reject this transfer, not replay the new clip.
+                assert_eq!(header["schema"], 3);
+            }
+            Engine::restore(&data, source.clone()).unwrap()
+        };
+        assert_eq!(engine.segment(new).unwrap().last(), Some(&36));
+        if !expire_first {
+            let next = page.lines().filter(|s| s.ends_with(".ts")).nth(1).unwrap();
+            engine.segment(next).unwrap();
+            assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
+            expire(&engine);
+        }
+        assert!(engine.segment(old).is_err());
+        assert_eq!(engine.segment(new).unwrap().last(), Some(&36));
+        assert_eq!(source.1.load(Ordering::Relaxed), 2);
+    }
 }
 
 #[test]
@@ -2296,6 +2348,28 @@ fn a_failed_or_stale_probe_keeps_the_verified_position() {
         late(&e, 0.0);
         assert!(e.playlist().is_err());
     }
+}
+
+#[test]
+fn relinking_a_verified_standby_does_not_make_its_last_clip_new() {
+    let (feeds, engine) = playing_with_verified_peer(100);
+    let renamed = Relinked::with_times(
+        format!(
+            "#EXT-X-MEDIA-SEQUENCE:100\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00Z\n\
+             #EXTINF:{DURATION},\nhttps://cdn.embedse.com/100.ts\n"
+        ),
+        [100 * TICKS],
+    );
+    let page = Loaded::load(renamed.as_ref(), &SECONDARY.into(), 1).unwrap();
+    let view = {
+        let mut s = engine.state.lock().unwrap();
+        assert!(s.update_standby(1, Ok(page)));
+        s.view.clone().unwrap()
+    };
+    assert!(engine.handoff(0, &view, "stalled").is_err());
+    assert_eq!(feeds.backup_clips.load(Ordering::Relaxed), 0);
+    feeds.backup.store(101, Ordering::Relaxed);
+    engine.handoff(0, &view, "stalled").unwrap();
 }
 
 #[test]

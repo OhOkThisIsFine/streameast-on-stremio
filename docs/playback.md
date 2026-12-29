@@ -58,15 +58,15 @@ Open [local diagnostics](http://127.0.0.1:7000/diagnostics.json) while the helpe
 
 ## Updates
 
-The Windows installer stages a separate worker and private Node runtime for each build. The launcher checks the selected worker’s hash and manifest before sending new lookups to it. If startup fails it can use the previous worker.
+The Windows installer stages a separate worker and private Node runtime for each build. The launcher checks the selected worker’s hash and manifest before sending new lookups to it. If startup fails it can use the previous worker. Setup prefers the last worker the launcher successfully started as the fallback, after rechecking its hash.
 
 Windows setup keeps older launchers until uninstall because copied or pinned shortcuts can still point to them. It cleans up unused worker directories separately.
 
-Since 2.1.0, the worker keeps the same local playback URL and transfers the feed, playlist, clocks and cached segments to a compatible replacement through private process pipes. If playback advances during transfer, it retries with fresh state. The current stream stays with its worker if the transfer fails, an older playlist uses one local link for several playback positions, or a rollback target cannot preserve the playback state or handle HTTP HEAD requests without advancing playback. The launcher itself updates on the next desktop start.
+Since 2.1.0, the worker keeps the same local playback URL and transfers the feed, playlist, clocks and cached segments to a compatible replacement through private process pipes. If playback advances during transfer, it retries with fresh state. The current stream stays with its worker if the transfer fails, an older playlist uses one local link for several playback positions, or a rollback target cannot preserve the playback state or handle HTTP HEAD requests without advancing playback. This includes older targets that cannot distinguish two cached clips with the same upstream URL. The launcher itself updates on the next desktop start.
 
 The helper waits for active playlist and media reads to finish before expiring playback. Each successful playlist response keeps the session available for another playlist window, even if the stream has stalled. If the player and the source have different windows, the longer one sets the session lifetime.
 
-A clip that expires during a download keeps its timestamp correction for that request. New requests for the expired clip fail. Expiry drops downloads from mirrors and verified standby feeds, including those used only for a late request or a length check. The helper can reuse the same verified download until that clip expires, even if another clip expires during a retry. It rechecks standby alignment before fetching another clip from that feed. A late retry can finish but cannot refill the cache with old footage.
+Two playback positions can share an upstream URL without sharing a cached download. A clip that expires during a download keeps its timestamp correction for that request. New requests for the expired clip fail. Expiry drops downloads from mirrors and verified standby feeds, including those used only for a late request or a length check. The helper can reuse the same verified download until that clip expires, even if another clip expires during a retry. It rechecks standby alignment before fetching another clip from that feed. A late retry can finish but cannot refill the cache with old footage.
 
 Once playback and previously advertised segments expire, the helper releases the sources and any replacement playback process. On all platforms, reopening the same playlist URL then starts a fresh source lookup and playback clock.
 

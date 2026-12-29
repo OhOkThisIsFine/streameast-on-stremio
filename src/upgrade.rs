@@ -168,10 +168,10 @@ impl Playback {
     }
 
     pub fn segment_head(&self, name: &str) -> Result<Bytes> {
-        match &*self.engine() {
+        self.request(|engine| match engine {
             Backend::Local(e) => e.segment_head(name),
             Backend::Child(e) => Ok(e.call(pipe::SEGMENT_HEAD, name.as_bytes())?.into()),
-        }
+        })
     }
 
     pub fn active(&self) -> bool {
@@ -326,6 +326,16 @@ impl Playback {
 
 #[test]
 fn expiry_preserves_the_clock_during_a_segment_read() {
+    check_expiry_during_read(false);
+}
+
+#[test]
+fn expiry_preserves_the_clock_during_a_length_check() {
+    check_expiry_during_read(true);
+}
+
+#[cfg(test)]
+fn check_expiry_during_read(head: bool) {
     use crate::{buffer::Loader, catalog::SOCKET_TIMEOUT, provider::Broadcast, timing};
     use std::sync::{atomic::AtomicBool, mpsc};
 
@@ -368,12 +378,25 @@ fn expiry_preserves_the_clock_during_a_segment_read() {
     // Segment 1 is prefetched. Only a player request can start segment 2.
     let last = names.next_back().unwrap();
     thread::scope(|scope| {
-        let pending = scope.spawn(|| playback.segment(last).unwrap());
+        let pending = scope.spawn(|| {
+            if head {
+                playback.segment_head(last).unwrap()
+            } else {
+                playback.segment(last).unwrap()
+            }
+        });
         reading.recv_timeout(SOCKET_TIMEOUT).unwrap();
         thread::sleep(engine.expires_in().unwrap());
         playback.expire();
         release.send(()).unwrap();
-        assert_eq!(timing::first_video(&pending.join().unwrap()), Some(2));
+        let mut data = pending.join().unwrap();
+        assert!(engine.active(), "expiry reset playback during a read");
+        if head {
+            // Checking the length neither consumes the clip nor resets the clock.
+            assert_eq!(playback.status()["deliveredBytes"], timing::PACKET);
+            data = playback.segment(last).unwrap();
+        }
+        assert_eq!(timing::first_video(&data), Some(2));
     });
     thread::sleep(engine.expires_in().unwrap());
     playback.expire();

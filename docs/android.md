@@ -26,7 +26,7 @@ The local Windows build reads `~/.android/streameast-release/app.p12` and `passw
 
 ## Updates
 
-Opening a release build checks GitHub’s latest `StreamEast-updates.json` in the background. Debug builds skip this check. A higher version code reveals **Update** without moving focus. Choose it between games. If asked, allow StreamEast to install apps, return and choose **Update** again. Older Fire TV devices use the global **Apps from Unknown Sources** switch.
+Opening a release build checks GitHub’s latest `StreamEast-updates.json` in the background. Debug builds skip this check. A stalled network read times out without limiting the total download time. Reopen the app to check again. A higher version code reveals **Update** without moving focus. Choose it between games. If asked, allow StreamEast to install apps, return and choose **Update** again. Older Fire TV devices use the global **Apps from Unknown Sources** switch.
 
 The app downloads the selected release’s APK after confirmation. It checks the size, SHA-256 digest, package ID and version before submitting the APK to Android’s package installer, which enforces signing identity. Installing stops the helper. Reopen StreamEast afterwards.
 

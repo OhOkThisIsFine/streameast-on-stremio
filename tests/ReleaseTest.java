@@ -8,6 +8,8 @@ public final class ReleaseTest {
     private static final String APP = "local.streameast";
 
     public static void main(String[] args) throws Exception {
+        var request = Release.connection("http://127.0.0.1/fixture");
+        assert request.getConnectTimeout() > 0 && request.getReadTimeout() > 0;
         Release release = Release.newer(99, "2.5.10", 100, 3, ABC);
         assert release.url().equals("https://github.com/OhOkThisIsFine/streameast-on-stremio/"
                 + "releases/download/v2.5.10/StreamEast-Android.apk");
