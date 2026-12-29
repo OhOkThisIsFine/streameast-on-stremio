@@ -2243,6 +2243,64 @@ fn a_verified_handoff_reuses_a_download_from_two_feeds_back() {
     assert_eq!(engine.segment(name).unwrap().last(), Some(&0));
 }
 
+fn switch_after_move(
+    initial: &'static str,
+    moved: &'static str,
+    evict: bool,
+) -> (Arc<Engine>, Result<String>) {
+    let (feed, engine, _, replacement) = verified_handoff(initial, initial);
+    let current = replacement.lines().find(|s| s.ends_with(".ts")).unwrap();
+    let clip = engine.segment(current).unwrap();
+    // A length probe caches position 12 without advancing playback beyond B.
+    let next = replacement.lines().last().unwrap();
+    assert_eq!(engine.read_segment(next, false).unwrap().last(), Some(&0));
+    *feed.mirror.lock().unwrap() = (10, moved);
+    engine.playlist().unwrap();
+    if evict {
+        engine.buffer.retain(&[]);
+    }
+    #[cfg(feature = "desktop")]
+    let engine = Engine::restore(&engine.checkpoint().unwrap(), feed.clone()).unwrap();
+    add_verified_feed(&feed, &engine, THIRD_FEED, 1, &clip);
+    // The third playlist still advertises the old URL at 12. At the
+    // origin, C has gone offline and D already serves position 13.
+    feed.deny_c.store(true, Ordering::Relaxed);
+    *feed.mirror.lock().unwrap() = (13, "");
+    let page = engine.playlist();
+    (engine, page)
+}
+
+#[test]
+fn a_verified_handoff_keeps_a_proven_copy_when_the_origin_changes() {
+    let (engine, page) = switch_after_move("ABD", "ABED", false);
+    let page = page.unwrap();
+    assert_eq!(engine.status()["activeSource"], 3);
+    let name = page.lines().last().unwrap();
+    assert_eq!(engine.segment(name).unwrap().last(), Some(&0));
+    // Reusing a trustworthy copy is not proof the URL itself returned.
+    engine.buffer.retain(&[]);
+    if let Ok(bytes) = engine.segment(name) {
+        assert_ne!(bytes.last(), Some(&13), "retried position 12 as 13");
+    }
+}
+
+#[test]
+fn a_verified_handoff_keeps_a_proven_copy_when_the_origin_disappears() {
+    let (engine, page) = switch_after_move("ABC", "ABEC", false);
+    let page = page.unwrap();
+    assert_eq!(engine.status()["activeSource"], 3);
+    assert_eq!(
+        engine.segment(page.lines().last().unwrap()).unwrap().last(),
+        Some(&0)
+    );
+}
+
+#[test]
+fn a_verified_handoff_cannot_substitute_newer_footage_after_eviction() {
+    let (engine, _) = switch_after_move("ABD", "ABED", true);
+    assert_ne!(engine.status()["activeSource"], 3);
+}
+
 fn check_handoff_rescue(discover: bool) {
     let (feed, engine, page, replacement) = verified_handoff("ABC", "ABX");
     let original = page.lines().last().unwrap();

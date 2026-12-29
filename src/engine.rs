@@ -1526,6 +1526,10 @@ impl State {
 
     fn publish(&mut self, view: View, buffer: &Buffer) -> String {
         self.observe_links(buffer, &view.links, true);
+        self.publish_observed(view)
+    }
+
+    fn publish_observed(&mut self, view: View) -> String {
         let now = Instant::now();
         if let Some(old) = self.view.take() {
             self.preserve_timing(&old, &view);
@@ -1563,6 +1567,59 @@ impl State {
         body
     }
 
+    // A completed job can predate a move or contain the intervening clip.
+    // Require proof only for that URL, not the position's other encodings.
+    fn accepts_copy(
+        &self,
+        name: &str,
+        clip: &Clip,
+        request: Option<&ReadRequest>,
+        digest: impl FnOnce() -> [u8; 32],
+    ) -> bool {
+        let interrupted = request.is_some_and(|read| {
+            self.pending_reads
+                .get(name)
+                .and_then(|pending| pending.urls.get(&clip.url))
+                .is_some_and(|since| *since > read.generation)
+        });
+        let displaced = self
+            .reassigned
+            .get(name)
+            .is_some_and(|set| set.contains(&clip.url));
+        !(interrupted || displaced)
+            || self
+                .served
+                .get(name)
+                .is_some_and(|proofs| proofs.contains(&digest()))
+    }
+
+    fn accepts_download(&self, name: &str, clip: &Clip) -> bool {
+        self.accepts_copy(name, clip, None, || Sha256::digest(&clip.bytes).into())
+    }
+
+    // A new name for the same full clip inherits both sides of the check:
+    // which URLs moved and which copies are still safe at those URLs.
+    fn inherit_position(&mut self, prior: &str, name: &str) {
+        let position = self
+            .matched_clips
+            .entry(prior.to_owned())
+            .or_insert_with(|| prior.to_owned())
+            .clone();
+        self.matched_clips.insert(name.to_owned(), position);
+        if let Some(moved) = self.reassigned.get(prior).cloned() {
+            self.reassigned
+                .entry(name.to_owned())
+                .or_default()
+                .extend(moved);
+        }
+        if let Some(proofs) = self.served.get(prior).cloned() {
+            self.served
+                .entry(name.to_owned())
+                .or_default()
+                .extend(proofs);
+        }
+    }
+
     fn reuse_download(&self, buffer: &Buffer, name: &str, url: &str) {
         self.share_download(buffer, name, name, url);
     }
@@ -1572,13 +1629,10 @@ impl State {
     // even when the immediately preceding feed used a different URL.
     fn share_download(&self, buffer: &Buffer, known: &str, target: &str, url: &str) {
         let share = |source: &str| {
-            if source != target
-                && !self
-                    .reassigned
-                    .get(source)
-                    .is_some_and(|urls| urls.contains(url))
-            {
-                buffer.share_clip(source, target, url);
+            if source != target {
+                buffer.share_clip(source, target, url, |clip| {
+                    self.accepts_download(source, clip)
+                });
             }
         };
         let Some(position) = self.matched_clips.get(known) else {
@@ -2668,20 +2722,7 @@ impl Engine {
                     && std::ptr::eq(link.lifetime.as_ptr(), Arc::as_ptr(&read.lifetime))
             }) || read.lifetime.expected.lock().unwrap().contains(&digest)
         } else {
-            let interrupted = request.is_some_and(|read| {
-                s.pending_reads
-                    .get(name)
-                    .and_then(|pending| pending.urls.get(&clip.url))
-                    .is_some_and(|since| *since > read.generation)
-            });
-            let displaced = s
-                .reassigned
-                .get(name)
-                .is_some_and(|set| set.contains(&clip.url));
-            !(interrupted || displaced)
-                || s.served
-                    .get(name)
-                    .is_some_and(|proofs| proofs.contains(&digest))
+            s.accepts_copy(name, clip, request, || digest)
         };
         if !valid {
             bail!("retired clip URL was reassigned")
@@ -3286,16 +3327,31 @@ impl Engine {
                         Switch::new(Some(&previous.window), &fresh.window, start, seamless)?;
                     let mut local = project(&switch)?;
                     let name = &local.window.segments[0].name;
-                    if let Some(&known) = start.and_then(|item| prior_names.get(&item.name)) {
+                    let known = start.and_then(|item| {
+                        let &prior = prior_names.get(&item.name)?;
                         let s = self.state.lock().unwrap();
-                        if !s.edits.contains_key(known) && !s.edits.contains_key(name) {
-                            s.share_download(&self.buffer, known, name, &local.links[name]);
+                        if s.edits.contains_key(prior) || s.edits.contains_key(name) {
+                            return None;
                         }
-                    }
-                    let clip = self.buffer.fetch_clip(
+                        s.share_download(&self.buffer, prior, name, &local.links[name]);
+                        Some(prior)
+                    });
+                    // A stale feed can still advertise an address that moved.
+                    // Check the old position before the switch publishes a new name.
+                    let clip = self.buffer.fetch_for(
                         name,
+                        None,
                         &local.links[name],
+                        None,
                         interval(fresh.window.target),
+                        |clip| {
+                            if let Some(known) = known
+                                && !self.state.lock().unwrap().accepts_download(known, &clip)
+                            {
+                                bail!("reassigned handoff URL")
+                            }
+                            Ok(clip)
+                        },
                     )?;
                     if seamless
                         && !next_pts.is_some_and(|pts| timing::continues(&clip.bytes, shift, pts))
@@ -3398,6 +3454,7 @@ impl Engine {
                 // A verified position may get an earlier link back on a
                 // later reload. Retain its history, not its download choices.
                 // Zip the suffix from the end: a trim renames the first clip.
+                let mut stale = HashSet::new();
                 for (item, source) in local
                     .window
                     .segments
@@ -3405,26 +3462,35 @@ impl Engine {
                     .rev()
                     .zip(fresh.window.segments.iter().rev())
                 {
-                    if let Some(&prior) = prior_names.get(&source.name)
-                        && prior != &item.name
+                    let Some(&prior) = prior_names.get(&source.name) else {
+                        continue;
+                    };
+                    // A standby can be behind the active source. Reusing a
+                    // proven copy at this position does not restore its URL.
+                    if s.reassigned
+                        .get(prior)
+                        .is_some_and(|urls| urls.contains(&local.links[&item.name]))
                     {
-                        if !s.edits.contains_key(prior) && !s.edits.contains_key(&item.name) {
-                            let position = s
-                                .matched_clips
-                                .entry(prior.clone())
-                                .or_insert_with(|| prior.clone())
-                                .clone();
-                            s.matched_clips.insert(item.name.clone(), position);
-                        }
-                        let links: HashSet<_> =
-                            s.known_links(prior, &old.links[prior]).cloned().collect();
-                        s.prior_links
-                            .entry(item.name.clone())
-                            .or_default()
-                            .extend(links);
+                        stale.insert(&item.name);
                     }
+                    if prior == &item.name {
+                        continue;
+                    }
+                    if !s.edits.contains_key(prior) && !s.edits.contains_key(&item.name) {
+                        s.inherit_position(prior, &item.name);
+                    }
+                    let links: HashSet<_> =
+                        s.known_links(prior, &old.links[prior]).cloned().collect();
+                    s.prior_links
+                        .entry(item.name.clone())
+                        .or_default()
+                        .extend(links);
                 }
-                let body = s.publish(local, &self.buffer);
+                // Other bindings, including a returning feed's original
+                // local names, follow normal publication rules.
+                let current = local.links.iter().filter(|(name, _)| !stale.contains(name));
+                s.observe_links(&self.buffer, current, true);
+                let body = s.publish_observed(local);
                 let local = s.view.as_ref().unwrap();
                 s.retain_downloads(
                     &self.buffer,

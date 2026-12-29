@@ -175,7 +175,13 @@ impl Buffer {
     }
     // A verified handoff can re-advertise a completed standby download
     // under a new name. Never promote a rescue from a different origin.
-    pub(crate) fn share_clip(&self, from: &str, to: &str, url: &str) {
+    pub(crate) fn share_clip(
+        &self,
+        from: &str,
+        to: &str,
+        url: &str,
+        eligible: impl FnOnce(&Clip) -> bool,
+    ) {
         let mut jobs = self.cache.lock().unwrap();
         let key = (to.into(), url.into());
         if jobs
@@ -185,7 +191,8 @@ impl Buffer {
             return;
         }
         if let Some(job) = jobs.get(&(from.into(), url.into())).cloned()
-            && matches!(&job.slot.lock().unwrap().result, Some(Some(clip)) if clip.url == url)
+            && matches!(&job.slot.lock().unwrap().result,
+                Some(Some(clip)) if clip.url == url && eligible(clip))
         {
             jobs.insert(key, job);
         }
