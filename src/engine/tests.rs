@@ -1668,6 +1668,62 @@ fn repeated_uris_keep_distinct_clocks_and_retries_across_a_slide() {
 }
 
 #[test]
+fn numbered_reuse_preserves_the_old_clip_across_publication_and_idle_expiry() {
+    struct Rotating(AtomicU64);
+    impl Loader for Rotating {
+        fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+            let seq = self.0.load(Ordering::Relaxed);
+            if url.ends_with(".ts") {
+                let mut data = packet(0);
+                *data.last_mut().unwrap() = seq as u8;
+                return Ok(data);
+            }
+            let files = match seq {
+                0 => "abc",
+                1 => "bca",
+                _ => "cde",
+            };
+            let mut page =
+                format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{seq}\n");
+            for file in files.chars() {
+                page += &format!("#EXTINF:4,\n{file}.ts\n");
+            }
+            Ok(page.into_bytes())
+        }
+    }
+    for shift in [3, 1] {
+        let feed = Arc::new(Rotating(0.into()));
+        let engine = Engine::new(vec![broadcast(PRIMARY, &[])], feed.clone());
+        let page = engine.playlist().unwrap();
+        let names: Vec<_> = page.lines().filter(|s| s.ends_with(".ts")).collect();
+        let old = if shift == 1 {
+            engine.segment(names[1]).unwrap();
+            names[0]
+        } else {
+            names[2]
+        };
+        assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
+        feed.0.store(shift, Ordering::Relaxed);
+        let next = engine.playlist().unwrap();
+        assert!(!next.lines().any(|line| line == old));
+        if shift == 3 {
+            // The playback cursor expires after the window, but the old link
+            // remains valid for the window plus its own duration.
+            let mut s = engine.state.lock().unwrap();
+            s.last_access = Some(Instant::now() - interval(s.session_duration().unwrap()));
+            drop(s);
+            engine.expire();
+            assert!(engine.active());
+        }
+        assert_eq!(
+            engine.segment(old).unwrap().last(),
+            Some(&0),
+            "shift {shift}"
+        );
+    }
+}
+
+#[test]
 fn a_reused_url_after_retirement_cannot_return_a_previous_broadcast() {
     #[derive(Default)]
     struct Paused(AtomicU64, AtomicU64);
@@ -2053,6 +2109,55 @@ fn unmodified_segments_share_storage_and_retiming_preserves_the_original() {
     assert_eq!(shift, TICKS);
     assert_eq!(timing::first_video(&adjusted), Some(2 * TICKS));
     assert_eq!(timing::first_video(&data), Some(TICKS));
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn a_verified_standby_download_survives_switch_and_legacy_transfer() {
+    for transfer in [true, false] {
+        let (feeds, engine) = playing_with_verified_peer(102);
+        feeds.edge.store(101, Ordering::Relaxed);
+        feeds.missing_clip.store(true, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        engine.segment(page.lines().last().unwrap()).unwrap();
+        assert_eq!(engine.state.lock().unwrap().preferred, Some(1));
+        // Advertise 102 only once it can be prefetched successfully.
+        feeds.missing_clip.store(false, Ordering::Relaxed);
+        feeds.edge.store(102, Ordering::Relaxed);
+        let page = engine.playlist().unwrap();
+        let next = page.lines().last().unwrap();
+        let expected = engine.segment_head(next).unwrap();
+        feeds.missing_clip.store(true, Ordering::Relaxed);
+        feeds.fail.store(true, Ordering::Relaxed);
+        let actual = if transfer {
+            let data = engine.checkpoint().unwrap();
+            let line = data.iter().position(|b| *b == b'\n').unwrap();
+            let mut header: Value = serde_json::from_slice(&data[..line]).unwrap();
+            // Pre-scoping workers store a URL-only job and its standby owner.
+            let url = SECONDARY.replace("list.m3u8", "102.ts");
+            let clip = header["cache"]
+                .as_object()
+                .unwrap()
+                .values()
+                .find(|clip| clip["url"] == url)
+                .unwrap()
+                .clone();
+            header["schema"] = json!(2);
+            header["cache"] = json!({&url: clip});
+            header["state"]["standby_links"] = json!({next: [url]});
+            let mut legacy = serde_json::to_vec(&header).unwrap();
+            legacy.extend_from_slice(&data[line..]);
+            let restored = Engine::restore(&legacy, feeds.clone()).unwrap();
+            restored.segment(next).unwrap()
+        } else {
+            let page = engine.playlist().unwrap();
+            assert_eq!(engine.status()["activeSource"], 2);
+            engine
+                .segment(page.lines().find(|line| line.ends_with(".ts")).unwrap())
+                .unwrap()
+        };
+        assert_eq!(actual, expected);
+    }
 }
 
 #[cfg(feature = "desktop")]

@@ -256,6 +256,11 @@ struct State {
     expiry: HashMap<String, Arc<AtomicBool>>,
     #[cfg_attr(feature = "desktop", serde(default))]
     fallback_links: HashMap<String, Vec<String>>,
+    // Read only during migration from URL-only caches. These are not mirrors:
+    // another broadcast must still match current evidence to be used.
+    #[cfg(feature = "desktop")]
+    #[serde(default, rename = "standby_links", skip_serializing)]
+    legacy_standby_links: HashMap<String, Vec<String>>,
     availability: HashMap<String, Duration>,
     shifts: HashMap<String, i64>,
     // Keep the output time for pending GETs and delivered positions alike.
@@ -704,12 +709,15 @@ impl State {
     // A mirror may be the only working link for a position. Count a URL
     // shared with another position even if it is no longer the primary link.
     fn cache_owners<'a>(&'a self, url: &'a str) -> impl Iterator<Item = &'a str> {
+        let alternatives = self.fallback_links.iter();
+        #[cfg(feature = "desktop")]
+        let alternatives = alternatives.chain(&self.legacy_standby_links);
         self.view
             .iter()
             .flat_map(|v| &v.links)
             .chain(self.retired.iter().map(|(name, (url, _))| (name, url)))
             .filter_map(move |(name, link)| (link == url).then_some(name.as_str()))
-            .chain(self.fallback_links.iter().filter_map(move |(name, links)| {
+            .chain(alternatives.filter_map(move |(name, links)| {
                 links
                     .iter()
                     .any(|link| link == url)
@@ -1729,7 +1737,11 @@ impl Engine {
         // A HEAD request can refill the cache after expiry without starting
         // playback. Leave the first segment alone during initial startup.
         if s.last_access.is_none() && s.view.is_some() {
-            self.buffer.retain(&[]);
+            if s.retired.is_empty() {
+                self.buffer.retain(&[]);
+            } else {
+                s.retain_downloads(&self.buffer, &[]);
+            }
         }
     }
     pub fn status(&self) -> Value {
@@ -2291,6 +2303,9 @@ impl Engine {
         // Refreshing a playlist does not repair its media. Keep failed clips
         // still advertised, including failures reported during this reload.
         s.retain_failures(|name| next.links.contains_key(name));
+        // Retention must see both owners when this very reload reuses a URL.
+        let body = s.publish(next);
+        let next = s.view.as_ref().unwrap();
         if let Some(item) = next.window.following(&s.last) {
             let plan = s.plan(item, &next.links[&item.name], next.window.target);
             s.retain_downloads(
@@ -2299,7 +2314,7 @@ impl Engine {
             );
             self.buffer.prefetch_for(&plan.name, &plan.url);
         }
-        Ok(s.publish(next))
+        Ok(body)
     }
     pub fn segment(self: &Arc<Self>, name: &str) -> Result<Bytes> {
         self.read_segment(name, true)
@@ -2836,6 +2851,15 @@ impl Engine {
                         Switch::new(Some(&previous.window), &fresh.window, start, seamless)?;
                     let mut local = project(&switch)?;
                     let name = &local.window.segments[0].name;
+                    if let (Some(proof), Some(start)) = (&proof, start)
+                        && let Some(known) = old.window.segments.iter().find(|item| {
+                            proof.locate_in(&old.window.segments, item, &fresh.window, Match::Clip)
+                                == Some(start)
+                        })
+                    {
+                        self.buffer
+                            .share_clip(&known.name, name, &local.links[name]);
+                    }
                     let clip = self.buffer.fetch_clip(
                         name,
                         &local.links[name],
@@ -2939,11 +2963,12 @@ impl Engine {
                 } else {
                     s.counters.emergency += 1;
                 }
+                let body = s.publish(local);
+                let local = s.view.as_ref().unwrap();
                 s.retain_downloads(
                     &self.buffer,
                     &[&local.links[&local.window.segments[0].name]],
                 );
-                let body = s.publish(local);
                 // Keep the last delivered time across switches until a new
                 // clip actually reaches the player.
                 s.advance_timeline();

@@ -170,6 +170,16 @@ impl Buffer {
     pub(crate) fn retain_if(&self, keep: impl Fn(&str) -> bool) {
         self.cache.lock().unwrap().retain(|(_, url), _| keep(url));
     }
+    // A verified handoff can re-advertise a completed standby download
+    // under a new name. Never promote a rescue from a different origin.
+    pub(crate) fn share_clip(&self, from: &str, to: &str, url: &str) {
+        let mut jobs = self.cache.lock().unwrap();
+        if let Some(job) = jobs.get(&(from.into(), url.into())).cloned()
+            && matches!(&job.slot.lock().unwrap().result, Some(Some(clip)) if clip.url == url)
+        {
+            jobs.insert((to.into(), url.into()), job);
+        }
+    }
     pub(crate) fn evict(&self, name: &str) {
         self.cache
             .lock()

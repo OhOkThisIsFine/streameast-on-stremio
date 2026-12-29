@@ -253,6 +253,7 @@ impl Engine {
             };
             buffer.seed((name.into(), url.into()), blobs.clip(clip)?);
         }
+        state.legacy_standby_links.clear();
         // An in-flight comparison belongs to the old process. Reserve its
         // maximum transfer exactly once since we cannot see its final byte count.
         state.counters.sampled = state.counters.sampled.saturating_add(state.sample_reserved);
