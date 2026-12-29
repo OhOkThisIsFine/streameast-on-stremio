@@ -1333,6 +1333,20 @@ impl State {
         self.observe_links(buffer, &complete.links);
     }
 
+    // A link can still be in flight, or turn up on a stale mirror, after
+    // the primary has stopped advertising it.
+    fn known_links<'a>(&'a self, name: &str, url: &'a String) -> impl Iterator<Item = &'a String> {
+        std::iter::once(url)
+            .chain(self.prior_links.get(name).into_iter().flatten())
+            .chain(self.fallback_links.get(name).into_iter().flatten())
+            .chain(
+                self.pending_reads
+                    .get(name)
+                    .into_iter()
+                    .flat_map(|p| &p.urls),
+            )
+    }
+
     // Observe new bindings *before* fetching or changing links. Losing a
     // binding isn't evidence of reuse: two positions may have shared the
     // same URL all along and only one may have moved to a mirror.
@@ -1372,47 +1386,38 @@ impl State {
         let listed = self.view.iter().flat_map(|old| &old.links);
         let retired = self.retired.iter().map(|(name, (url, _))| (name, url));
         for (name, url) in retired.chain(listed) {
-            let copies = std::iter::once(url)
-                .chain(self.prior_links.get(name).into_iter().flatten())
-                .chain(self.fallback_links.get(name).into_iter().flatten())
-                .chain(
-                    self.pending_reads
-                        .get(name)
-                        .into_iter()
-                        .flat_map(|p| &p.urls),
-                );
-            for link in
-                copies.filter(|link| added.get(*link).is_some_and(|owner| *owner != Some(name)))
+            let moved: Vec<_> = self
+                .known_links(name, url)
+                .filter(|link| added.get(*link).is_some_and(|owner| *owner != Some(name)))
+                .cloned()
+                .collect();
+            if moved.is_empty() {
+                continue;
+            }
+            // Only footage already available before reuse can vouch for
+            // a first read. A later download cannot validate itself.
+            if !self.reassigned.contains_key(name)
+                && !self.served.contains_key(name)
+                && let Some(clip) = self
+                    .edits
+                    .get(name)
+                    .cloned()
+                    .or_else(|| buffer.cached(name).into_iter().next())
             {
-                // Only footage already available before reuse can vouch for
-                // a first read. A later download cannot validate itself.
-                if !self.reassigned.contains_key(name)
-                    && !self.served.contains_key(name)
-                    && let Some(clip) = self
-                        .edits
-                        .get(name)
-                        .cloned()
-                        .or_else(|| buffer.cached(name).into_iter().next())
-                {
-                    self.served
-                        .entry(name.clone())
-                        .or_default()
-                        .insert(Sha256::digest(&clip.bytes).into());
-                }
-                self.reassigned
+                self.served
                     .entry(name.clone())
                     .or_default()
-                    .insert(link.clone());
+                    .insert(Sha256::digest(&clip.bytes).into());
             }
+            self.reassigned
+                .entry(name.clone())
+                .or_default()
+                .extend(moved);
         }
     }
 
     fn publish(&mut self, view: View, buffer: &Buffer) -> String {
         self.observe_links(buffer, &view.links);
-        self.publish_observed(view)
-    }
-
-    fn publish_observed(&mut self, view: View) -> String {
         let now = Instant::now();
         if let Some(old) = self.view.take() {
             self.preserve_timing(&old, &view);
@@ -3198,22 +3203,28 @@ impl Engine {
                 } else {
                     s.counters.emergency += 1;
                 }
-                // The switched playlist is a suffix. Compare its original
-                // bindings even if trimming gave the first clip a new name.
-                let suffix = fresh
+                // A verified position may get an earlier link back on a
+                // later reload. Retain its history, not its download choices.
+                // Zip the suffix from the end: a trim renames the first clip.
+                for (item, source) in local
                     .window
                     .segments
                     .iter()
                     .rev()
-                    .take(local.window.segments.len());
-                s.observe_links(
-                    &self.buffer,
-                    suffix.map(|item| {
-                        let name = prior_names.get(&item.name).copied().unwrap_or(&item.name);
-                        (name, &fresh.links[&item.name])
-                    }),
-                );
-                let body = s.publish_observed(local);
+                    .zip(fresh.window.segments.iter().rev())
+                {
+                    if let Some(&prior) = prior_names.get(&source.name)
+                        && prior != &item.name
+                    {
+                        let links: HashSet<_> =
+                            s.known_links(prior, &old.links[prior]).cloned().collect();
+                        s.prior_links
+                            .entry(item.name.clone())
+                            .or_default()
+                            .extend(links);
+                    }
+                }
+                let body = s.publish(local, &self.buffer);
                 let local = s.view.as_ref().unwrap();
                 s.retain_downloads(
                     &self.buffer,

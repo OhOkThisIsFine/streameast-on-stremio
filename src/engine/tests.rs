@@ -1852,7 +1852,7 @@ fn appending_a_new_owner_cannot_replace_a_still_listed_clip() {
 // replace all, some or just one of the original links. X is unavailable.
 struct LinkMirror {
     primary: &'static str,
-    mirror: &'static str,
+    mirror: Mutex<&'static str>,
     mirror_base: u64,
     offline: AtomicBool,
 }
@@ -1867,7 +1867,7 @@ impl Loader for LinkMirror {
         let (base, files) = match url {
             PRIMARY if offline => bail!("primary playlist offline"),
             PRIMARY => (10, self.primary),
-            SECONDARY => (self.mirror_base, self.mirror),
+            SECONDARY => (self.mirror_base, *self.mirror.lock().unwrap()),
             _ if url.ends_with("/X.ts") => bail!("missing media"),
             _ => {
                 let mut clip = packet(0);
@@ -1896,7 +1896,7 @@ fn mirror_links(
 ) -> (Arc<LinkMirror>, Arc<Engine>, String) {
     let feed = Arc::new(LinkMirror {
         primary,
-        mirror,
+        mirror: Mutex::new(mirror),
         mirror_base,
         offline: AtomicBool::new(false),
     });
@@ -1968,10 +1968,15 @@ fn a_trailing_mirror_can_reassign_a_still_listed_url() {
 
 #[test]
 fn a_verified_handoff_keeps_only_the_unchanged_urls_of_the_previous_playlist() {
-    for mirror in ["ABC", "ACD"] {
+    for (initial, refreshed) in [
+        ("ABC", None),
+        ("ACD", None),
+        ("ABD", Some("ABC")),
+        ("ABD", Some("ACD")),
+    ] {
         let feed = Arc::new(LinkMirror {
             primary: "ABC",
-            mirror,
+            mirror: Mutex::new(initial),
             mirror_base: 10,
             offline: AtomicBool::new(false),
         });
@@ -1997,7 +2002,26 @@ fn a_verified_handoff_keeps_only_the_unchanged_urls_of_the_previous_playlist() {
         let replacement = engine.playlist().unwrap();
         assert_eq!(engine.status()["activeSource"], 2);
         assert!(!replacement.contains(last));
-        assert_eq!(engine.segment(last).is_ok(), mirror == "ABC", "{mirror}");
+        // A verified position can also get its old URL back on a later
+        // reload, including after a transfer to a new worker.
+        #[cfg(feature = "desktop")]
+        let engine = Engine::restore(&engine.checkpoint().unwrap(), feed.clone()).unwrap();
+        if let Some(page) = refreshed {
+            *feed.mirror.lock().unwrap() = page;
+            assert_eq!(engine.playlist().unwrap(), replacement);
+            let s = engine.state.lock().unwrap();
+            let view = s.view.as_ref().unwrap();
+            assert!(
+                view.links[replacement.lines().last().unwrap()]
+                    .ends_with(&format!("/{}.ts", page.chars().last().unwrap()))
+            );
+        }
+        let current = refreshed.unwrap_or(initial);
+        assert_eq!(
+            engine.segment(last).is_ok(),
+            current == "ABC",
+            "{initial} to {current}"
+        );
         for name in replacement.lines().filter(|line| line.ends_with(".ts")) {
             engine.segment(name).unwrap();
         }
