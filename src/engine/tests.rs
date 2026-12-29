@@ -2051,6 +2051,96 @@ fn check_second_move(feed: Arc<LinkMirror>, engine: Arc<Engine>, replacement: &s
     }
 }
 
+// D is first assigned to 13, moves to 12, then returns to 13. The
+// original can return on the same feed or on a newly selected mirror.
+struct Returning {
+    primary: Mutex<Option<&'static str>>,
+    during_d: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Loader for Returning {
+    fn resolve(&self, backup: &provider::Backup) -> Option<provider::PlaylistUrl> {
+        Some(backup.name.clone().into())
+    }
+
+    fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+        match url {
+            PRIMARY => Ok(link_page(
+                10,
+                self.primary.lock().unwrap().context("offline")?,
+            )),
+            SECONDARY => Ok(link_page(10, "ABCDF")),
+            _ if url.ends_with("/E.ts") => bail!("missing media"),
+            _ if url.ends_with("/D.ts") => {
+                let mut clip = packet(0);
+                let callback = self.during_d.lock().unwrap().take();
+                *clip.last_mut().unwrap() = if let Some(change) = callback {
+                    change();
+                    12
+                } else {
+                    13
+                };
+                Ok(clip)
+            }
+            _ => Ok(packet(0)),
+        }
+    }
+}
+
+fn returning_feed(mirrors: &[&str]) -> (Arc<Returning>, Arc<Engine>, String) {
+    let feed = Arc::new(Returning {
+        primary: Mutex::new(Some("ABCD")),
+        during_d: Mutex::default(),
+    });
+    let engine = Engine::new(vec![broadcast(PRIMARY, mirrors)], feed.clone());
+    let page = engine.playlist().unwrap();
+    engine
+        .segment(page.lines().find(|s| s.ends_with(".ts")).unwrap())
+        .unwrap();
+    let last = page.lines().last().unwrap().to_owned();
+    assert!(engine.buffer.cached(&last).is_empty());
+    (feed, engine, last)
+}
+
+#[test]
+fn returning_a_url_cannot_validate_a_download_across_its_absence() {
+    for prefetch in [false, true] {
+        let (feed, engine, last) = returning_feed(&[]);
+        let paused = engine.clone();
+        let origin = feed.clone();
+        *feed.during_d.lock().unwrap() = Some(Box::new(move || {
+            for files in ["ABDE", "ABCD"] {
+                *origin.primary.lock().unwrap() = Some(files);
+                paused.playlist().unwrap();
+            }
+        }));
+        if prefetch {
+            // A prefetch populates the cache without passing through a GET's
+            // response check. Wait for this one to complete before the GET.
+            let url = engine.state.lock().unwrap().view.as_ref().unwrap().links[&last].clone();
+            let stale = engine
+                .buffer
+                .fetch_clip(&last, &url, SOCKET_TIMEOUT)
+                .unwrap();
+            assert_eq!(stale.bytes.last(), Some(&12));
+        } else if let Ok(bytes) = engine.segment(&last) {
+            assert_ne!(bytes.last(), Some(&12), "accepted the intervening clip");
+        }
+        assert_eq!(engine.segment(&last).unwrap().last(), Some(&13));
+    }
+}
+
+#[test]
+fn switching_to_a_current_mirror_can_restore_a_displaced_url() {
+    let (feed, engine, last) = returning_feed(&[SECONDARY]);
+    *feed.primary.lock().unwrap() = Some("ABDE");
+    engine.playlist().unwrap();
+    *feed.primary.lock().unwrap() = None;
+    engine.playlist().unwrap();
+    assert_eq!(engine.state.lock().unwrap().peers[0].url, SECONDARY);
+    assert_eq!(engine.segment(&last).unwrap().last(), Some(&13));
+}
+
 #[test]
 fn a_verified_handoff_reuses_a_late_download_for_the_same_clip() {
     let (feed, engine, page, replacement) = verified_handoff("ABC", "ABC");

@@ -201,6 +201,19 @@ impl Buffer {
             .filter_map(|(_, job)| job.slot.lock().unwrap().result.clone().flatten())
             .collect()
     }
+    // A fresh read must not join a job from the interval when this URL
+    // belonged to another position. Keep known copies and independent rescues.
+    pub(crate) fn restore_link(&self, name: &str, url: &str, known: impl Fn(&Clip) -> bool) {
+        self.cache.lock().unwrap().retain(|(owner, key), job| {
+            if owner != name {
+                return true;
+            }
+            match &job.slot.lock().unwrap().result {
+                Some(Some(clip)) => clip.url != url || known(clip),
+                _ => key != url,
+            }
+        });
+    }
     pub(crate) fn evict(&self, name: &str) {
         self.cache
             .lock()

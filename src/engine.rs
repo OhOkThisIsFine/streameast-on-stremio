@@ -252,6 +252,29 @@ struct PendingReads {
     urls: HashSet<String>,
 }
 
+impl PendingReads {
+    // End this generation on expiry or when a displaced link returns.
+    // An older request could have downloaded the intervening footage, so
+    // restoring the URL for new reads must not restore it for these reads.
+    fn retire(
+        self,
+        late_reads: &mut Vec<(String, Weak<ReadLifetime>)>,
+        served: Option<HashSet<[u8; 32]>>,
+        reassigned: Option<&HashSet<String>>,
+    ) {
+        if let Some(digests) = served {
+            *self.lifetime.expected.lock().unwrap() = digests;
+        }
+        late_reads.extend(
+            self.urls
+                .into_iter()
+                .filter(|url| !reassigned.is_some_and(|set| set.contains(url)))
+                .map(|url| (url, Arc::downgrade(&self.lifetime))),
+        );
+        self.lifetime.expired.store(true, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 #[cfg_attr(feature = "desktop", derive(serde::Serialize, serde::Deserialize))]
 struct State {
@@ -794,18 +817,8 @@ impl State {
             self.matched_clips.remove(name);
             let served = self.served.remove(name);
             let reassigned = self.reassigned.remove(name);
-            if let Some(PendingReads { lifetime, urls }) = self.pending_reads.remove(name) {
-                if let Some(digests) = served {
-                    *lifetime.expected.lock().unwrap() = digests;
-                }
-                // Reuse may also be observed after expiry. Keep watching the
-                // unaffected copies even when we have a previous delivery.
-                self.late_reads.extend(
-                    urls.into_iter()
-                        .filter(|url| !reassigned.as_ref().is_some_and(|set| set.contains(url)))
-                        .map(|url| (url, Arc::downgrade(&lifetime))),
-                );
-                lifetime.expired.store(true, Ordering::Relaxed);
+            if let Some(pending) = self.pending_reads.remove(name) {
+                pending.retire(&mut self.late_reads, served, reassigned.as_ref());
             }
             buffer.evict(name);
             if !self.readers.contains_key(name) {
@@ -1434,10 +1447,27 @@ impl State {
             !links.is_empty()
         });
         if publishing {
-            self.reassigned.retain(|name, links| {
-                links.retain(|url| added.get(url) != Some(&Some(name)));
-                !links.is_empty()
-            });
+            for (url, owner) in added {
+                let Some(name) = owner else { continue };
+                let Some(displaced) = self.reassigned.get_mut(name) else {
+                    continue;
+                };
+                if !displaced.contains(url) {
+                    continue;
+                }
+                let proofs = self.served.get(name);
+                if let Some(pending) = self.pending_reads.remove(name) {
+                    pending.retire(&mut self.late_reads, proofs.cloned(), Some(displaced));
+                }
+                buffer.restore_link(name, url, |clip| {
+                    let digest: [u8; 32] = Sha256::digest(&clip.bytes).into();
+                    proofs.is_some_and(|set| set.contains(&digest))
+                });
+                displaced.remove(url);
+                if displaced.is_empty() {
+                    self.reassigned.remove(name);
+                }
+            }
         }
     }
 
@@ -1466,11 +1496,7 @@ impl State {
         }
         let duration = view.window.duration();
         for item in &view.window.segments {
-            if self.retired.remove(&item.name).is_some() {
-                // Switching back can restore the original clip and its URL.
-                // A withheld refresh never retired it, so keep that warning.
-                self.reassigned.remove(&item.name);
-            }
+            self.retired.remove(&item.name);
             self.retired_timeline.remove(&item.name);
             let span = interval(duration + item.duration);
             let available = self.availability.entry(item.name.clone()).or_default();
@@ -2294,12 +2320,12 @@ impl Engine {
         // A mirror that rescued one clip may be missing its neighbor. Retain
         // the original URLs for matching clips until their normal expiry.
         if s.active == Some(i) {
-            let State {
-                view,
-                fallback_links,
-                ..
-            } = &mut *s;
-            view.as_mut()?.refresh_links(&replacement, fallback_links);
+            // A successful switch commits the overlapping positions now,
+            // even when it was triggered by a segment rather than a poll.
+            let mut updated = s.view.clone()?;
+            updated.refresh_links(&replacement, &mut s.fallback_links);
+            s.observe_links(&self.buffer, &updated.links, true);
+            s.view = Some(updated);
         }
         s.splice = splice;
         s.peers[i].switch_to(backup, url, loaded);
