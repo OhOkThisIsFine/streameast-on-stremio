@@ -2078,13 +2078,11 @@ impl Engine {
                 view.window.segments.first()?
             };
             drop(s);
-            self.buffer
-                .fetch_clip(
-                    &item.name,
-                    &view.links[&item.name],
-                    interval(view.window.target),
-                )
-                .ok()
+            self.recovery_copy(
+                &item.name,
+                &view.links[&item.name],
+                interval(view.window.target),
+            )
         })?;
         Some(view)
     }
@@ -2472,7 +2470,7 @@ impl Engine {
     fn check_response(
         &self,
         name: &str,
-        lifetime: &ReadLifetime,
+        lifetime: Option<&ReadLifetime>,
         deliver: bool,
         clip: Clip,
     ) -> Result<Clip> {
@@ -2480,10 +2478,10 @@ impl Engine {
         // prior delivery but must not pick the content of the first GET.
         let digest: [u8; 32] = Sha256::digest(&clip.bytes).into();
         let mut s = self.state.lock().unwrap();
-        let expired = lifetime.expired.load(Ordering::Relaxed);
+        let expired = lifetime.filter(|read| read.expired.load(Ordering::Relaxed));
         // An aligned mirror may encode or packetize the same video differently.
         // Only a URL that lost its binding needs proof from the original bytes.
-        let valid = if expired {
+        let valid = if let Some(lifetime) = expired {
             s.late_reads
                 .iter()
                 .any(|(url, read)| *url == clip.url && std::ptr::eq(read.as_ptr(), lifetime))
@@ -2498,7 +2496,7 @@ impl Engine {
             bail!("retired clip URL was reassigned")
         }
         if deliver {
-            if expired {
+            if let Some(lifetime) = expired {
                 let _ = lifetime.expected.set(digest);
             } else {
                 s.served.entry(name.into()).or_insert(digest);
@@ -2519,7 +2517,7 @@ impl Engine {
                     let cached = self.buffer.cached(name);
                     let lifetime = s.begin_read(&plan, deliver);
                     drop(s);
-                    let validate = |clip| self.check_response(name, &lifetime, deliver, clip);
+                    let validate = |clip| self.check_response(name, Some(&lifetime), deliver, clip);
                     let result = match edited {
                         Some(clip) => validate(clip),
                         None => cached
@@ -2555,7 +2553,7 @@ impl Engine {
             let lifetime = s.begin_read(&plan, deliver);
             (i, original, item, plan, edited, lifetime)
         };
-        let validate = |clip| self.check_response(name, &lifetime, deliver, clip);
+        let validate = |clip| self.check_response(name, Some(&lifetime), deliver, clip);
         let result = edited
             .map_or_else(
                 || plan.fetch(&self.buffer, Some(&lifetime.expired), validate),
@@ -2609,6 +2607,16 @@ impl Engine {
         Ok(output)
     }
 
+    // Reload is locked during discovery. Reject a recycled copy before it
+    // can end the mirror search, but only record delivery for the winner.
+    fn recovery_copy(&self, name: &str, url: &str, timeout: Duration) -> Option<Clip> {
+        self.buffer
+            .fetch_for(name, None, url, None, timeout, |clip| {
+                self.check_response(name, None, false, clip)
+            })
+            .ok()
+    }
+
     fn recover_segment(
         &self,
         i: usize,
@@ -2645,7 +2653,7 @@ impl Engine {
             s.view.as_ref()?.links.get(name)?.clone()
         };
         if current != original
-            && let Ok(clip) = self.buffer.fetch_clip(name, &current, timeout)
+            && let Some(clip) = self.recovery_copy(name, &current, timeout)
         {
             return Some(clip);
         }
@@ -2683,7 +2691,7 @@ impl Engine {
                 .lock()
                 .unwrap()
                 .observe_links(&self.buffer, [(&item.name, link)]);
-            self.buffer.fetch_clip(&item.name, link, timeout).ok()
+            self.recovery_copy(&item.name, link, timeout)
         })
     }
     fn probe(self: &Arc<Self>, reference: Option<ProbeReference>) {

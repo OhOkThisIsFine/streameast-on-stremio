@@ -1667,6 +1667,8 @@ fn repeated_uris_keep_distinct_clocks_and_retries_across_a_slide() {
     assert_eq!(names(e.playlist().unwrap()), after);
 }
 
+const REMUX_MIRROR: &str = "https://hs.embedse.com/c/list.m3u8";
+
 #[derive(Default)]
 struct Rotating {
     sequence: AtomicU64,
@@ -1745,6 +1747,9 @@ impl Loader for Rotating {
             };
             page += &format!("#EXTINF:4,\n/a/{file}.ts{sig}\n");
         }
+        if url == REMUX_MIRROR {
+            page = page.replacen("/a/a.ts", "/a/remux.ts", 1);
+        }
         Ok(page.into_bytes())
     }
 }
@@ -1794,6 +1799,28 @@ fn a_listed_retry_uses_the_refreshed_link_if_the_old_one_moved() {
         assert_eq!(next.lines().filter(|s| s.ends_with(".ts")).count(), 4);
     }));
     assert_eq!(engine.segment(&old).unwrap().last(), original.last());
+}
+
+#[test]
+fn recovery_skips_a_mirror_that_repeats_a_reassigned_url() {
+    for deliver in [true, false] {
+        let feed = Arc::new(Rotating::default());
+        let engine = Engine::new(
+            vec![broadcast(PRIMARY, &[SECONDARY, REMUX_MIRROR])],
+            feed.clone(),
+        );
+        let page = engine.playlist().unwrap();
+        let old = page.lines().find(|s| s.ends_with(".ts")).unwrap();
+        let original = engine.segment(old).unwrap();
+        engine.buffer.retain(&[]);
+        // The primary and the first mirror both use a.ts for position 3.
+        // Only the second mirror can still supply position 0.
+        feed.sequence.store(10, Ordering::Relaxed);
+        assert!(engine.playlist().unwrap().starts_with(&page));
+        let retry = engine.read_segment(old, deliver).unwrap();
+        assert_ne!(retry[3], original[3]);
+        assert_eq!(&retry[4..], &original[4..]);
+    }
 }
 
 #[test]

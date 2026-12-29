@@ -70,7 +70,7 @@ Two playback positions can share an upstream URL without sharing a cached downlo
 
 The helper checks the full playlist from the primary or a current mirror, including clips held back during startup or not yet playable. For a trailing mirror it checks the matching clip before fetching it. If the playlist assigns a URL to a new position, retries from that URL for an earlier position must match the original cached or delivered bytes, even if the earlier position is still listed. The helper keeps the original cached copy until the earlier link expires, even if the URL disappears from later playlists.
 
-An aligned mirror can supply the same clip with different encoding or packetization. Reusing one URL does not impose a byte check on other copies, even if the clip expires during the request. A length check alone does not mark a clip delivered.
+An aligned mirror can supply the same clip with different encoding or packetization. Reusing one URL does not impose a byte check on other copies, even if the clip expires during the request. If a newly discovered mirror repeats the reassigned URL and fails that check, the helper tries the next mirror. A length check alone does not mark a clip delivered.
 
 A request already in progress keeps its timestamp correction through expiry but cannot refill the cache with old footage. New requests for the expired clip fail. Expiry drops downloads from mirrors and verified standby feeds, including those used only for a late request or a length check. Other clips retain their own cached copies. The helper rechecks standby alignment before fetching another clip from that feed.
 
