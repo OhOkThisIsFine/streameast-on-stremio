@@ -1877,12 +1877,16 @@ impl Loader for LinkMirror {
                 return Ok(clip);
             }
         };
-        let mut page = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{base}\n");
-        for file in files.chars() {
-            page += &format!("#EXTINF:4,\n/{file}.ts\n");
-        }
-        Ok(page.into_bytes())
+        Ok(link_page(base, files))
     }
+}
+
+fn link_page(base: u64, files: &str) -> Vec<u8> {
+    let mut page = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{base}\n");
+    for file in files.chars() {
+        page += &format!("#EXTINF:4,\n/{file}.ts\n");
+    }
+    page.into_bytes()
 }
 
 fn mirror_links(
@@ -1960,6 +1964,91 @@ fn a_trailing_mirror_can_reassign_a_still_listed_url() {
     if let Ok(retry) = engine.segment(names[0]) {
         assert_eq!(retry.last(), Some(&0), "served position 12 at position 10");
     }
+}
+
+// A and R can each move from position zero to the live edge. The
+// mirrors keep their original page after the primary has advanced.
+struct RetryLinks(Mutex<(u64, &'static str)>);
+
+impl Loader for RetryLinks {
+    fn resolve(&self, backup: &provider::Backup) -> Option<provider::PlaylistUrl> {
+        Some(backup.name.clone().into())
+    }
+
+    fn read(&self, url: &str, _: &AtomicBool, _: Option<usize>) -> Result<Vec<u8>> {
+        let (base, files) = *self.0.lock().unwrap();
+        match url {
+            PRIMARY => return Ok(link_page(base, files)),
+            SECONDARY => return Ok(link_page(0, "ABC")),
+            REMUX_MIRROR => return Ok(link_page(0, "RBC")),
+            _ if url.ends_with("/X.ts") => bail!("signature expired"),
+            _ if url.ends_with("/A.ts") && !files.contains('A') => bail!("gone"),
+            _ => {}
+        }
+        let mut data = packet(0);
+        if url.ends_with("/R.ts") {
+            data[3] += 1;
+        }
+        if (files == "XBCA" && url.ends_with("/A.ts")) || (files == "BCR" && url.ends_with("/R.ts"))
+        {
+            *data.last_mut().unwrap() = 3;
+        }
+        Ok(data)
+    }
+}
+
+#[test]
+fn stale_mirror_cannot_reclaim_a_link_after_separate_signature_and_playlist_changes() {
+    let feed = Arc::new(RetryLinks(Mutex::new((0, "ABC"))));
+    let engine = Engine::new(
+        vec![broadcast(PRIMARY, &[SECONDARY, REMUX_MIRROR])],
+        feed.clone(),
+    );
+    let page = engine.playlist().unwrap();
+    let mut clips = page.lines().filter(|s| s.ends_with(".ts"));
+    let old = clips.next().unwrap();
+    assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
+    engine.segment(clips.next().unwrap()).unwrap();
+    *feed.0.lock().unwrap() = (0, "XBC");
+    assert_eq!(engine.playlist().unwrap(), page);
+    assert!(engine.buffer.cached(old).is_empty());
+    #[cfg(feature = "desktop")]
+    let engine = Engine::restore(&engine.checkpoint().unwrap(), feed.clone()).unwrap();
+    *feed.0.lock().unwrap() = (0, "XBCA");
+    let next = engine.playlist().unwrap();
+    assert!(next.starts_with(&page));
+    let live = next.lines().last().unwrap();
+    assert_ne!(live, page.lines().last().unwrap());
+    assert_eq!(engine.segment(old).unwrap().last(), Some(&0));
+    assert_eq!(engine.segment(live).unwrap().last(), Some(&3));
+}
+
+#[test]
+fn a_delivered_remux_stays_playable_when_its_url_is_reused() {
+    let feed = Arc::new(RetryLinks(Mutex::new((0, "ABC"))));
+    let engine = Engine::new(vec![broadcast(PRIMARY, &[REMUX_MIRROR])], feed.clone());
+    let page = engine.playlist().unwrap();
+    let mut clips = page.lines().filter(|s| s.ends_with(".ts"));
+    let old = clips.next().unwrap();
+    let original = engine.segment(old).unwrap();
+    for clip in clips {
+        engine.segment(clip).unwrap();
+    }
+    assert!(engine.buffer.cached(old).is_empty());
+    *feed.0.lock().unwrap() = (0, "XBC");
+    let remux = engine.segment(old).unwrap();
+    assert_ne!(remux[3], original[3]);
+    assert_eq!(&remux[4..], &original[4..]);
+    *feed.0.lock().unwrap() = (1, "BCR");
+    let next = engine.playlist().unwrap();
+    assert!(!next.lines().any(|line| line == old));
+    #[cfg(feature = "desktop")]
+    let engine = Engine::restore(&engine.checkpoint().unwrap(), feed).unwrap();
+    assert_eq!(engine.segment(old).unwrap(), remux);
+    assert_eq!(
+        engine.segment(next.lines().last().unwrap()).unwrap().last(),
+        Some(&3)
+    );
 }
 
 #[test]

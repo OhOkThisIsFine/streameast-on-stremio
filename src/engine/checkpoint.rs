@@ -154,7 +154,10 @@ impl Engine {
         let state = self.state.lock().unwrap();
         drop(reload);
         let mut blobs = Blobs::default();
-        let mut schema = if state.reassigned.is_empty() && state.shared_retired_links().is_empty() {
+        let mut schema = if state.prior_links.is_empty()
+            && state.reassigned.is_empty()
+            && state.shared_retired_links().is_empty()
+        {
             URL_CACHE
         } else {
             SCOPED_CACHE

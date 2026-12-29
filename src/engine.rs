@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -241,7 +241,7 @@ struct Counters {
 #[derive(Default)]
 struct ReadLifetime {
     expired: AtomicBool,
-    expected: OnceLock<[u8; 32]>,
+    expected: Mutex<HashSet<[u8; 32]>>,
 }
 
 // Track the URLs the requests actually started with. A signature refresh
@@ -264,14 +264,18 @@ struct State {
     counters: Counters,
     #[cfg_attr(feature = "desktop", serde(skip))]
     retired: HashMap<String, (String, Instant)>,
+    // A refreshed signature is no longer a download candidate, but an
+    // older mirror might still offer it after a later playlist reuses it.
+    #[cfg_attr(feature = "desktop", serde(default))]
+    prior_links: HashMap<String, HashSet<String>>,
     // Keep track of exactly which copies were reassigned. An unaffected
     // mirror can still supply an uncached first read of a retired link.
     #[cfg_attr(feature = "desktop", serde(default))]
     reassigned: HashMap<String, HashSet<String>>,
-    // The player can request the original again after its download has
-    // left the short media cache. Compare the raw bytes before retiming.
+    // Keep the proof for every delivered encoding, not just the first.
+    // Compare the raw bytes before retiming, even after cache eviction.
     #[cfg_attr(feature = "desktop", serde(default))]
-    served: HashMap<String, [u8; 32]>,
+    served: HashMap<String, HashSet<[u8; 32]>>,
     // A GET can acquire new timing while the download is in flight.
     #[cfg_attr(feature = "desktop", serde(skip))]
     readers: HashMap<String, usize>,
@@ -782,11 +786,12 @@ impl State {
             }
             // Playlist polls can outlive a media URL's availability. A later
             // broadcast at this URL needs a fresh job. Readers keep their Arc.
+            self.prior_links.remove(name);
             let served = self.served.remove(name);
             let reassigned = self.reassigned.remove(name);
             if let Some(PendingReads { lifetime, urls }) = self.pending_reads.remove(name) {
-                if let Some(digest) = served {
-                    let _ = lifetime.expected.set(digest);
+                if let Some(digests) = served {
+                    *lifetime.expected.lock().unwrap() = digests;
                 }
                 // Reuse may also be observed after expiry. Keep watching the
                 // unaffected copies even when we have a previous delivery.
@@ -1343,6 +1348,8 @@ impl State {
         let mut added = HashMap::new();
         for (name, url) in links {
             if view.links.get(name) == Some(url)
+                || self.prior_links.get(name).is_some_and(|v| v.contains(url))
+                || self.reassigned.get(name).is_some_and(|v| v.contains(url))
                 || self
                     .fallback_links
                     .get(name)
@@ -1366,6 +1373,7 @@ impl State {
         let retired = self.retired.iter().map(|(name, (url, _))| (name, url));
         for (name, url) in retired.chain(listed) {
             let copies = std::iter::once(url)
+                .chain(self.prior_links.get(name).into_iter().flatten())
                 .chain(self.fallback_links.get(name).into_iter().flatten())
                 .chain(
                     self.pending_reads
@@ -1387,7 +1395,9 @@ impl State {
                         .or_else(|| buffer.cached(name).into_iter().next())
                 {
                     self.served
-                        .insert(name.clone(), Sha256::digest(&clip.bytes).into());
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(Sha256::digest(&clip.bytes).into());
                 }
                 self.reassigned
                     .entry(name.clone())
@@ -1410,8 +1420,11 @@ impl State {
                 .filter(|last| !view.links.contains_key(&last.name))
                 .cloned();
             for (name, url) in old.links {
-                if !view.links.contains_key(&name)
-                    && let Some(available) = self.availability.remove(&name)
+                if let Some(next) = view.links.get(&name) {
+                    if next != &url {
+                        self.prior_links.entry(name).or_default().insert(url);
+                    }
+                } else if let Some(available) = self.availability.remove(&name)
                     && let Some(until) = now.checked_add(available)
                 {
                     self.retired.insert(name, (url, until));
@@ -2485,21 +2498,23 @@ impl Engine {
             s.late_reads
                 .iter()
                 .any(|(url, read)| *url == clip.url && std::ptr::eq(read.as_ptr(), lifetime))
-                || lifetime.expected.get() == Some(&digest)
+                || lifetime.expected.lock().unwrap().contains(&digest)
         } else {
             !s.reassigned
                 .get(name)
                 .is_some_and(|set| set.contains(&clip.url))
-                || s.served.get(name) == Some(&digest)
+                || s.served
+                    .get(name)
+                    .is_some_and(|proofs| proofs.contains(&digest))
         };
         if !valid {
             bail!("retired clip URL was reassigned")
         }
         if deliver {
             if let Some(lifetime) = expired {
-                let _ = lifetime.expected.set(digest);
+                lifetime.expected.lock().unwrap().insert(digest);
             } else {
-                s.served.entry(name.into()).or_insert(digest);
+                s.served.entry(name.into()).or_default().insert(digest);
             }
         }
         Ok(clip)
