@@ -1564,18 +1564,29 @@ impl State {
     }
 
     fn reuse_download(&self, buffer: &Buffer, name: &str, url: &str) {
-        let Some(position) = self.matched_clips.get(name) else {
-            return;
-        };
-        for (other, matched) in &self.matched_clips {
-            if matched == position
-                && other != name
+        self.share_download(buffer, name, name, url);
+    }
+
+    // A switch validates its first clip before registering its new name.
+    // Any verified name at the old position can hold the completed download,
+    // even when the immediately preceding feed used a different URL.
+    fn share_download(&self, buffer: &Buffer, known: &str, target: &str, url: &str) {
+        let share = |source: &str| {
+            if source != target
                 && !self
                     .reassigned
-                    .get(other)
+                    .get(source)
                     .is_some_and(|urls| urls.contains(url))
             {
-                buffer.share_clip(other, name, url);
+                buffer.share_clip(source, target, url);
+            }
+        };
+        let Some(position) = self.matched_clips.get(known) else {
+            return share(known);
+        };
+        for (other, matched) in &self.matched_clips {
+            if matched == position {
+                share(other);
             }
         }
     }
@@ -3275,8 +3286,11 @@ impl Engine {
                         Switch::new(Some(&previous.window), &fresh.window, start, seamless)?;
                     let mut local = project(&switch)?;
                     let name = &local.window.segments[0].name;
-                    if let Some(known) = start.and_then(|item| prior_names.get(&item.name)) {
-                        self.buffer.share_clip(known, name, &local.links[name]);
+                    if let Some(&known) = start.and_then(|item| prior_names.get(&item.name)) {
+                        let s = self.state.lock().unwrap();
+                        if !s.edits.contains_key(known) && !s.edits.contains_key(name) {
+                            s.share_download(&self.buffer, known, name, &local.links[name]);
+                        }
                     }
                     let clip = self.buffer.fetch_clip(
                         name,

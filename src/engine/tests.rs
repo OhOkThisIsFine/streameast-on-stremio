@@ -6,6 +6,7 @@ const TARGET: f64 = 5.0;
 const TICKS: i64 = 360360;
 const PRIMARY: &str = "https://hs.embedse.com/a/list.m3u8";
 const SECONDARY: &str = "https://hs.embedse.com/b/list.m3u8";
+const THIRD_FEED: &str = "https://hs.embedse.com/c/list.m3u8";
 
 fn packet(pts: i64) -> Vec<u8> {
     let mut packet = vec![
@@ -1866,7 +1867,7 @@ impl Loader for LinkMirror {
         let offline = self.offline.load(Ordering::Relaxed);
         let (base, files) = match url {
             PRIMARY if offline => bail!("primary playlist offline"),
-            PRIMARY => (10, self.primary),
+            PRIMARY | THIRD_FEED => (10, self.primary),
             SECONDARY => *self.mirror.lock().unwrap(),
             _ if self.deny_c.load(Ordering::Relaxed) && url.ends_with("/C.ts") => bail!("offline"),
             _ if url.ends_with("/X.ts") => bail!("missing media"),
@@ -1971,6 +1972,17 @@ fn a_trailing_mirror_can_reassign_a_still_listed_url() {
     }
 }
 
+fn add_verified_feed(feed: &LinkMirror, engine: &Engine, url: &str, index: usize, clip: &[u8]) {
+    let mut peer = Peer::new(broadcast(url, &[]));
+    let mut s = engine.state.lock().unwrap();
+    peer.commit(Loaded::load(feed, &url.into(), s.peers.len()).unwrap());
+    let a = &s.view.as_ref().unwrap().window.segments[0];
+    let b = &peer.raw.as_ref().unwrap().window.segments[index];
+    peer.evidence = Some(alignment::identify(a, clip, b, clip));
+    assert!(peer.verified());
+    s.peers.push(peer);
+}
+
 fn verified_handoff(
     primary: &'static str,
     initial: &'static str,
@@ -1986,16 +1998,7 @@ fn verified_handoff(
     let first = page.lines().find(|line| line.ends_with(".ts")).unwrap();
     let last = page.lines().last().unwrap();
     let clip = engine.segment(first).unwrap();
-    let mut peer = Peer::new(broadcast(SECONDARY, &[]));
-    peer.commit(Loaded::load(feed.as_ref(), &SECONDARY.into(), 1).unwrap());
-    {
-        let mut s = engine.state.lock().unwrap();
-        let a = &s.view.as_ref().unwrap().window.segments[0];
-        let b = &peer.raw.as_ref().unwrap().window.segments[0];
-        peer.evidence = Some(alignment::identify(a, &clip, b, &clip));
-        assert!(peer.verified());
-        s.peers.push(peer);
-    }
+    add_verified_feed(&feed, &engine, SECONDARY, 0, &clip);
     assert!(engine.buffer.cached(last).is_empty());
     feed.offline.store(true, Ordering::Relaxed);
     let replacement = engine.playlist().unwrap();
@@ -2216,6 +2219,28 @@ fn a_verified_handoff_reuses_a_late_download_for_the_same_clip() {
     for name in replacement.lines().filter(|s| s.ends_with(".ts")) {
         assert_eq!(engine.segment(name).unwrap().last(), Some(&0), "{name}");
     }
+}
+
+#[test]
+fn a_verified_handoff_reuses_a_download_from_two_feeds_back() {
+    let (feed, engine, original, replacement) = verified_handoff("ABC", "ABX");
+    let current = replacement.lines().find(|s| s.ends_with(".ts")).unwrap();
+    let clip = engine.segment(current).unwrap();
+    // Only the first feed has downloaded C. The second feed uses X there.
+    let last = original.lines().last().unwrap();
+    assert_eq!(engine.segment(last).unwrap().last(), Some(&0));
+    feed.deny_c.store(true, Ordering::Relaxed);
+    #[cfg(feature = "desktop")]
+    let engine = Engine::restore(&engine.checkpoint().unwrap(), feed.clone()).unwrap();
+    add_verified_feed(&feed, &engine, THIRD_FEED, 1, &clip);
+    // The second playlist fails before C is due. The new feed must be
+    // able to validate its first clip without another upstream download.
+    *feed.mirror.lock().unwrap() = (10, "");
+    let next = engine.playlist().unwrap();
+    assert_eq!(engine.status()["activeSource"], 3);
+    let name = next.lines().last().unwrap();
+    assert_ne!(name, last);
+    assert_eq!(engine.segment(name).unwrap().last(), Some(&0));
 }
 
 fn check_handoff_rescue(discover: bool) {
